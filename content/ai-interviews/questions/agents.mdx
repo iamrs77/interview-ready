@@ -1,0 +1,226 @@
+---
+title: "AI Agents and Tool Calling"
+description: "Agents, function calling, the execution loop, loops that never end, and failed tools."
+icon: Bot
+---
+
+Agents are one of the most asked AI topics. Most questions are about the loop, and about what stops it from going wrong.
+
+## What is an AI agent?
+
+> "An AI agent is an LLM that works in a **loop with tools**. You give it a goal, and it decides the steps itself: it calls a tool, looks at the result, decides what to do next, and repeats until the goal is done. A chatbot answers; an agent **acts**. For example, 'refund my last order' makes an agent look up the orders, check the refund policy, call the refund API, and confirm."
+
+An agent has four parts:
+
+- **The model** decides what to do next.
+- **Tools** do the work: search, read a database, call an API.
+- **The loop** keeps going until the task is done.
+- **Limits and checks** in code keep it safe.
+
+**Trap:** calling anything that uses an LLM an agent. If **your code** decides the steps, it's a workflow. It's an agent when **the model** decides the next step.
+
+**Go deeper:** [The Agent Loop](../../ai-engineering/agents/agent-loop.mdx) · [Workflows vs Agents](../../ai-engineering/agents/workflows-vs-agents.mdx)
+
+## AI agent vs a normal LLM chatbot
+
+> "A chatbot takes a message and returns text, usually in one model call. An agent takes a goal and runs many steps on its own, calling the model and tools and checking the results until it's done. That makes agents better for multi-step tasks, but also slower, more expensive and riskier, because a mistake is an **action**, not just a wrong sentence."
+
+| | Chatbot | Agent |
+| --- | --- | --- |
+| What it does | Answers in text | Takes actions to reach a goal |
+| Steps per request | Usually one model call | Many model calls and tool calls |
+| Who decides what happens next | The user, one message at a time | The model, step by step |
+| What a mistake looks like | A wrong answer | A wrong action: a real refund, a deleted file |
+| Time and cost | Seconds, cheap | Can take minutes, costs more |
+
+**Likely follow-up:** "Is a chatbot that calls a tool an agent?"
+
+**Answer:** "It's a spectrum. A chatbot that makes one tool call, like looking up the weather and answering, is a chatbot with tools. It becomes an agent when it **loops**: it picks tools, reads the results, and decides the next step until the goal is done."
+
+**Go deeper:** [The Agent Loop](../../ai-engineering/agents/agent-loop.mdx)
+
+## What is function calling?
+
+> "Function calling, also called tool calling, lets a model ask my code to run a function. I describe each tool with a name, a description and a JSON Schema for its arguments. When the model wants a tool, it returns the tool's name and the arguments as JSON instead of text. My code runs the function and sends the result back. The model never runs anything itself. It only asks."
+
+The full answer, with an example tool definition, is [Common Interview Questions #7](../common-questions.mdx#q7).
+
+**Trap:** weak tool descriptions. The model chooses tools by their name and description, so a tool called `getData` with no description gets misused. Describe each tool as you would for a new teammate: what it does, when to use it, and what each argument means.
+
+**Go deeper:** [Tool Calling](../../ai-engineering/agents/tool-calling.mdx)
+
+## How can an LLM call external APIs?
+
+> "It can't, directly. The model only writes text. To let it 'call' an API, I wrap the API in a **tool**: a function in my code, with a schema. The model asks for the tool with some arguments. My code checks the arguments, adds the API key, calls the API with a timeout, and sends a short version of the response back to the model. So the model chooses **what** to call, and my code controls **how**."
+
+What the tool's code does around the API call:
+
+- **Checks the arguments** before anything runs.
+- **Holds the API key.** The key is never in the prompt, so the model can't leak it.
+- **Sets a timeout, and retries** temporary errors.
+- **Trims the response** to the fields the model needs. A huge JSON response wastes tokens and can confuse the model.
+- **Turns errors into plain words**, like "Order 123 not found".
+
+**Trap:** giving the model one general `http_request` tool that can call any URL. It's hard to secure and hard for the model to use well. Make one narrow tool per action, like `get_order` and `refund_order`.
+
+**Go deeper:** [Tool Calling](../../ai-engineering/agents/tool-calling.mdx) · [Common Interview Questions #8](../common-questions.mdx#q8)
+
+## What is the agent execution loop?
+
+> "Send the conversation and the list of tools to the model. If it answers with text, it's done. If it asks for a tool, run the tool, add the result to the conversation, and call the model again. Repeat, but never more than a set number of steps."
+
+Here is the loop with a pretend model, so you can run it without an API key. The two things that make it safe are the `try`/`catch` and the step limit:
+
+```js tab="JavaScript" tab-group="lang"
+// A pretend model: asks for the weather once, then answers.
+function fakeModel(messages) {
+    const last = messages[messages.length - 1];
+    if (last.role === "user") {
+        return { type: "tool_call", name: "get_weather", args: { city: "London" } };
+    }
+    return { type: "answer", text: `It's ${last.content}.` };
+}
+
+const tools = {
+    get_weather: ({ city }) => `12°C and cloudy in ${city}`,
+};
+
+function runAgent(question, maxSteps = 5) {
+    const messages = [{ role: "user", content: question }];
+
+    for (let step = 1; step <= maxSteps; step++) {
+        const reply = fakeModel(messages);
+        if (reply.type === "answer") {
+            return reply.text; // the model is done
+        }
+
+        let result;
+        try {
+            result = tools[reply.name](reply.args);
+        } catch (error) {
+            result = `Error: ${error.message}`; // the model sees the error and can try again
+        }
+        console.log(`Step ${step}: ${reply.name} -> ${result}`);
+        messages.push({ role: "tool", content: result });
+    }
+
+    return "Stopped: too many steps."; // never loop forever
+}
+
+console.log(runAgent("What's the weather in London?"));
+// Step 1: get_weather -> 12°C and cloudy in London
+// It's 12°C and cloudy in London.
+```
+
+```python tab="Python" tab-group="lang"
+# A pretend model: asks for the weather once, then answers.
+def fake_model(messages):
+    last = messages[-1]
+    if last["role"] == "user":
+        return {"type": "tool_call", "name": "get_weather", "args": {"city": "London"}}
+    return {"type": "answer", "text": f"It's {last['content']}."}
+
+
+tools = {
+    "get_weather": lambda city: f"12°C and cloudy in {city}",
+}
+
+
+def run_agent(question, max_steps=5):
+    messages = [{"role": "user", "content": question}]
+
+    for step in range(1, max_steps + 1):
+        reply = fake_model(messages)
+        if reply["type"] == "answer":
+            return reply["text"]  # the model is done
+
+        try:
+            result = tools[reply["name"]](**reply["args"])
+        except Exception as error:
+            result = f"Error: {error}"  # the model sees the error and can try again
+        print(f"Step {step}: {reply['name']} -> {result}")
+        messages.append({"role": "tool", "content": result})
+
+    return "Stopped: too many steps."  # never loop forever
+
+
+print(run_agent("What's the weather in London?"))
+# Step 1: get_weather -> 12°C and cloudy in London
+# It's 12°C and cloudy in London.
+```
+
+The full version, the way coding rounds ask for it, is in [Write an Agent Loop](../coding-rounds/agent-loop.mdx).
+
+**Go deeper:** [The Agent Loop](../../ai-engineering/agents/agent-loop.mdx)
+
+## How do you prevent infinite loops?
+
+> "I never trust the model to stop on its own. I put hard limits in the code: a **maximum number of steps**, a **time limit**, and a **token or cost budget** for each task. I also catch the model repeating itself: if it calls the same tool with the same arguments again, I stop it, or tell it the result hasn't changed. And when a limit is hit, I don't just crash. I return what it has done so far, say what's missing, and hand over to a person if needed."
+
+- **Maximum steps.** Pick the number from what normal tasks need, by looking at your traces, and add some room.
+- **Repeated-call check.** Remember each tool call and its arguments. On a repeat, reply with "You already called this with the same arguments. The result was X. Try something else, or answer."
+- **Time and cost budgets** per task, so a slow or stuck agent can't run for minutes and burn money.
+- **A clear "done".** Tell the model in the system prompt when the task is finished, or give it a `finish` tool to call.
+- **A graceful stop.** When a limit is hit, return a partial result and log the run, so you can see why it got stuck.
+
+**Likely follow-up:** "Why do agents get stuck in loops?"
+
+**Answer:** "Usually a tool keeps failing or returns something unclear, so the model keeps trying the same thing. Or the goal is vague, so it never knows it's done. Clear error messages and a clear 'done' condition fix most loops."
+
+**Trap:** setting the step limit very high "just in case". Then a stuck agent burns money for minutes before anything stops it.
+
+**Go deeper:** [The Agent Loop](../../ai-engineering/agents/agent-loop.mdx) · [Safe and Reliable Agents](../../ai-engineering/agents/agent-safety.mdx)
+
+## How do you handle failed tool calls?
+
+> "First, I stop bad calls before they run: I **check the arguments** against the schema and the business rules. If a call still fails, I don't crash the agent. I send the error back to the model **as the tool result**, in plain words like 'Order 123 not found', so it can fix its arguments or try another way. For temporary errors, like timeouts and rate limits, my code **retries with backoff** before the model even sees them. Actions that change things get an **idempotency key**, so a retry can't charge or refund twice. And if it keeps failing, the agent stops and **hands over to a person** instead of guessing."
+
+| What went wrong | Example | What to do |
+| --- | --- | --- |
+| Bad arguments | A missing city, a date in the wrong format | Reject before calling, and send the validation error to the model |
+| A temporary error | Timeout, 429 Too Many Requests, 503 | Retry in code with backoff, then report it if it still fails |
+| A permanent error | 404 Not Found, 403 Forbidden | Don't retry. Tell the model plainly |
+| It keeps failing | Three failures in a row | Stop, use a fallback, or hand over to a person |
+
+An **idempotency key** is a unique ID sent with a request that changes something. If the same request arrives twice, the server sees the same key and does the action only once.
+
+**Trap:** sending a raw stack trace or a whole error page back to the model. Send a short, clear message it can act on, and log the full error for yourself. Also check results in code: a model can claim "Done, refunded!" when the tool actually failed.
+
+**Go deeper:** [Tool Calling](../../ai-engineering/agents/tool-calling.mdx) · [Rate Limits, Errors and Retries](../../ai-engineering/llm-apis/errors-and-retries.mdx) · [Retry with Backoff](../coding-rounds/retry-with-backoff.mdx)
+
+## What are multi-agent systems?
+
+> "A multi-agent system splits a job across several agents, each with its own instructions and tools. The usual shape is a **lead agent** that plans and hands sub-tasks to **sub-agents**, for example one to research and one to review, and then combines their results. It helps when the work splits into independent parts that can run in parallel, or when a single agent would need too many tools and too much context. The cost is more model calls, more tokens, and new ways to fail, like one agent passing wrong information to another. So I start with one agent, and split only when I can show it helps."
+
+**Likely follow-up:** "How do the agents talk to each other?"
+
+**Answer:** "Usually the lead agent calls each sub-agent like a tool: it passes in a task and gets a short result back. Each sub-agent works in its own clean context, which is one of the main benefits. The lead agent's context stays small, because it only sees the results."
+
+**Trap:** building a team of agents for a task one agent handles fine. More agents means more cost, more latency, and harder debugging.
+
+**Go deeper:** [Multi-Agent Systems](../../ai-engineering/agents/multi-agent.mdx)
+
+## Workflow or agent: how do you choose?
+
+> "In a **workflow**, my code decides the steps: classify the message, then look up the order, then write the reply. In an **agent**, the model decides the steps as it goes. Workflows are cheaper, faster, predictable and easy to test, so I use one whenever I can write the steps down in advance. I use an agent only when the steps can't be known ahead of time, like finding and fixing a bug, and the task is worth the extra cost and risk."
+
+| Choose a workflow when | Choose an agent when |
+| --- | --- |
+| The steps are known, and the same each time | The steps depend on what it finds along the way |
+| You need speed, low cost and predictable results | The task is open-ended and worth the extra cost |
+| Mistakes are expensive | You can limit what it can do, and check its work |
+
+For example, answering a support email (classify it, look up the order, draft a reply) is a **workflow**. "Find out why the build is failing and fix it" is an **agent**.
+
+**Trap:** starting with an agent because it sounds impressive. Interviewers want to hear "I'd start with the simplest thing that works".
+
+**Go deeper:** [Workflows vs Agents](../../ai-engineering/agents/workflows-vs-agents.mdx)
+
+<Callout title="Remember this" type="success">
+  - An agent is an LLM in a **loop with tools**, where **the model decides** the next step. If your code decides, it's a workflow.
+  - Function calling: the model **asks**, and your code **checks and runs** it. The model never calls an API itself.
+  - Wrap each API in a **narrow tool** that holds the key, sets a timeout, and trims the response.
+  - Stop loops **in code**: maximum steps, time and cost budgets, a repeated-call check, and a graceful result when a limit is hit.
+  - Failed tools: check arguments first, **retry temporary errors** in code, send **clear errors back to the model**, use idempotency keys for actions that change things, and hand over to a person when stuck.
+  - Workflows before agents, and one agent before many: **start with the simplest thing that works**.
+</Callout>

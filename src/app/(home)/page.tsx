@@ -1,5 +1,16 @@
 import Link from 'next/link';
-import { ArrowRight, Atom, Binary, Boxes, FileCode, GitBranch, Network, type LucideIcon } from 'lucide-react';
+import {
+  ArrowRight,
+  Atom,
+  Binary,
+  Bot,
+  Boxes,
+  BrainCircuit,
+  FileCode,
+  GitBranch,
+  Network,
+  type LucideIcon,
+} from 'lucide-react';
 import { source, type Track } from '@/lib/source';
 import { TrackProgress } from '@/components/track-progress';
 import { ResetProgressButton } from '@/components/reset-progress-button';
@@ -12,6 +23,8 @@ const TRACK_CARDS: { track: Track; title: string; icon: LucideIcon; iconClass: s
   { track: 'low-level-design', title: 'Low-Level Design', icon: Boxes, iconClass: 'bg-teal-500/10 text-teal-700' },
   { track: 'react', title: 'React', icon: Atom, iconClass: 'bg-cyan-500/10 text-cyan-700' },
   { track: 'git', title: 'Git', icon: GitBranch, iconClass: 'bg-orange-500/10 text-orange-700' },
+  { track: 'ai-engineering', title: 'AI Engineering', icon: BrainCircuit, iconClass: 'bg-violet-500/10 text-violet-700' },
+  { track: 'ai-interviews', title: 'AI Interviews', icon: Bot, iconClass: 'bg-rose-500/10 text-rose-700' },
 ];
 
 export default function HomePage() {

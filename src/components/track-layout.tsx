@@ -39,7 +39,7 @@ function trackTree(track: Track) {
 }
 
 // Top-level pages that are guides, not lessons. They keep their own icon.
-const GUIDE_PAGES = ['interview-framework', 'cheat-sheet', 'revision'];
+const GUIDE_PAGES = ['interview-framework', 'cheat-sheet', 'revision', 'glossary'];
 // In these tracks the first page is a lesson, not a "Start Here" guide.
 const TRACKS_WITH_LESSON_INDEX: Track[] = ['git'];
 

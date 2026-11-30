@@ -1,0 +1,172 @@
+---
+title: "Design a Document Q&A App"
+description: "Answer questions from company documents, with sources."
+icon: FileSearch
+---
+
+<Callout title="About this question">
+  **Difficulty:** Intermediate. **Builds on:** [RAG](../questions/rag.mdx),
+  [Embeddings and Vector Databases](../questions/embeddings-and-vector-databases.mdx),
+  [AI Security and Reliability](../questions/security.mdx), [LLM Evaluation and Testing](../questions/evals.mdx),
+  [Change Data Capture](../../system-design/distributed-systems/change-data-capture.mdx),
+  [Authentication vs Authorization](../../system-design/reliability-security/authn-vs-authz.mdx).
+  The short answer is [Common Interview Questions #4](../common-questions.mdx#q4).
+</Callout>
+
+## Understand the problem
+
+Employees at a big company ask questions like "How many vacation days do I get in Germany?" or "How do I get access to the production database?". The answers are spread across thousands of documents in Confluence, Google Drive and SharePoint. We build a chat app that answers from those documents and shows where each answer came from.
+
+The core is [RAG](../questions/rag.mdx): find the right pieces of the documents first, then let the model answer from them. What makes it a real system design question is everything around that: keeping thousands of documents **fresh**, making sure nobody sees a document they **may not see**, handling **follow-up questions**, and **measuring** whether the answers are right.
+
+## Step 1: Clarify the requirements
+
+Questions to ask:
+
+- "Which sources? Only Confluence, or also Drive, SharePoint and PDFs?"
+- "How many documents, and how often do they change?"
+- "May everyone see every document, or do permissions differ?" (They almost always differ. Ask anyway.)
+- "Is 'I couldn't find this' an acceptable answer?"
+- "Can the documents leave the company, to an outside model provider?"
+
+### Functional requirements
+
+1. Employees ask questions in plain English, including follow-ups, and get an answer from the company's documents.
+2. Every answer **cites its sources** with links.
+3. An employee only gets answers from documents **they are allowed to see**.
+
+**Out of scope:** taking actions (like requesting access for the user), and uploading your own files.
+
+### Non-functional requirements
+
+1. **Fast:** the first words within about 2 seconds, then the answer streams.
+2. **Fresh:** an edited document shows up in answers within about 15 minutes. A deleted one disappears just as fast.
+3. **Correct and grounded:** answers come only from the sources. When the sources don't cover it, say so.
+4. **Secure:** no permission leaks, ever. This one beats every other requirement.
+
+### Assumptions
+
+- 50,000 employees, each asking about 5 questions a day: 250,000 a day, about **3 per second**, maybe 10 at peak. Easy for normal servers.
+- 2 million documents, about 10 chunks each: **20 million chunks**. With embeddings of 1,024 numbers (4 bytes each), that's 20 million × 4 KB = about **80 GB** of vectors. One good vector database handles that.
+
+The math tells us something useful: **scale is not the hard part here. Freshness, permissions and quality are.**
+
+## Step 2: High-level design
+
+```mermaid
+flowchart LR
+  subgraph Ingestion ["Ingestion: keeps the index fresh"]
+    Src["Confluence, Drive,<br/>SharePoint"]:::external --> Conn["Connectors"]:::service --> Q["Change queue"]:::queue --> Work["Index workers<br/>chunk + embed"]:::service
+  end
+  Work --> Index[("Search index<br/>vectors, keywords,<br/>allowed groups")]:::db
+  User["Employee"]:::client --> API["Chat API<br/>(signed in)"]:::lb --> Orch["Orchestrator"]:::service
+  Orch --> Index
+  Orch --> Rerank["Reranker"]:::service
+  Orch --> GW["LLM Gateway"]:::lb --> LLM["Model provider"]:::external
+  Orch --> Store[("Conversations<br/>+ traces")]:::db
+```
+
+One question, step by step. An employee in Germany already asked about vacation days, and now types "What about parental leave?":
+
+1. **Sign-in:** the Chat API knows who the employee is, and looks up their groups (like `all-staff`, `germany`, `engineering`).
+2. **Rewrite:** the orchestrator turns the follow-up into a full question, using the chat history: "What is the parental leave policy in Germany?"
+3. **Search:** it runs keyword search and vector search at the same time, **filtered to documents the employee's groups may see**, and merges the two lists.
+4. **Rerank:** a reranker scores the top 50 chunks against the question and keeps the best 5.
+5. **Answer:** the prompt gets the 5 chunks, each with an ID, and the instruction "answer only from these sources, cite them like [1], and say so if they don't contain the answer". The model's answer streams back.
+6. **Save:** the conversation, the chunk IDs used, and the cost go into the store, so we can debug and measure later.
+
+## Step 3: Deep dives
+
+### 1. Ingestion and freshness
+
+Each source gets a **connector**: a small service that knows that source's API.
+
+- **Finding changes:** use the source's change webhooks when it has them, and otherwise poll for "modified since my last check" every few minutes. Every change goes onto a queue, so a burst of edits doesn't overload the workers.
+- **Only redo what changed:** a worker splits the edited document into chunks and keeps a **hash** (a fingerprint) of each chunk's text. Only chunks whose hash changed get embedded again. That saves most of the embedding cost.
+- **Deletes are easy to forget.** When a document is deleted or archived, its chunks must leave the index too. Otherwise the bot keeps quoting a policy that no longer exists. Once a day, also compare the full list of documents with the index, to catch any deletes that were missed.
+- **Changing the embedding model** means re-embedding everything, because vectors from different models can't be compared. Build a new index next to the old one, then switch over.
+
+### 2. Permissions, filtered during retrieval
+
+This is the deep dive that interviewers care about most.
+
+- Each chunk is stored with its document's **allowed groups**, copied from the source system.
+- Every search is filtered by the asking employee's groups. Documents they may not see are **never retrieved**, so they never reach the prompt.
+- Permission changes must sync fast. If someone is removed from the `finance` group, the next question must already stop finding finance documents. Treat permission changes like document changes: they go on the same queue, with high priority.
+
+> "I filter by permissions during retrieval, not after. If a secret document reaches the prompt, no instruction can reliably stop the model from leaking it."
+
+**Trap:** checking permissions on the final answer, or only on the links shown to the user. By then, the secret text has already been in the prompt.
+
+### 3. Retrieval quality: rewriting, hybrid search and reranking
+
+- **Rewrite follow-ups.** "What about Germany?" means nothing to a search index on its own. A small, cheap model rewrites it into a full question using the chat history.
+- **Hybrid search.** Vector search finds the same meaning in different words ("time off after a baby" finds "parental leave"). Keyword search finds exact terms, like `VPN-403` or a product name. Run both, then merge the two lists with **reciprocal rank fusion**: each chunk scores `1 / (60 + its rank)` in each list, and the scores are added up. Chunks near the top of both lists win.
+- **Rerank.** A reranker reads the question and each chunk together, so it judges relevance better than the first search. Run it on the top 50 only, because it's slower.
+- **Chunking.** Split documents along their headings, with a little overlap, and add the document title and section heading to each chunk. A chunk that says "This applies to all employees" is useless without knowing which policy it belongs to.
+
+### 4. Citations and "I don't know"
+
+- Give each chunk an ID in the prompt, and ask the model to cite IDs like `[1]` after each claim. The app turns those IDs into links to the document and section.
+- **Check the citations in code:** each cited ID must be one of the chunks we actually sent. An answer with no citations is a warning sign.
+- **Say "I don't know" on purpose.** If even the best reranked chunk scores below a threshold, don't call the model at all. Answer "I couldn't find this in the documents", and suggest where to ask. A clear "I don't know" is far better than a made-up policy.
+
+## Step 4: Evals and monitoring
+
+**Offline, before every change:**
+
+- An eval set of a few hundred real questions. Each one has the document that answers it and the key facts the answer must contain. Include questions the documents **don't** answer, and questions about documents the test user **may not** see.
+- **Retrieval:** is the right document in the top 5? (recall@5)
+- **Faithfulness:** is every claim backed by a cited chunk? An LLM judge with a clear rubric checks this, and you compare it with human grades on a sample first.
+- **Correctness:** does the answer contain the expected key facts?
+- **Permissions:** must be **zero** leaks on the permission test questions. Any leak blocks the release.
+
+**Online, after launch:**
+
+- Thumbs up and down, with an optional "what was wrong?".
+- "I don't know" rate. If it jumps, retrieval or ingestion has probably broken.
+- How often the cited document was actually opened.
+- Latency, cost per question, and how old the index is (time since the last successful sync per source).
+- A sample of real conversations graded every week. Bad answers become new eval cases.
+
+## Follow-up questions
+
+<Accordions>
+<Accordion title="Why not put all the documents in a model with a huge context window?">
+
+20 million chunks don't fit in any context window. Even for a smaller set, sending everything on every question is slow and expensive, permissions get much harder, and models miss facts buried in the middle of a long context. Retrieval sends only the few chunks that matter.
+
+</Accordion>
+<Accordion title="Two documents disagree. What does the bot do?">
+
+Store each chunk's last-updated date and pass it to the model. Tell the model to prefer the newer document, and to mention the conflict when it matters: "The 2024 policy says 20 days, but an older page says 18." Also report conflicting documents to their owners, so the content gets fixed.
+
+</Accordion>
+<Accordion title="The documents may not leave the company. What changes?">
+
+Run an open-weight model and the embedding model inside the company's own cloud account, or use a provider's private deployment with a contract that it keeps no data. The design stays the same. Only the boxes behind the LLM Gateway change, which is one reason to have a gateway.
+
+</Accordion>
+<Accordion title="How would you handle tables and scanned PDFs?">
+
+Turn them into text before chunking. Scanned PDFs need OCR (reading text from images). Keep tables together in one chunk, as Markdown, and don't split a table across chunks. Test these files in the eval set, because they're where retrieval fails most.
+
+</Accordion>
+</Accordions>
+
+## What the interviewer expects
+
+- Two paths: **ingestion** (connectors, a queue, chunk and embed, re-embed only what changed, handle deletes) and **answering** (rewrite, hybrid search, rerank, generate with citations).
+- **Permissions filtered during retrieval**, and fast syncing of permission changes.
+- A deliberate **"I don't know"**, instead of guessing.
+- **Evals** for retrieval, faithfulness and permissions, plus feedback from production.
+- Senior candidates: spotting that scale is easy here and that freshness and permissions are hard, and talking about index rebuilds, model changes and data that may not leave the company.
+
+<Callout title="Remember this" type="success">
+  - Document Q&A = **RAG + freshness + permissions + evals**. Scale is usually the easy part.
+  - **Ingestion:** connectors, a change queue, re-embed only chunks whose hash changed, and **remove deleted documents**.
+  - **Permissions:** store allowed groups on every chunk and **filter during retrieval**, never after the answer.
+  - **Retrieval:** rewrite follow-ups into full questions, **hybrid search** merged with reciprocal rank fusion, then **rerank** the top 50.
+  - **Citations** checked in code, and a deliberate **"I don't know"** when the best match is weak.
+  - Evals: recall@5, faithfulness, correctness, and **zero permission leaks**.
+</Callout>

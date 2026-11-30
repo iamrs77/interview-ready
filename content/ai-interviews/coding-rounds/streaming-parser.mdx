@@ -1,0 +1,290 @@
+---
+title: "Parse a Streaming Response"
+description: "Read server-sent events chunk by chunk."
+icon: Waves
+---
+
+<Callout title="About this question">
+  **Difficulty:** Medium. **What it tests:** buffering text that arrives in random pieces, and knowing how LLM streaming really works.
+  **Time:** 20 to 30 minutes.
+  **Builds on:** [Common Interview Questions #13](../common-questions.mdx#q13), [Streaming Responses](../../ai-engineering/llm-apis/streaming.mdx),
+  [Polling, WebSockets and SSE](../../system-design/foundations/polling-websockets-sse.mdx).
+</Callout>
+
+## The problem
+
+"An LLM API streams its answer as **server-sent events** (SSE). The network delivers the text in **chunks** of any size, so a chunk can end in the middle of a line, or even in the middle of a word. Write a function that reads the chunks and gives back the answer's text pieces in order, stopping at `[DONE]`."
+
+**Server-sent events** are a simple text format for a server to push messages over one HTTP response. Each event is one or more lines like `data: ...`, and **a blank line ends the event**. Here the answer "Hello world!" arrives in 4 chunks, cut in awkward places:
+
+```
+chunk 1:  data: {"text":"Hel"}⏎⏎data: {"te
+chunk 2:  xt":"lo"}⏎
+chunk 3:  ⏎: keep-alive⏎⏎da
+chunk 4:  ta: {"text":" wor"}⏎⏎data: {"text":"ld!"}⏎⏎data: [DONE]⏎⏎
+
+(⏎ is a new line. Two in a row make the blank line that ends an event.)
+
+Output: "Hel", "lo", " wor", "ld!"  →  "Hello world!"
+```
+
+## Questions to ask first
+
+- **What does each event's data look like?** We'll use `{"text":"..."}`. Each provider uses its own JSON, so we'll keep that part in one place. (See the follow-ups.)
+- **How does the stream end?** With `data: [DONE]`, which isn't JSON. OpenAI's Chat Completions API ends this way.
+- **Are there other kinds of lines?** Yes. A line starting with `:` is a comment, often sent as a keep-alive. `event:`, `id:` and `retry:` lines are fields we can skip here.
+- **Return the whole answer, or each piece as it arrives?** Each piece, so the UI can show text as it comes. The caller can join them.
+
+## The approach
+
+Keep a **buffer**: the text we've received but haven't used yet.
+
+1. When a chunk arrives, add it to the buffer.
+2. While the buffer contains a **blank line** (`\n\n`), cut off everything before it. That's one complete event.
+3. Read the event's `data:` lines. If the data is `[DONE]`, stop. Otherwise, parse the JSON and hand back its text.
+4. Whatever is left in the buffer is an **unfinished event**. Keep it, and wait for the next chunk.
+
+The key point: **never parse a chunk on its own**. Chunk 1 ends with `data: {"te`, which isn't valid JSON yet. Only the buffer knows where events really end.
+
+## Solution
+
+The pretend network below yields the 4 chunks with a tiny delay, the way a real connection would. In real code, the chunks come from the HTTP response.
+
+```js tab="JavaScript" tab-group="lang"
+// A pretend network: yields the chunks one by one, with a tiny delay, like a real connection.
+async function* fakeNetwork(chunks) {
+    for (const chunk of chunks) {
+        await new Promise((resolve) => setTimeout(resolve, 5));
+        yield chunk;
+    }
+}
+
+// The data of one event: its "data:" lines joined with "\n", or null if it has none.
+function readData(rawEvent) {
+    const dataLines = [];
+
+    for (const line of rawEvent.split("\n")) {
+        if (line.startsWith("data:")) {
+            let value = line.slice(5);
+            // One space after the colon is optional, and not part of the value.
+            if (value.startsWith(" ")) {
+                value = value.slice(1);
+            }
+            dataLines.push(value);
+        }
+        // Other lines are skipped: ": comments", "event:", "id:" and "retry:".
+    }
+
+    if (dataLines.length === 0) {
+        return null;
+    }
+    return dataLines.join("\n");
+}
+
+// Reads SSE chunks and yields the text pieces (deltas) one by one.
+async function* textDeltas(stream) {
+    let buffer = "";
+
+    for await (const chunk of stream) {
+        // Some servers end lines with "\r\n". Turn them into "\n" first.
+        buffer = (buffer + chunk).replace(/\r\n/g, "\n");
+
+        // A blank line ends an event. Handle every complete event in the buffer.
+        let end = buffer.indexOf("\n\n");
+        while (end !== -1) {
+            const rawEvent = buffer.slice(0, end);
+            buffer = buffer.slice(end + 2);
+
+            const data = readData(rawEvent);
+            if (data === "[DONE]") {
+                return;
+            }
+            if (data !== null) {
+                yield JSON.parse(data).text;
+            }
+
+            end = buffer.indexOf("\n\n");
+        }
+        // Whatever is left is an unfinished event. Keep it for the next chunk.
+    }
+}
+
+// The answer arrives in 4 network chunks, cut in awkward places.
+const chunks = [
+    'data: {"text":"Hel"}\n\ndata: {"te',
+    'xt":"lo"}\n',
+    '\n: keep-alive\n\nda',
+    'ta: {"text":" wor"}\n\ndata: {"text":"ld!"}\n\ndata: [DONE]\n\n',
+];
+
+let answer = "";
+for await (const delta of textDeltas(fakeNetwork(chunks))) {
+    console.log(`delta: ${JSON.stringify(delta)}`);
+    answer += delta;
+}
+console.log(`answer: ${answer}`);
+// delta: "Hel"
+// delta: "lo"
+// delta: " wor"
+// delta: "ld!"
+// answer: Hello world!
+```
+
+```python tab="Python" tab-group="lang"
+import asyncio
+import json
+
+
+# A pretend network: yields the chunks one by one, with a tiny delay, like a real connection.
+async def fake_network(chunks):
+    for chunk in chunks:
+        await asyncio.sleep(0.005)
+        yield chunk
+
+
+# The data of one event: its "data:" lines joined with "\n", or None if it has none.
+def read_data(raw_event):
+    data_lines = []
+
+    for line in raw_event.split("\n"):
+        if line.startswith("data:"):
+            value = line[5:]
+            # One space after the colon is optional, and not part of the value.
+            if value.startswith(" "):
+                value = value[1:]
+            data_lines.append(value)
+        # Other lines are skipped: ": comments", "event:", "id:" and "retry:".
+
+    if not data_lines:
+        return None
+    return "\n".join(data_lines)
+
+
+# Reads SSE chunks and yields the text pieces (deltas) one by one.
+async def text_deltas(stream):
+    buffer = ""
+
+    async for chunk in stream:
+        # Some servers end lines with "\r\n". Turn them into "\n" first.
+        buffer = (buffer + chunk).replace("\r\n", "\n")
+
+        # A blank line ends an event. Handle every complete event in the buffer.
+        end = buffer.find("\n\n")
+        while end != -1:
+            raw_event = buffer[:end]
+            buffer = buffer[end + 2:]
+
+            data = read_data(raw_event)
+            if data == "[DONE]":
+                return
+            if data is not None:
+                yield json.loads(data)["text"]
+
+            end = buffer.find("\n\n")
+        # Whatever is left is an unfinished event. Keep it for the next chunk.
+
+
+# The answer arrives in 4 network chunks, cut in awkward places.
+chunks = [
+    'data: {"text":"Hel"}\n\ndata: {"te',
+    'xt":"lo"}\n',
+    '\n: keep-alive\n\nda',
+    'ta: {"text":" wor"}\n\ndata: {"text":"ld!"}\n\ndata: [DONE]\n\n',
+]
+
+
+async def main():
+    answer = ""
+    async for delta in text_deltas(fake_network(chunks)):
+        print(f"delta: {json.dumps(delta)}")
+        answer += delta
+    print(f"answer: {answer}")
+
+
+asyncio.run(main())
+# delta: "Hel"
+# delta: "lo"
+# delta: " wor"
+# delta: "ld!"
+# answer: Hello world!
+```
+
+## How it works
+
+Follow the buffer through the 4 chunks:
+
+| Chunk arrives | Complete events found | Left in the buffer |
+| --- | --- | --- |
+| 1 | `data: {"text":"Hel"}` → **"Hel"** | `data: {"te` |
+| 2 | none: there's only one `\n` so far | `data: {"text":"lo"}\n` |
+| 3 | `data: {"text":"lo"}` → **"lo"**, then `: keep-alive` → a comment, skipped | `da` |
+| 4 | **" wor"**, **"ld!"**, then `[DONE]` → stop | (we stopped) |
+
+- **`textDeltas` is an async generator.** It hands back each piece as soon as its event is complete, so the screen can update word by word. The caller joins the pieces.
+- **`readData`** keeps only the `data:` lines. If an event has several, their values are joined with `\n`, which is what the SSE format says to do.
+- **The `\r\n` fix** runs on the whole buffer, so it still works when a chunk ends between the `\r` and the `\n`.
+
+**Time:** O(total length of the stream), plus the copying when we cut events off the front of the buffer. Events are small, so that's fine.
+
+## Edge cases
+
+| Case | What happens |
+| --- | --- |
+| A chunk ends mid-line, mid-word or between the two `\n`s of a blank line | The partial event waits in the buffer until it's complete |
+| Several events in one chunk | The `while` loop handles all of them |
+| Comment lines (`: keep-alive`) or `event:` / `id:` / `retry:` lines | Skipped. An event with no `data:` lines gives `null` and is ignored |
+| `data:` with no space after the colon | Works: the space is optional |
+| Lines ending in `\r\n` | Turned into `\n` first |
+| Events after `[DONE]` | Never read: we return at `[DONE]` |
+| The stream ends without `[DONE]` | The loop just ends. You get the text so far, but **you can't tell it was cut off**. See the follow-ups |
+| A character like `é` or an emoji split across two chunks of **bytes** | The parser above works on text. Turning bytes into text must handle split characters, and `TextDecoderStream` in the browser does |
+
+## Follow-ups
+
+**"How do you use this in the browser?"**
+
+`fetch` gives you the response body as a stream of **bytes**. `TextDecoderStream` turns it into text, and it correctly handles a character whose bytes are split across two chunks. Wrap the reader in a small async generator, and it plugs straight into `textDeltas`. This part only runs in a browser, so it's JavaScript only, with no Run button:
+
+```js noRun
+// Turn a fetch response into the stream of text chunks that textDeltas reads.
+async function* chunksFrom(response) {
+    const reader = response.body.pipeThrough(new TextDecoderStream()).getReader();
+    while (true) {
+        const { done, value } = await reader.read();
+        if (done) {
+            return;
+        }
+        yield value;
+    }
+}
+
+const response = await fetch("/api/chat", { method: "POST", body: JSON.stringify({ message: "Hi" }) });
+for await (const delta of textDeltas(chunksFrom(response))) {
+    answerElement.textContent += delta; // show each piece as it arrives
+}
+```
+
+The browser should call **your server**, never the model API directly, because the API key must stay on the server. See [Common Interview Questions #13](../common-questions.mdx#q13).
+
+**"Do real providers send exactly this?"**
+
+The SSE framing is the same: `data:` lines and blank lines. The JSON inside, and how the stream ends, differ:
+
+| Provider API | Where the text is | How the stream ends |
+| --- | --- | --- |
+| OpenAI Chat Completions | `choices[0].delta.content` | `data: [DONE]` |
+| Anthropic Messages | `delta.text`, in events named `content_block_delta` | an event named `message_stop` |
+
+So real code also reads the `event:` line, and changes the one line that pulls the text out of the JSON. In production, the providers' official SDKs do all of this parsing for you. The interview question checks that you understand what they do.
+
+**"The connection drops halfway. What then?"**
+
+You've shown part of the answer. First, **notice it**: if the stream ends without `[DONE]` (or the provider's end event), the answer was cut off. Add one line after the loop in `textDeltas`: `throw new Error("The stream ended early")`. Then keep the text you have, show that it's incomplete, and offer a **retry**. Most LLM APIs can't continue a stream from the middle, so a retry starts the answer again. To let a browser reconnect without starting again, your own server can keep the answer so far in a buffer, as in [Design ChatGPT](../../system-design/questions/chatgpt.mdx).
+
+<Callout title="Remember this" type="success">
+  - SSE: each event is `data:` lines, and **a blank line ends the event**. Lines starting with `:` are comments.
+  - Network chunks can split anywhere. **Add each chunk to a buffer**, take out only **complete** events, and keep the rest for the next chunk.
+  - Stop at `[DONE]` (or the provider's end event). **A stream that ends without it was cut off.**
+  - Hand back each piece **as it arrives** (an async generator), so the UI can show text word by word.
+  - In the browser, `TextDecoderStream` turns bytes into text safely. In production, the provider SDKs do this parsing for you.
+</Callout>

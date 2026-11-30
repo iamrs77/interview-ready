@@ -1,0 +1,147 @@
+---
+title: "How to Answer AI System Design"
+description: "A step-by-step plan for any \"design an AI feature\" question."
+icon: Compass
+---
+
+"Design a chatbot for our help docs." "Design a support agent that can give refunds." "Design semantic search for our shop." These are **AI system design** questions. They are normal [system design](../../system-design/interview-framework.mdx) questions with an AI model in the middle.
+
+You don't design the model. You treat it as a **black box** you call over an API. You design everything around it. Three things make that different from a normal system:
+
+- **The model can be wrong.** It can sound sure and still make things up. So the design needs grounding, checks, and a plan for when it's wrong.
+- **Each call is slow and costs money.** A big model can take seconds to answer, and you pay for every token. So you can't call it everywhere, every time.
+- **Quality must be measured.** You can't unit-test "is this answer good?" with one `assert`. So the design needs **evals**: a set of test questions and a way to score the answers.
+
+This page gives you one plan to follow for every AI design question. We use one example the whole way: **"Design a chatbot that answers questions from our help docs."**
+
+## The 4 steps at a glance
+
+```mermaid
+flowchart LR
+  A["1. Clarify"] --> B["2. High-level design"] --> C["3. Deep dives"] --> D["4. Evals and monitoring"]
+```
+
+| Step | What you do | Time (45-minute interview) |
+| --- | --- | --- |
+| 1. Clarify | Agree on users, data, actions, and **what good looks like** | about 7 min |
+| 2. High-level design | Draw the boxes, and walk one request through them | about 12 min |
+| 3. Deep dives | Go deep on the 2 or 3 AI parts that matter most here | about 17 min |
+| 4. Evals and monitoring | Say how you'll know it works, and wrap up | about 9 min |
+
+The time for evals is not a typo. In AI interviews, **"how do you know it works?"** is the question behind every question. Leave real time for it.
+
+## Step 1: Clarify (about 7 minutes)
+
+Don't draw yet. Ask questions first. In an AI question, you ask the usual ones (users, scale, latency) **plus** a few that only AI systems need:
+
+| Ask about | Example question | Why it matters |
+| --- | --- | --- |
+| **Users and task** | "Who asks the questions: customers or employees?" | Decides tone, permissions, and how bad a wrong answer is |
+| **Data** | "Where do the answers come from? How many documents? How often do they change?" | Decides the retrieval design and how you keep it fresh |
+| **Actions** | "Does it only answer, or can it do things, like give refunds?" | Actions need tools, permissions and approvals |
+| **What good looks like** | "What's a good answer? Is 'I don't know' okay?" | This becomes your eval set and your quality bar |
+| **Cost of a mistake** | "What happens if it's wrong?" | A wrong recipe is fine. A wrong refund policy costs money |
+| **Scale and speed** | "How many questions a day? How fast must the first words appear?" | Decides model size, streaming and caching |
+| **Privacy** | "Is there personal or secret data?" | Decides what may go to an outside model, and what gets logged |
+
+Then write the requirements down.
+
+**Functional requirements** (what it does), top 3. For the help-docs chatbot:
+
+1. Users ask a question in plain English and get an answer from the help docs.
+2. Every answer shows its **sources**.
+3. If the docs don't cover it, the bot says so instead of guessing.
+
+**Non-functional requirements** (how well it does it), with numbers where you can:
+
+1. **Fast:** the first words appear within about 2 seconds, then the answer streams.
+2. **Correct:** answers stick to the docs. A rough bar: 9 out of 10 test questions answered correctly, and no made-up policies.
+3. **Cheap enough:** a few cents per conversation at most.
+4. **Safe:** no personal data in logs, and no answers from documents the user may not see.
+
+Say your **assumptions** out loud: "I'll assume 10,000 help articles, updated a few times a day, and about 100,000 questions a day. Is that okay?" Quick math only if it changes a decision. 100,000 questions a day is about 1 per second, so scale is easy here. Quality is the hard part.
+
+## Step 2: High-level design (about 12 minutes)
+
+Most AI systems have the same shape. There are two paths:
+
+- **Offline (ahead of time):** prepare the data. Load the documents, split them into chunks, embed them, and store them in an index.
+- **Online (for each request):** take the question, find the right data, build the prompt, call the model, check the answer, and send it back.
+
+```mermaid
+flowchart LR
+  subgraph Offline ["Offline: prepare the data"]
+    Docs["Help docs"]:::storage --> Ingest["Ingestion<br/>chunk + embed"]:::service --> Index[("Search index<br/>vectors + keywords")]:::db
+  end
+  subgraph Online ["Online: answer a question"]
+    User["User"]:::client --> App["App Service<br/>(orchestrator)"]:::service
+    App --> Index
+    App --> GW["LLM Gateway<br/>retries, fallback, cost"]:::lb --> LLM["Model provider"]:::external
+    App --> Logs[("Logs and traces")]:::db
+  end
+```
+
+The AI-specific boxes:
+
+- **Orchestrator:** your code that runs the steps: retrieve, build the prompt, call the model, check the answer. It's a normal service.
+- **Search index:** where the prepared data lives. Often a [vector database](../../system-design/advanced-components/vector-databases.mdx) plus keyword search.
+- **LLM gateway:** one place that calls the model providers. It handles timeouts, retries, falling back to another model, caching, rate limits and cost tracking.
+- **Logs and traces:** every prompt, retrieved chunk, answer and cost, so you can debug and measure.
+
+Then **walk one request through it**, step by step: "The user asks 'How do I reset my password?'. The app embeds the question, finds the 5 best chunks, puts them in the prompt with 'answer only from these sources', calls the model through the gateway, streams the answer back, and logs everything."
+
+**Start simple.** One model call with retrieval is the right first design for most questions. Add an agent, several models or several steps only when you can say why. Interviewers like hearing: "I'd start with a single call, and only make it an agent if the task needs several steps."
+
+## Step 3: Deep dives (about 17 minutes)
+
+Now make the design strong. Go back to your non-functional requirements. Pick the **2 or 3 topics that matter most for this question**, and say why you picked them. This checklist covers almost every AI question:
+
+| Topic | What to talk about | Go deeper |
+| --- | --- | --- |
+| **Data and retrieval** | Chunking, hybrid search, reranking, keeping the index fresh, permissions | [RAG](../questions/rag.mdx) |
+| **Prompt and context** | What goes into the prompt, in what order, and what to cut when it's too long | [Prompt Engineering](../questions/prompting.mdx) |
+| **Model choice and routing** | Big vs small model, sending easy requests to a cheap model, a fallback model | [Cost, Speed and Scale](../questions/production.mdx) |
+| **Tools and permissions** | Which actions the model can ask for, limits checked in code, human approval | [AI Agents and Tool Calling](../questions/agents.mdx) |
+| **Safety** | Prompt injection, personal data, checks on the output | [AI Security and Reliability](../questions/security.mdx) |
+| **Cost and latency** | Streaming, caching, smaller models, fewer tokens | [Cost, Speed and Scale](../questions/production.mdx) |
+| **Reliability** | Timeouts, retries with backoff, provider fallback, rate limits | [Retries, Backoff and Timeouts](../../system-design/messaging/retries-backoff-timeouts.mdx) |
+
+How to pick, by question type:
+
+- **Answers from documents** (help docs, company wiki): data and retrieval, permissions, citations.
+- **Takes actions** (support agent, booking assistant): tools and permissions, safety, handing over to a person.
+- **Search or ranking** (shop search, recommendations): latency, freshness, ranking quality. Usually no big model in the hot path.
+- **Chat at large scale** (a ChatGPT-style app): streaming, context management, cost, rate limits.
+
+For each fix, say the **tradeoff**:
+
+> "Reranking the top 50 chunks makes answers more accurate, because the best chunk ends up in the prompt more often. The downside is about 100 extra milliseconds and one more model to run."
+
+## Step 4: Evals and monitoring (about 9 minutes)
+
+Here you answer "how do you know it works?". Cover three things:
+
+1. **Offline evals, before launch:** an eval set of real questions with expected answers (start with 50 to 100), including tricky ones and ones the bot should refuse. Score retrieval (did it find the right document?), faithfulness (does the answer stick to the sources?), and correctness. Run it on every prompt or model change, like tests in CI.
+2. **Online monitoring, after launch:** thumbs up and down, how often users ask for a person, "I don't know" rate, latency, and cost per conversation. Grade a sample of real conversations every week.
+3. **The feedback loop:** bad answers from production become new eval cases, so the same mistake is caught next time.
+
+Then **wrap up** in about a minute: the biggest risks ("stale docs, and wrong answers about money"), what you'd measure first, and what you'd build next.
+
+## Common mistakes
+
+- **Starting with agents.** A multi-agent design for a question that needs one model call. Every box needs a reason.
+- **No evals.** Saying "we'd test it" without saying what you'd test or how you'd score it.
+- **Trusting the model.** Rules like "never refund over $50" written only in the prompt. Limits belong in **code**.
+- **Forgetting permissions.** Retrieval that can find documents the user may not see.
+- **A big model in the hot path** of something that must be instant, like search-as-you-type.
+- **No plan for failure:** what happens when the provider times out, or returns a rate-limit error?
+- **Designing the model.** You're asked to build around the model, not to train one, unless the question says so.
+
+<Callout title="Remember this" type="success">
+  - **4 steps:** Clarify → High-level design → Deep dives → Evals and monitoring. Leave real time for evals.
+  - Clarify the AI-only things: **data**, **actions**, **what good looks like**, and **the cost of a mistake**.
+  - Two paths: **offline** (prepare and index the data) and **online** (retrieve, prompt, call the model, check, respond).
+  - **Start simple:** one model call with retrieval. Add agents only with a reason.
+  - Pick the **2 or 3 deep dives** that matter for this question, and say the tradeoff of every choice.
+  - Rules and limits live **in code**, not in the prompt.
+</Callout>

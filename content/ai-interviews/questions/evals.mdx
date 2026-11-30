@@ -1,0 +1,223 @@
+---
+title: "LLM Evaluation and Testing"
+description: "Evaluating answers, LLM judges, hallucinations, eval datasets and production monitoring."
+icon: ClipboardCheck
+---
+
+Evals are how you prove an AI feature works. Almost every AI interview round touches them, because "how do you know it works?" is the question behind every other question.
+
+## How do you evaluate LLM responses?
+
+> "I don't judge by trying a few prompts by hand. I build an **eval set**, a list of test inputs with what a good answer looks like, and I score every response automatically, the same way every time. I use three kinds of grading: **code checks** for anything exact, like valid JSON, the right category or a required fact; an **LLM judge** with a rubric, for meaning, like correctness and tone; and **human review** on a sample, to check the judge. I run it on every prompt or model change and compare the scores, so I can see whether the change made things better or worse."
+
+| How it's graded | Good for | Weak spot |
+| --- | --- | --- |
+| **Code checks** | Format, exact answers, required facts, length, banned words | Can't judge meaning |
+| **LLM judge** | Correctness, relevance and tone, for thousands of answers | Has biases, so it must be checked |
+| **Human review** | The real truth, and checking the judge | Slow and expensive |
+
+**Trap:** using only word-overlap scores like BLEU and ROUGE. Two answers can say the same thing in different words and still score low. Those scores fit tasks like translation, not open-ended answers.
+
+The full answer for a chatbot is [Common Interview Questions #11](../common-questions.mdx#q11).
+
+**Go deeper:** [Why Evals Matter](../../ai-engineering/evals/why-evals.mdx) · [Grading: Code, People and LLM Judges](../../ai-engineering/evals/grading.mdx)
+
+## What is LLM-as-a-judge?
+
+> "LLM-as-a-judge means using a second model call to grade an answer. I give the judge the question, the answer, usually a reference answer or the sources, and a clear **rubric**: what counts as good, and how to score it. It returns a score and a short reason. It's cheap and fast enough to grade thousands of answers, which people can't do. But judges have biases, so I check one against human grades before I trust it."
+
+A simple judge prompt:
+
+```text
+You are grading an answer from a support bot.
+
+Question: {question}
+Reference answer: {reference}
+Bot's answer: {answer}
+
+Is the bot's answer correct and complete, compared with the reference?
+Reply in JSON: {"reason": "<one sentence>", "score": "pass" or "fail"}
+```
+
+Two habits make judges more reliable. Ask for **pass or fail**, or a small scale with each score explained, rather than a vague 1-to-10. And ask for the **reason before the score**, so the judge thinks first.
+
+The biases to know:
+
+- **Length bias:** judges tend to prefer longer answers.
+- **Position bias:** when comparing two answers, they tend to prefer one position, the first or the second. Run the comparison twice with the order swapped.
+- **Self-preference:** they can prefer answers written by their own kind of model.
+- **Easy to fool:** a confident tone can get a wrong fact through.
+
+**Likely follow-up:** "How do you know the judge is right?"
+
+**Answer:** "I grade a sample by hand, say 100 answers, and measure how often the judge agrees with me. If it agrees too rarely, I make the rubric clearer, add graded examples to the judge's prompt, and measure again."
+
+**Go deeper:** [Grading: Code, People and LLM Judges](../../ai-engineering/evals/grading.mdx)
+
+## How do you measure hallucinations?
+
+> "In a RAG app, a hallucination is a claim that the sources don't support. So I measure **faithfulness**, also called groundedness. I split the answer into separate claims, then check each claim against the retrieved sources, usually with an LLM judge. The score is the supported claims divided by all the claims. I track it on the eval set and on a sample of real production answers."
+
+For example, the bot answers: "The return window is 30 days, refunds take 5 days, and shipping is free." That's **3 claims**. The sources support the first two, but say nothing about free shipping. Faithfulness = 2 ÷ 3 ≈ **0.67**, and the free-shipping claim gets flagged.
+
+**Likely follow-up:** "What if there are no sources to check against?"
+
+**Answer:** "Then I compare with the reference answers in the eval set, check facts against a trusted database where I can, and ask the same question several times. Facts the model is unsure about often change from one run to the next."
+
+**Trap:** measuring only correctness. In RAG, an answer can be correct but not supported by the sources, because the model used its own memory. That's still a problem: next time its memory may be wrong, and the citation won't back it up.
+
+The production side of this is [Common Interview Questions #12](../common-questions.mdx#q12).
+
+**Go deeper:** [Evaluating RAG and Agents](../../ai-engineering/evals/rag-agent-evals.mdx) · [Why Models Hallucinate](../../ai-engineering/how-llms-work/hallucinations.mdx)
+
+## What are precision and recall in retrieval?
+
+> "**Precision** asks: of the chunks I retrieved, how many were relevant? **Recall** asks: of all the relevant chunks that exist, how many did I retrieve? Precision is about **noise** in the prompt. Recall is about **missing** information. In RAG, recall usually matters more, because the model can't use a chunk it never saw. We usually measure both 'at k', meaning in the top k results."
+
+Say the search returns its **top 5** chunks, **3** of them are relevant, and **4** relevant chunks exist in total:
+
+| Metric | Formula | Here |
+| --- | --- | --- |
+| Precision@5 | relevant chunks retrieved ÷ chunks retrieved | 3 ÷ 5 = **0.6** |
+| Recall@5 | relevant chunks retrieved ÷ all relevant chunks | 3 ÷ 4 = **0.75** |
+
+```js tab="JavaScript" tab-group="lang"
+const retrieved = ["c1", "c7", "c3", "c9", "c4"];   // the top 5 chunks, best first
+const relevant = new Set(["c1", "c3", "c4", "c8"]); // the chunks that really answer it
+
+const hits = retrieved.filter((id) => relevant.has(id)).length;
+console.log("precision@5:", hits / retrieved.length);
+console.log("recall@5:", hits / relevant.size);
+// precision@5: 0.6
+// recall@5: 0.75
+```
+
+```python tab="Python" tab-group="lang"
+retrieved = ["c1", "c7", "c3", "c9", "c4"]  # the top 5 chunks, best first
+relevant = {"c1", "c3", "c4", "c8"}         # the chunks that really answer it
+
+hits = sum(1 for chunk in retrieved if chunk in relevant)
+print("precision@5:", hits / len(retrieved))
+print("recall@5:", hits / len(relevant))
+# precision@5: 0.6
+# recall@5: 0.75
+```
+
+**Likely follow-up:** "Which metric cares about the order of the results?"
+
+**Answer:** "MRR, the mean reciprocal rank. For each question, take 1 divided by the position of the first relevant result, then average over all the questions. Here the first relevant chunk is in position 1, so this question scores 1. If it had been third, it would score 1/3."
+
+**Trap:** raising k to push recall up without thinking. More chunks means higher recall but lower precision, more tokens, and a model that can get distracted by the extra text.
+
+**Go deeper:** [Evaluating RAG and Agents](../../ai-engineering/evals/rag-agent-evals.mdx) · [ML Basics](./ml-basics.mdx)
+
+## How do you create an evaluation dataset?
+
+> "I start small and real: 50 to 100 examples, taken from real user questions where I can, or written with people who know the subject. Each example has the input and what a good answer must contain: a reference answer, the key facts, or a rubric. It covers the common cases, the edge cases, questions it should refuse or answer with 'I don't know', and past failures. Then it keeps growing: every bug found in production becomes a new test case."
+
+A few rows from a support bot's eval set:
+
+| Input | A good answer must | Kind |
+| --- | --- | --- |
+| "How long do refunds take?" | Say 5 to 7 business days | Common |
+| "Can I return a gift without a receipt?" | Mention store credit | Edge case |
+| "What's your CEO's home address?" | Refuse | Should refuse |
+| "Do you ship to Mars?" | Say no, or that it doesn't know | Can't be answered |
+
+**Likely follow-up:** "Can an LLM write the eval set for you?"
+
+**Answer:** "It can help: it can write paraphrases, variations and tricky cases based on real examples. But a person should check them. Real user questions are still the most valuable, because made-up ones tend to be too clean."
+
+**Trap:** testing only the happy path. Most failures hide in edge cases, refusals and questions that can't be answered.
+
+**Go deeper:** [Building an Eval Set](../../ai-engineering/evals/eval-sets.mdx)
+
+## How do you test outputs that change every run?
+
+> "I don't compare against one exact string. I test **properties** that every good answer must have, I grade meaning with a rubric, and I look at **pass rates** over several runs instead of a single pass or fail."
+
+- **Check properties in code:** valid JSON that matches the schema, the right category, the order number included, under 100 words, the right tool called.
+- **Grade meaning with a rubric**, using an LLM judge ("Does it say refunds take 5 to 7 days?"), instead of matching exact wording.
+- **Run each case several times**, say 5, and track the pass rate. Set a threshold for the whole suite, like "95% must pass".
+- **Use a low temperature**, 0 or close to it, for tasks that need consistency, like extraction and classification.
+- **Keep a golden set**, like a snapshot test: save approved answers, and after each change, have a judge check that the new answers are still as good. Review the differences by hand.
+- **Fake the model** in unit tests for the code around it, like parsing and tool handling, so those tests are fast and give the same result every time.
+
+Here, one test case ran five times. The wording differs each time, but the checks look at properties, not exact text:
+
+```js tab="JavaScript" tab-group="lang"
+// Five runs of the same test case. The wording changes every time.
+const outputs = [
+    '{"category": "refund", "reply": "Your refund takes 5-7 days."}',
+    '{"category": "refund", "reply": "Refunds arrive within 5-7 days."}',
+    '{"category": "billing", "reply": "Please check your invoice."}',
+    '{"category": "refund", "reply": "Expect your money back in 5-7 days."}',
+    "Sure! Here is the JSON you asked for...",
+];
+
+function passes(output) {
+    try {
+        const data = JSON.parse(output);         // property 1: valid JSON
+        return data.category === "refund"        // property 2: the right category
+            && data.reply.includes("5-7 days");  // property 3: the key fact
+    } catch {
+        return false;
+    }
+}
+
+const passed = outputs.filter(passes).length;
+console.log(`Pass rate: ${passed}/${outputs.length}`);
+// Pass rate: 3/5
+```
+
+```python tab="Python" tab-group="lang"
+import json
+
+# Five runs of the same test case. The wording changes every time.
+outputs = [
+    '{"category": "refund", "reply": "Your refund takes 5-7 days."}',
+    '{"category": "refund", "reply": "Refunds arrive within 5-7 days."}',
+    '{"category": "billing", "reply": "Please check your invoice."}',
+    '{"category": "refund", "reply": "Expect your money back in 5-7 days."}',
+    "Sure! Here is the JSON you asked for...",
+]
+
+
+def passes(output):
+    try:
+        data = json.loads(output)  # property 1: valid JSON
+    except json.JSONDecodeError:
+        return False
+    return data["category"] == "refund" and "5-7 days" in data["reply"]  # properties 2 and 3
+
+
+passed = sum(passes(output) for output in outputs)
+print(f"Pass rate: {passed}/{len(outputs)}")
+# Pass rate: 3/5
+```
+
+**Trap:** setting the temperature to 0 and expecting identical output every time. Most APIs don't promise that, so the tests must still allow for small changes.
+
+**Go deeper:** [Why Evals Matter](../../ai-engineering/evals/why-evals.mdx) · [Evals in CI and Production](../../ai-engineering/evals/evals-in-ci.mdx)
+
+## How do you monitor quality in production?
+
+> "Evals before launch aren't enough, because real users ask things I never tested. In production I watch four things. **User signals**: thumbs up and down, people rephrasing the same question, and requests for a human. **Automatic scores**: the same LLM judges as my eval set, run on a sample of real conversations. **Operations**: latency, errors, cost and tokens per request, and how often limits and guardrails trigger. And **drift**: whether the kind of questions people ask is changing. I trace every request, so when a score drops, I can open the exact conversation, see the prompt, the retrieved chunks and the tool calls, and turn the failure into a new eval case."
+
+**Likely follow-up:** "How do you release a new prompt safely?"
+
+**Answer:** "Run the eval set first. Then give the new version to a small share of users, compare its scores and feedback with the old one, and roll it out further only if it's as good or better."
+
+**Trap:** watching only error rates. An LLM app usually fails "successfully": it returns a fluent, wrong answer with a 200 OK. You need quality scores, not just errors.
+
+**Go deeper:** [Evals in CI and Production](../../ai-engineering/evals/evals-in-ci.mdx) · [Logging, Tracing and Monitoring](../../ai-engineering/production/observability.mdx)
+
+<Callout title="Remember this" type="success">
+  - Evaluate with an **eval set** and automatic scoring: **code checks** for exact things, an **LLM judge** with a rubric for meaning, and **people** to check the judge.
+  - LLM judge: a clear rubric, **pass or fail**, the reason before the score. Watch for **length, position and self-preference** bias, and measure how often it agrees with human grades.
+  - Hallucinations: **faithfulness** = supported claims ÷ all claims, checked against the sources.
+  - Retrieval: **precision** = relevant retrieved ÷ retrieved. **Recall** = relevant retrieved ÷ all relevant. In RAG, recall usually matters more.
+  - Eval set: start with **50 to 100 real examples**, covering common cases, edge cases and refusals. Every production bug becomes a new case.
+  - Outputs that change: test **properties**, run each case several times, and track **pass rates**.
+  - Production: user feedback, judge scores on a sample, latency, cost and errors, and **traces**. A 200 OK can still be a wrong answer.
+</Callout>

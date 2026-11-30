@@ -11,6 +11,8 @@ const TRACKS = [
   { dir: 'dsa', title: 'DSA' },
   { dir: 'javascript', title: 'JavaScript' },
   { dir: 'git', title: 'Git' },
+  { dir: 'ai-engineering', title: 'AI Engineering' },
+  { dir: 'ai-interviews', title: 'AI Interviews' },
 ];
 const warnings = [];
 

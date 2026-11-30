@@ -4,11 +4,16 @@ import {
   Atom,
   Binary,
   Blocks,
+  BookOpen,
+  Bot,
   Box,
   Boxes,
   Brackets,
+  Brain,
   Bug,
   CircleQuestionMark,
+  ClipboardCheck,
+  Code,
   Coins,
   Compass,
   Component,
@@ -25,7 +30,9 @@ import {
   LayoutGrid,
   Link,
   MessageSquare,
+  MessageSquareText,
   MoveHorizontal,
+  Network,
   PenTool,
   Plug,
   Puzzle,
@@ -33,9 +40,12 @@ import {
   Ruler,
   Search,
   Send,
+  Server,
   Shapes,
   Share2,
   ShieldCheck,
+  Sigma,
+  SlidersHorizontal,
   Sparkles,
   SquareFunction,
   Table,
@@ -144,6 +154,30 @@ export const gitSections = {
   guide: { label: 'Git', icon: GitBranch, className: 'bg-orange-500/10 text-orange-700' },
 } satisfies Record<string, Section>;
 
+/** The same for AI Engineering (folders in content/ai-engineering). */
+export const aiEngineeringSections = {
+  guide: { label: 'Guide', icon: Compass, className: 'bg-violet-500/10 text-violet-700' },
+  'how-llms-work': { label: 'How LLMs Work', icon: Brain, className: 'bg-teal-500/10 text-teal-700' },
+  'ml-basics': { label: 'ML Basics You Need', icon: Sigma, className: 'bg-slate-500/10 text-slate-700' },
+  'llm-apis': { label: 'Working with LLM APIs', icon: Plug, className: 'bg-sky-500/10 text-sky-700' },
+  prompting: { label: 'Prompt Engineering', icon: MessageSquareText, className: 'bg-indigo-500/10 text-indigo-700' },
+  'embeddings-search': { label: 'Embeddings and Vector Search', icon: Search, className: 'bg-cyan-500/10 text-cyan-700' },
+  rag: { label: 'RAG', icon: BookOpen, className: 'bg-emerald-500/10 text-emerald-700' },
+  agents: { label: 'Tools and Agents', icon: Bot, className: 'bg-amber-500/10 text-amber-700' },
+  evals: { label: 'Evals', icon: ClipboardCheck, className: 'bg-lime-500/10 text-lime-700' },
+  'fine-tuning': { label: 'Fine-Tuning', icon: SlidersHorizontal, className: 'bg-pink-500/10 text-pink-700' },
+  production: { label: 'AI in Production', icon: Server, className: 'bg-red-500/10 text-red-700' },
+  'build-it': { label: 'Build It', icon: Hammer, className: 'bg-orange-500/10 text-orange-700' },
+} satisfies Record<string, Section>;
+
+/** The same for AI Interviews (folders in content/ai-interviews). */
+export const aiInterviewSections = {
+  guide: { label: 'Guide', icon: Compass, className: 'bg-violet-500/10 text-violet-700' },
+  questions: { label: 'Concept Questions', icon: MessageSquare, className: 'bg-rose-500/10 text-rose-700' },
+  'system-design': { label: 'AI System Design', icon: Network, className: 'bg-indigo-500/10 text-indigo-700' },
+  'coding-rounds': { label: 'AI Coding Rounds', icon: Code, className: 'bg-amber-500/10 text-amber-700' },
+} satisfies Record<string, Section>;
+
 /** Each track's sections, by track folder name. System Design is the default. */
 const sectionsByTrack: Record<string, Record<string, Section>> = {
   'low-level-design': lldSections,
@@ -151,6 +185,8 @@ const sectionsByTrack: Record<string, Record<string, Section>> = {
   javascript: jsSections,
   react: reactSections,
   git: gitSections,
+  'ai-engineering': aiEngineeringSections,
+  'ai-interviews': aiInterviewSections,
 };
 
 /** Finds the section from a page's slugs, e.g. ['system-design', 'caching', 'redis']. */

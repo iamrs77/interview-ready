@@ -1,0 +1,165 @@
+---
+title: "Embeddings and Vector Databases"
+description: "Embeddings, similarity, ANN search, vector indexes and keeping them up to date."
+icon: Search
+---
+
+Embeddings are how AI apps search by meaning. These questions come up in almost every RAG discussion.
+
+## What are embeddings?
+
+> "An embedding is a **list of numbers**, a vector, that represents the meaning of a piece of text. An embedding model turns 'How do I reset my password?' into, say, 1,024 numbers. The useful part: texts with **similar meaning get similar vectors**, even when they share no words. 'Reset my password' and 'I forgot my login' end up close together, and 'chocolate cake recipe' ends up far away. So I can find related text by comparing vectors. That's the basis of semantic search, RAG, recommendations and finding duplicates."
+
+Think of a map where every text is a point, and texts with similar meanings are neighbors. Real embeddings have hundreds or thousands of directions instead of two, but the idea is the same.
+
+**Likely follow-up:** "Are these the same embeddings as the ones inside an LLM?"
+
+**Answer:** "Same idea, different job. An LLM has an embedding for each token, inside the model. An **embedding model** is a separate model trained to turn a whole sentence or passage into one vector, for search."
+
+**Go deeper:** [Embeddings: Meaning as Numbers](../../ai-engineering/how-llms-work/embeddings-intro.mdx) · [Embeddings in Depth](../../ai-engineering/embeddings-search/embeddings.mdx)
+
+## How are text embeddings generated?
+
+> "You send the text to an **embedding model**. It's usually a transformer, like the ones inside LLMs, but trained for a different goal. The text is tokenized and passed through the transformer, and the vectors of all its tokens are combined, for example averaged, into **one vector** for the whole text. Often it's then scaled to length 1, which is called **normalizing**. The model is trained with **contrastive learning**: it's shown pairs that belong together, like a question and its answer, and pairs that don't. It learns to pull the matching pairs close and push the others apart. In practice, I call an embedding API or run an open-source model, and I always use the **same model** for the documents and for the questions."
+
+**Likely follow-up:** "How many numbers are in an embedding?"
+
+**Answer:** "Usually a few hundred to a few thousand. That number is called the **dimensions**. More dimensions can capture more detail, but take more storage and make search slower. Some models let you shorten the vector with only a small loss in quality."
+
+**Trap:** embedding a whole long document as one vector. Its topics get averaged into a blur, and embedding models have an input limit too. Split it into chunks first.
+
+**Go deeper:** [Embeddings in Depth](../../ai-engineering/embeddings-search/embeddings.mdx)
+
+## Cosine similarity vs Euclidean distance
+
+> "Both measure how close two vectors are. **Cosine similarity** looks only at the **angle** between them. 1 means the same direction, 0 means unrelated, and -1 means opposite. It ignores how long the vectors are. **Euclidean distance** is the straight-line distance between the two points, so length affects it too. For text embeddings, the direction carries the meaning, so cosine is the usual default. Many embedding models return vectors **normalized to length 1**, and then cosine, dot product and Euclidean distance all give the **same ranking**. So the database can use the fastest one, the dot product."
+
+Here, cosine and distance disagree until the vectors are normalized:
+
+```js tab="JavaScript" tab-group="lang"
+const dot = (a, b) => a.reduce((sum, x, i) => sum + x * b[i], 0);
+const length = (a) => Math.sqrt(dot(a, a));
+const cosine = (a, b) => dot(a, b) / (length(a) * length(b));
+const distance = (a, b) => Math.sqrt(a.reduce((sum, x, i) => sum + (x - b[i]) ** 2, 0));
+const normalize = (a) => a.map((x) => x / length(a));
+
+const query = [1, 1];
+const docA = [3, 3];   // same direction as the query, but longer
+const docB = [1, 0.5]; // near the query, but pointing a different way
+
+console.log("cosine:   A", cosine(query, docA).toFixed(2), " B", cosine(query, docB).toFixed(2));
+console.log("distance: A", distance(query, docA).toFixed(2), " B", distance(query, docB).toFixed(2));
+
+const [q, a, b] = [query, docA, docB].map(normalize);
+console.log("distance after normalizing: A", distance(q, a).toFixed(2), " B", distance(q, b).toFixed(2));
+// cosine:   A 1.00  B 0.95
+// distance: A 2.83  B 0.50
+// distance after normalizing: A 0.00  B 0.32
+```
+
+```python tab="Python" tab-group="lang"
+import math
+
+def dot(a, b):
+    return sum(x * y for x, y in zip(a, b))
+
+def length(a):
+    return math.sqrt(dot(a, a))
+
+def cosine(a, b):
+    return dot(a, b) / (length(a) * length(b))
+
+def distance(a, b):
+    return math.sqrt(sum((x - y) ** 2 for x, y in zip(a, b)))
+
+def normalize(a):
+    return [x / length(a) for x in a]
+
+query = [1, 1]
+doc_a = [3, 3]    # same direction as the query, but longer
+doc_b = [1, 0.5]  # near the query, but pointing a different way
+
+print(f"cosine:   A {cosine(query, doc_a):.2f}  B {cosine(query, doc_b):.2f}")
+print(f"distance: A {distance(query, doc_a):.2f}  B {distance(query, doc_b):.2f}")
+
+q, a, b = (normalize(v) for v in (query, doc_a, doc_b))
+print(f"distance after normalizing: A {distance(q, a):.2f}  B {distance(q, b):.2f}")
+# cosine:   A 1.00  B 0.95
+# distance: A 2.83  B 0.50
+# distance after normalizing: A 0.00  B 0.32
+```
+
+Cosine picks A (higher is closer). Raw distance picks B (lower is closer), because A is long. After normalizing, distance picks A too. The full top-k search is a coding question: [Cosine Similarity and Top-K](../coding-rounds/cosine-top-k.mdx).
+
+**Likely follow-up:** "And the dot product?"
+
+**Answer:** "It's cosine without dividing by the lengths. On normalized vectors it's exactly the cosine, and it's the cheapest to compute, so vector databases use it a lot."
+
+**Trap:** using a different measure from the one the embedding model was made for. Check the model's docs. If the vectors are normalized, it doesn't matter.
+
+**Go deeper:** [Measuring Similarity](../../ai-engineering/embeddings-search/similarity.mdx)
+
+## What is approximate nearest neighbor (ANN) search?
+
+> "Nearest neighbor search means finding the vectors closest to the query. The exact way is to compare the query with **every** vector. That's fine for thousands of vectors, but too slow for millions: each search would do millions of comparisons of hundreds of numbers each. **ANN** search uses an index to check only a small, promising part of the data. It returns *almost* the best matches, often 95% or more of the true top results, in milliseconds. For search and RAG, that small loss doesn't matter, because the results it returns are close anyway, and a reranker can fix the order."
+
+**Likely follow-up:** "How do you know the ANN results are good enough?"
+
+**Answer:** "I measure **recall**. I run exact search on a sample of queries, and check what share of the true top 10 the ANN index also returned. Then I tune the index settings to trade speed for recall until it's good enough."
+
+**Trap:** reaching for ANN on a small dataset. For tens of thousands of vectors, exact search is often fast enough, simpler, and perfectly accurate.
+
+**Go deeper:** [How Vector Search Stays Fast](../../ai-engineering/embeddings-search/ann-indexes.mdx)
+
+## What is a vector index?
+
+> "A vector index is the data structure that makes ANN search fast, the way a B-tree index makes a SQL lookup fast. The most common one is **HNSW**. It links each vector to nearby vectors in a graph with several layers. The top layer has few vectors and long links, like highways, and the lower layers have more vectors and short links, like local streets. A search starts at the top, jumps near the target quickly, then moves down the layers to find the closest ones. Another common type is **IVF**. It groups the vectors into clusters, and a search only looks inside the few clusters nearest the query."
+
+| | HNSW | IVF |
+| --- | --- | --- |
+| Idea | A graph of neighbors, in layers | Clusters: search only the nearest few |
+| Speed and recall | Very good | Good. Depends on how many clusters you check |
+| Memory | Higher | Lower |
+| Adding new vectors | Easy, one at a time | Works, but the clusters can go stale and need rebuilding |
+
+**Likely follow-up:** "Which one would you choose?"
+
+**Answer:** "HNSW by default. It's the usual choice in pgvector and many vector databases. IVF, often with compressed vectors, when there are hundreds of millions of vectors and memory is the limit."
+
+**Go deeper:** [How Vector Search Stays Fast](../../ai-engineering/embeddings-search/ann-indexes.mdx) · [Vector Databases](../../ai-engineering/embeddings-search/vector-databases.mdx)
+
+## Vector database vs relational database
+
+> "A **relational database** stores rows and answers exact questions fast, like 'orders where customer_id = 42', with joins and transactions. A **vector database** stores vectors with some metadata and answers **'what's most similar to this?'**, using ANN indexes plus filters like 'only documents from team X'. They aren't either/or: Postgres with the **pgvector** extension adds vector columns and HNSW indexes to a normal relational database. I'd start with pgvector when I already use Postgres and have up to a few million vectors, because the vectors then live next to the data, permissions and transactions I already have. I'd pick a dedicated vector database for very large scale, very high query rates with heavy filtering, or built-in features like hybrid search."
+
+| | Relational database | Vector database |
+| --- | --- | --- |
+| Main question | Exact matches, ranges, joins | "What's most similar?" |
+| Index | B-tree | HNSW, IVF |
+| Strength | Transactions, joins, consistency | Fast similarity search at scale |
+
+**Trap:** filtering after the search. If you take the top 10 by similarity and *then* drop the ones the user isn't allowed to see, you may be left with nothing. Filter **during** the search. Good vector databases, and pgvector, can do that.
+
+**Go deeper:** [Vector Databases](../../ai-engineering/embeddings-search/vector-databases.mdx)
+
+## How do you update and delete embeddings?
+
+> "I give every chunk a stable ID, like the document ID plus the chunk number. I store with it the document ID, a **hash** of its text, and when it was last updated. When a document changes, I re-chunk it, compare the hashes, re-embed only the chunks that changed, **upsert** them by ID (insert or replace), and delete the old chunks that no longer exist. When a document is deleted, I delete all its chunks by document ID, and quickly, because a deleted document that's still searchable is a privacy bug. A sync job, or change events from the source system, keeps this running."
+
+**Likely follow-up:** "What if you switch to a new embedding model?"
+
+**Answer:** "Every vector has to be re-embedded, because vectors from different models can't be compared. I build a new index next to the old one, fill it in the background, check it with the eval set, then switch the searches over and drop the old index."
+
+**Trap:** forgetting that many vector indexes don't remove deleted vectors right away. They mark them as deleted and clean up later. After lots of updates and deletes, search can get slower or less accurate, until the index is compacted or rebuilt.
+
+**Go deeper:** [Vector Databases](../../ai-engineering/embeddings-search/vector-databases.mdx)
+
+<Callout title="Remember this" type="success">
+  - An embedding is a **vector for meaning**: similar meanings get close vectors, even with different words.
+  - It's made by an **embedding model**, a transformer trained with **contrastive learning**. Use the **same model** for documents and questions.
+  - **Cosine** = the angle, the usual default. **Euclidean** = straight-line distance. On **normalized** vectors they rank the same, and the dot product is cheapest.
+  - **ANN** gives up a little recall for a huge speedup. Measure it with **recall** against exact search.
+  - **HNSW** = a layered graph, the common default. **IVF** = clusters, less memory.
+  - Relational = exact questions and joins. Vector database = "most similar". **pgvector** gives you both in Postgres. **Filter during the search**, not after.
+  - Updates: stable chunk IDs and hashes, **upsert** what changed, delete what's gone, quickly. A new embedding model means **re-embedding everything**.
+</Callout>

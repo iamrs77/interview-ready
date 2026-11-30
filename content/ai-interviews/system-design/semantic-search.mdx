@@ -1,0 +1,191 @@
+---
+title: "Design Semantic Search for a Shop"
+description: "Search products by meaning, not just keywords."
+icon: ShoppingCart
+---
+
+<Callout title="About this question">
+  **Difficulty:** Intermediate. **Builds on:** [Embeddings and Vector Databases](../questions/embeddings-and-vector-databases.mdx),
+  [How Vector Search Stays Fast](../../ai-engineering/embeddings-search/ann-indexes.mdx),
+  [Keyword, Semantic and Hybrid Search](../../ai-engineering/embeddings-search/hybrid-search.mdx),
+  [Search](../../system-design/advanced-components/search.mdx),
+  [Change Data Capture](../../system-design/distributed-systems/change-data-capture.mdx).
+  The short answer on embeddings is [Common Interview Questions #5](../common-questions.mdx#q5).
+</Callout>
+
+## Understand the problem
+
+A customer types "warm jacket for hiking in the rain" into an online shop. Keyword search looks for products whose text contains those words. It may miss a "waterproof insulated trail parka", which is exactly what they want. **Semantic search** finds products by **meaning**: it turns the query and every product into embeddings, and finds the products closest to the query.
+
+But a shop search has hard rules too: it must feel **instant**, respect filters like price and size, never show sold-out products at the top, and still find exact things like a model number. So the answer is semantic search **plus** keyword search, filters and ranking. And no big language model in the hot path.
+
+## Step 1: Clarify the requirements
+
+Questions to ask:
+
+- "How many products, and how often do prices and stock change?"
+- "Which filters: price, size, brand, color, in stock?"
+- "How fast must results appear? Is there search-as-you-type?"
+- "One language, or several?"
+- "How do we measure success today: clicks, purchases?"
+
+### Functional requirements
+
+1. Customers search in plain words, and get products that **match the meaning**, not just the words.
+2. Results respect **filters**: price range, size, brand, in stock.
+3. Exact searches still work: brand names, model numbers, product codes.
+
+**Out of scope:** personalized results, image search, and search-as-you-type suggestions (see [Search Autocomplete](../../system-design/questions/search-autocomplete.mdx)).
+
+### Non-functional requirements
+
+1. **Instant:** under **200 ms** for the whole search at the 95th percentile (95 out of 100 searches are faster than that).
+2. **Fresh:** price and stock changes show up within **a minute**. New products are searchable within **15 minutes**.
+3. **Better than keyword search,** proven with an A/B test, not a feeling.
+4. **Big:** 10 million products, and about **2,000 searches per second** at peak.
+
+### Assumptions
+
+- 10 million products × 1 embedding of 768 numbers × 4 bytes = about **30 GB** of vectors. Fits in memory on a few machines, with copies for speed and safety.
+- Many searches repeat. Popular queries like "running shoes" make up a big share of traffic, so caching helps a lot.
+
+## Step 2: High-level design
+
+```mermaid
+flowchart LR
+  subgraph Indexing ["Indexing: keeps products fresh"]
+    PDB[("Product DB")]:::db -->|"change events"| Q["Queue"]:::queue --> EW["Index workers<br/>embed if text changed"]:::service
+  end
+  EW --> Idx[("Search index<br/>vectors + keywords<br/>+ filter fields")]:::db
+  User["Shopper"]:::client --> SAPI["Search API"]:::service
+  SAPI --> Cache[("Query cache")]:::cache
+  SAPI --> QE["Query embedder<br/>small model"]:::service
+  SAPI --> Idx
+  SAPI --> RR["Reranker<br/>small model"]:::service
+```
+
+One search, step by step. A shopper types "warm jacket for hiking in the rain", with the filters "under $150" and "size M":
+
+1. **Cache:** the Search API checks the query cache. A popular query with the same filters may already have results. On a miss, it carries on.
+2. **Embed the query** with a small embedding model running on our own servers: about 10 to 20 ms. Popular query embeddings are cached too.
+3. **Search** the index two ways at the same time, both with the filters applied: **vector search** for meaning, and **keyword search** for exact words. Each returns its top 100.
+4. **Merge** the two lists with reciprocal rank fusion: each product scores `1 / (60 + its rank)` in each list, and the scores are added up.
+5. **Rerank** the top 100 with a small reranking model, together with shop signals: how often people buy it, ratings, and whether it's in stock.
+6. **Return** the top 20. The whole thing took about 100 to 150 ms.
+
+## Step 3: Deep dives
+
+### 1. What to embed, and what not to
+
+Build one piece of text per product from the fields that describe **what it is**: title, brand, category, key attributes (material, waterproof, insulated), and the first part of the description. Embed that.
+
+**Don't put price or stock in the embedding.** They change all the time, and every change would mean embedding the product again. Store them as normal **filter fields** next to the vector instead. A price change then updates one field, in a fraction of a second.
+
+**Use the LLM offline, not in the hot path.** Product data is often messy. A large model can run once per product, in the background, to fill in missing attributes ("this jacket is waterproof") and to write a cleaner description to embed. That's slow and costs money, but it happens once per product, not once per search.
+
+### 2. Filters with vector search
+
+This is a classic trap. Two ways to combine "closest to the query" with "under $150, size M":
+
+| Approach | What happens | Problem |
+| --- | --- | --- |
+| **Post-filter:** find the top 100 nearest, then remove the ones that fail the filters | Fast and simple | If only 3 of the top 100 are size M and under $150, the customer sees 3 results, even though thousands match |
+| **Filter during the search:** the index skips products that fail the filters while it searches | Always returns a full page | Needs an index that supports filtering, and very strict filters can make it slower |
+
+Use **filtering during the search**. Most vector databases and search engines support it. When a filter is very strict, say "brand X, size 13, in stock" leaves only 500 products, skip the approximate index and simply compare the query against those 500 directly. That's fast and exact.
+
+### 3. Hybrid search and reranking
+
+| Query | Keyword search | Vector search |
+| --- | --- | --- |
+| "something to keep my coffee hot" | Misses "insulated travel mug" | **Finds it** |
+| "Sony WH-1000XM5" | **Finds the exact model** | May return similar headphones from other brands |
+| "running shoes" | Good | Good |
+
+Neither one wins every time, so run both and merge them. Then **rerank**: a small model reads the query and each product together and scores the match better than the first search could. Add shop signals in this step: conversion rate, rating, stock, margin. Rerank only the top 100, because it's the slowest step.
+
+### 4. The latency budget
+
+Search must feel instant, so give every step a budget:
+
+| Step | Budget |
+| --- | --- |
+| Cache check | 2 ms |
+| Embed the query (small model, our servers) | 15 ms |
+| Keyword and vector search, in parallel | 40 ms |
+| Merge | 1 ms |
+| Rerank the top 100 | 50 ms |
+| Network and everything else | 40 ms |
+| **Total** | **about 150 ms** |
+
+That's why there's **no big LLM in the hot path**: one call to a large model can take a second or more, longer than the whole budget. Small models on your own servers, caching for popular queries, and approximate search ([HNSW](../../ai-engineering/embeddings-search/ann-indexes.mdx)) keep it fast.
+
+### 5. Keeping the index fresh
+
+- **Change events:** every product change in the database goes onto a queue, using [change data capture](../../system-design/distributed-systems/change-data-capture.mdx) or events from the product service.
+- **Price or stock change:** update the filter fields only. No new embedding. Visible within seconds.
+- **Text change:** compare a **hash** of the text we embed. Embed again only if it changed.
+- **New product:** embedded and searchable within minutes.
+- **New embedding model:** vectors from different models can't be compared, so build a complete new index next to the old one, test it, then switch traffic over.
+
+## Step 4: Evals and monitoring
+
+**Offline, before launch and before every change:**
+
+- A **relevance set**: a few thousand real queries, each with products graded as "great", "okay" or "wrong". People can grade them, or an LLM can grade them after you check it against human grades.
+- Score how good the top results are: are the great products at the top? (Search teams use **NDCG@10**: a score from 0 to 1 that rewards putting the best products first.)
+- Track the **zero-results rate** and test hard query types separately: model numbers, misspellings, long descriptions.
+
+**Online, with an A/B test** (half the shoppers get the new search, half the old):
+
+| Metric | What it tells you |
+| --- | --- |
+| **Click-through rate** | Do people click the results? |
+| **Add-to-cart and conversion rate** | Do they buy what they found? This is the one that matters most |
+| **Revenue per search** | The business result |
+| **Zero-results and "searched again" rate** | Searches that failed |
+| **p95 latency** | Still instant? |
+
+**Trap:** judging only by offline scores. A search that looks better on the relevance set can still sell less. The A/B test on conversion decides.
+
+## Follow-up questions
+
+<Accordions>
+<Accordion title="Why not just ask an LLM to search the catalog?">
+
+Too slow and too expensive. 2,000 searches a second, each needing an answer in under 200 ms, rules out a large model call per search. Use LLMs **offline**, to clean product data, and use small, fast models in the hot path.
+
+</Accordion>
+<Accordion title="How would you add image search ('find shoes like this photo')?">
+
+Use a model that embeds images and text into the **same** space, so a photo and the words "red sneakers" land near each other. Embed the product photos offline. At search time, embed the uploaded photo and run the same vector search, with the same filters.
+
+</Accordion>
+<Accordion title="How do you handle typos and other languages?">
+
+Multilingual embedding models put "chaussures de course" near "running shoes", so the vector side handles many languages. Typos still hurt keyword search, so add fuzzy matching there. Test both in the relevance set.
+
+</Accordion>
+<Accordion title="A brand-new product has no clicks or sales. Does it ever rank?">
+
+The reranker would push it down, because it has no history. Give new products a small, short-lived boost, or keep a few result slots for them, so they collect clicks. This is the **cold start** problem.
+
+</Accordion>
+</Accordions>
+
+## What the interviewer expects
+
+- **Hybrid search**: vector search for meaning, keyword search for exact terms, merged, then reranked with shop signals.
+- **Filters applied during the search**, not after, and why post-filtering returns too few results.
+- **A latency budget** under 200 ms, so small models in the hot path, caching, and large LLMs only offline.
+- **Freshness:** price and stock as filter fields, re-embed only when the text changes, and a full re-index for a new model.
+- **Measuring with an A/B test** on conversion, plus an offline relevance set.
+
+<Callout title="Remember this" type="success">
+  - Shop search = **vector search + keyword search + filters + reranking**. Neither search type wins alone.
+  - **Embed what the product is**, not its price or stock. Fast-changing fields are **filter fields**.
+  - **Filter during the search.** Post-filtering can leave a page with 3 results.
+  - **No big LLM in the hot path:** small models, caching and approximate search keep it under 200 ms. Use LLMs offline to clean data.
+  - Re-embed only when the text changes. A **new embedding model means a new index**.
+  - Judge it with an **A/B test on conversion**, backed by an offline relevance set.
+</Callout>

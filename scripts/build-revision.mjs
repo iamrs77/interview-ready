@@ -4,11 +4,11 @@
 import { readFileSync, writeFileSync, existsSync } from 'node:fs';
 import { join, dirname, relative, resolve, posix } from 'node:path';
 
-const TRACKS = ['system-design', 'low-level-design', 'dsa', 'javascript', 'react', 'git'];
+const TRACKS = ['system-design', 'low-level-design', 'dsa', 'javascript', 'react', 'git', 'ai-engineering', 'ai-interviews'];
 const PAGE_NAME = 'revision';
 
 // Pages with no lesson of their own to revise.
-const SKIPPED_PAGES = ['index', 'cheat-sheet', PAGE_NAME];
+const SKIPPED_PAGES = ['index', 'cheat-sheet', 'glossary', PAGE_NAME];
 
 // Tracks with no "Start Here" page: their index is the first lesson, so it is revised too.
 const LESSON_INDEX_TRACKS = ['git'];

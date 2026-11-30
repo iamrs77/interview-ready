@@ -1,0 +1,419 @@
+---
+title: "Build a Tiny RAG"
+description: "Search and answer over a few documents, with no libraries."
+icon: Search
+---
+
+<Callout title="About this question">
+  **Difficulty:** Medium. **What it tests:** whether you know every step of RAG, not just the words, and can write each one plainly.
+  **Time:** 30 to 45 minutes, or a take-home.
+  **Builds on:** [RAG](../questions/rag.mdx), [A Basic RAG Pipeline](../../ai-engineering/rag/basic-pipeline.mdx),
+  [Cosine Similarity and Top-K](./cosine-top-k.mdx), [Common Interview Questions #3](../common-questions.mdx#q3).
+</Callout>
+
+## The problem
+
+"Here are a few short documents. Build a tiny RAG with **no libraries and no embedding API**. Index the documents, find the **2 most relevant** for a question, build a prompt with **numbered sources** that tells the model to answer **only from those sources**, then call the model. Return the answer and the sources it used."
+
+```
+Question: "How do I return an item and get a refund?"
+
+Answer:  "You can return an unused item within 30 days [1].
+          The refund goes back to your original card within 5 days [2]."
+Sources: returns, refunds
+```
+
+## Questions to ask first
+
+- **How do we find relevant documents without an embedding API?** We'll turn each text into **word counts** and compare them with cosine similarity. It's a toy stand-in for embeddings, and we'll say where real embeddings go.
+- **Are the documents short?** Yes, so each document is one chunk. Long ones would be [chunked](./text-chunker.mdx) first.
+- **Which model do we call?** We'll use a **fake model**, a plain function with a scripted reply, so the code runs without an API key. In a real app, an LLM API call goes there.
+- **What if nothing matches?** Don't call the model at all. Say "I couldn't find this", instead of letting the model guess.
+
+## The approach
+
+RAG has two parts:
+
+1. **Indexing**, done once, ahead of time: turn every document into something we can search. Here, that's its word counts.
+2. **Answering**, done for each question: turn the question into word counts too, score every document, keep the top 2, put them in a prompt as numbered sources, and call the model.
+
+## Solution
+
+### Step 1: index the documents
+
+`wordCounts` lowercases the text, splits it into words, drops very common words like "the" and "how" (**stop words**: they match everything, so they tell us nothing), and counts the rest.
+
+```js tab="JavaScript" tab-group="lang"
+const STOP_WORDS = new Set(["a", "an", "and", "the", "is", "are", "to", "of", "on", "in", "it", "if", "i", "do", "how", "what", "can", "you", "my", "for", "with"]);
+
+// Text -> word counts. "Return an item, any item" -> Map { return => 1, item => 2, any => 1 }
+function wordCounts(text) {
+    const counts = new Map();
+    const words = text.toLowerCase().split(/[^a-z0-9]+/);
+
+    for (const word of words) {
+        if (word === "" || STOP_WORDS.has(word)) {
+            continue;
+        }
+        counts.set(word, (counts.get(word) ?? 0) + 1);
+    }
+
+    return counts;
+}
+
+// Indexing: done once, ahead of time.
+function buildIndex(docs) {
+    return docs.map((doc) => ({ id: doc.id, text: doc.text, counts: wordCounts(doc.text) }));
+}
+
+const docs = [
+    { id: "refunds", text: "Refund policy: refunds go back to the original card within 5 days." },
+    { id: "returns", text: "Return policy: you can return an item within 30 days if it is unused." },
+    { id: "shipping", text: "Shipping: shipping is free on orders over 50 dollars." },
+    { id: "support", text: "Support: chat with support from 9am to 5pm." },
+];
+
+const index = buildIndex(docs);
+
+// Show the word counts of the "returns" document.
+const counts = index[1].counts;
+console.log([...counts].map(([word, count]) => `${word}:${count}`).join(" "));
+// return:2 policy:1 item:1 within:1 30:1 days:1 unused:1
+```
+
+```python tab="Python" tab-group="lang"
+import re
+
+STOP_WORDS = {"a", "an", "and", "the", "is", "are", "to", "of", "on", "in", "it", "if", "i", "do", "how", "what", "can", "you", "my", "for", "with"}
+
+
+# Text -> word counts. "Return an item, any item" -> {"return": 1, "item": 2, "any": 1}
+def word_counts(text):
+    counts = {}
+    for word in re.split(r"[^a-z0-9]+", text.lower()):
+        if word == "" or word in STOP_WORDS:
+            continue
+        counts[word] = counts.get(word, 0) + 1
+    return counts
+
+
+# Indexing: done once, ahead of time.
+def build_index(docs):
+    return [{"id": doc["id"], "text": doc["text"], "counts": word_counts(doc["text"])} for doc in docs]
+
+
+docs = [
+    {"id": "refunds", "text": "Refund policy: refunds go back to the original card within 5 days."},
+    {"id": "returns", "text": "Return policy: you can return an item within 30 days if it is unused."},
+    {"id": "shipping", "text": "Shipping: shipping is free on orders over 50 dollars."},
+    {"id": "support", "text": "Support: chat with support from 9am to 5pm."},
+]
+
+index = build_index(docs)
+
+# Show the word counts of the "returns" document.
+counts = index[1]["counts"]
+print(" ".join(f"{word}:{count}" for word, count in counts.items()))
+# return:2 policy:1 item:1 within:1 30:1 days:1 unused:1
+```
+
+### Step 2: retrieve the best chunks
+
+Each word-count map is a vector, with one number per word. So we compare the question with each document using **cosine similarity**, exactly as in [Cosine Similarity and Top-K](./cosine-top-k.mdx). Only words that appear in both add to the score. We drop documents that score 0, sort, and keep the top k.
+
+```js tab="JavaScript" tab-group="lang"
+function vectorLength(counts) {
+    let sum = 0;
+    for (const count of counts.values()) {
+        sum += count * count;
+    }
+    return Math.sqrt(sum);
+}
+
+// Cosine similarity between two word-count maps. Only words in both can add to the dot product.
+function similarity(countsA, countsB) {
+    let dot = 0;
+    for (const [word, count] of countsA) {
+        dot += count * (countsB.get(word) ?? 0);
+    }
+
+    const lengths = vectorLength(countsA) * vectorLength(countsB);
+    if (lengths === 0) {
+        return 0;
+    }
+    return dot / lengths;
+}
+
+function retrieve(index, question, k) {
+    const questionCounts = wordCounts(question);
+    const results = [];
+
+    for (const chunk of index) {
+        const score = similarity(questionCounts, chunk.counts);
+        // A score of 0 means no shared words: not relevant at all.
+        if (score > 0) {
+            results.push({ id: chunk.id, text: chunk.text, score });
+        }
+    }
+
+    results.sort((a, b) => b.score - a.score);
+    return results.slice(0, k);
+}
+
+for (const result of retrieve(index, "How do I return an item and get a refund?", 2)) {
+    console.log(result.id, result.score.toFixed(3));
+}
+// returns 0.474
+// refunds 0.158
+```
+
+```python tab="Python" tab-group="lang"
+import math
+
+
+def vector_length(counts):
+    return math.sqrt(sum(count * count for count in counts.values()))
+
+
+# Cosine similarity between two word-count maps. Only words in both can add to the dot product.
+def similarity(counts_a, counts_b):
+    dot = 0
+    for word, count in counts_a.items():
+        dot += count * counts_b.get(word, 0)
+
+    lengths = vector_length(counts_a) * vector_length(counts_b)
+    if lengths == 0:
+        return 0.0
+    return dot / lengths
+
+
+def retrieve(index, question, k):
+    question_counts = word_counts(question)
+    results = []
+
+    for chunk in index:
+        score = similarity(question_counts, chunk["counts"])
+        # A score of 0 means no shared words: not relevant at all.
+        if score > 0:
+            results.append({"id": chunk["id"], "text": chunk["text"], "score": score})
+
+    results.sort(key=lambda result: result["score"], reverse=True)
+    return results[:k]
+
+
+for result in retrieve(index, "How do I return an item and get a refund?", 2):
+    print(result["id"], f"{result['score']:.3f}")
+# returns 0.474
+# refunds 0.158
+```
+
+The question becomes `return`, `item`, `get`, `refund`. The returns document shares `return` (twice) and `item`, so it scores highest. The refunds document shares only `refund`. Shipping and support share nothing, so they're dropped.
+
+### Step 3: build the prompt and answer
+
+The prompt does three jobs: it **numbers the sources** so the model can cite them, it tells the model to use **only those sources**, and it gives the model a way out: **"I don't know"**.
+
+```js tab="JavaScript" tab-group="lang"
+function buildPrompt(question, chunks) {
+    const sources = chunks.map((chunk, i) => `[${i + 1}] ${chunk.text}`).join("\n");
+
+    return [
+        "Answer the question using only the sources below.",
+        'Cite the sources you use, like [1]. If the answer is not in the sources, say "I don\'t know."',
+        "",
+        "Sources:",
+        sources,
+        "",
+        `Question: ${question}`,
+    ].join("\n");
+}
+
+// A FAKE model, so this runs without an API key. A real app calls an LLM API here.
+function callModel(prompt) {
+    return "You can return an unused item within 30 days [1]. The refund goes back to your original card within 5 days [2].";
+}
+
+function answer(index, question) {
+    const chunks = retrieve(index, question, 2);
+
+    // Nothing relevant: don't ask the model to guess.
+    if (chunks.length === 0) {
+        return { text: "I couldn't find this in the documents.", sources: [] };
+    }
+
+    const prompt = buildPrompt(question, chunks);
+    console.log(prompt); // printed so you can see it
+    console.log("---");
+
+    return { text: callModel(prompt), sources: chunks.map((chunk) => chunk.id) };
+}
+
+const result = answer(index, "How do I return an item and get a refund?");
+console.log(result.text);
+console.log("Sources:", result.sources.join(", "));
+// Answer the question using only the sources below.
+// Cite the sources you use, like [1]. If the answer is not in the sources, say "I don't know."
+//
+// Sources:
+// [1] Return policy: you can return an item within 30 days if it is unused.
+// [2] Refund policy: refunds go back to the original card within 5 days.
+//
+// Question: How do I return an item and get a refund?
+// ---
+// You can return an unused item within 30 days [1]. The refund goes back to your original card within 5 days [2].
+// Sources: returns, refunds
+```
+
+```python tab="Python" tab-group="lang"
+def build_prompt(question, chunks):
+    sources = "\n".join(f"[{i + 1}] {chunk['text']}" for i, chunk in enumerate(chunks))
+
+    return "\n".join([
+        "Answer the question using only the sources below.",
+        'Cite the sources you use, like [1]. If the answer is not in the sources, say "I don\'t know."',
+        "",
+        "Sources:",
+        sources,
+        "",
+        f"Question: {question}",
+    ])
+
+
+# A FAKE model, so this runs without an API key. A real app calls an LLM API here.
+def call_model(prompt):
+    return "You can return an unused item within 30 days [1]. The refund goes back to your original card within 5 days [2]."
+
+
+def answer(index, question):
+    chunks = retrieve(index, question, 2)
+
+    # Nothing relevant: don't ask the model to guess.
+    if not chunks:
+        return {"text": "I couldn't find this in the documents.", "sources": []}
+
+    prompt = build_prompt(question, chunks)
+    print(prompt)  # printed so you can see it
+    print("---")
+
+    return {"text": call_model(prompt), "sources": [chunk["id"] for chunk in chunks]}
+
+
+result = answer(index, "How do I return an item and get a refund?")
+print(result["text"])
+print("Sources:", ", ".join(result["sources"]))
+# Answer the question using only the sources below.
+# Cite the sources you use, like [1]. If the answer is not in the sources, say "I don't know."
+#
+# Sources:
+# [1] Return policy: you can return an item within 30 days if it is unused.
+# [2] Refund policy: refunds go back to the original card within 5 days.
+#
+# Question: How do I return an item and get a refund?
+# ---
+# You can return an unused item within 30 days [1]. The refund goes back to your original card within 5 days [2].
+# Sources: returns, refunds
+```
+
+The fake model always gives the same reply. That's fine here: the question tests everything **around** the model. In a real app, `callModel` sends the prompt to an LLM API and returns its text.
+
+## How it works
+
+- **Indexing** runs once. Each document becomes a map of word counts, stored next to its text and id.
+- **Retrieval** scores the question against every document. A score of 0 means no shared words, so that document is dropped.
+- **The prompt** puts the sources first, numbered, and the question last, with clear rules: only these sources, cite them, say "I don't know".
+- We return the **source ids** with the answer, so the app can show links to them.
+
+With **n** documents of about **w** words each:
+
+- **Indexing:** O(n · w), once.
+- **Each question:** O(n · q) to score, where q is the number of words in the question, plus O(n log n) to sort.
+
+## Edge cases
+
+| Input | What happens |
+| --- | --- |
+| A question that shares no words with any document | No sources, so we answer "I couldn't find this in the documents." without calling the model |
+| A question made only of stop words ("How do I?") | Its word counts are empty, every score is 0, and we get the same "couldn't find" answer |
+| Only one relevant document | One source, numbered [1] |
+| Upper and lower case, punctuation | `toLowerCase` and splitting on anything that isn't a letter or digit take care of them |
+
+## Follow-ups
+
+**"Your keyword search has a weakness. What is it, and how do real systems fix it?"**
+
+It only matches **the same words**. "refund" doesn't even match "refunds", and a question with no shared words finds nothing, even when the answer is right there:
+
+```js tab="JavaScript" tab-group="lang"
+console.log(answer(index, "Where is my money?").text);
+// I couldn't find this in the documents.
+```
+
+```python tab="Python" tab-group="lang"
+print(answer(index, "Where is my money?")["text"])
+# I couldn't find this in the documents.
+```
+
+Real systems use **embeddings**. At indexing time, call an embedding model for each chunk and store the vector. At question time, embed the question with **the same model**, and compare with cosine similarity. "money back" then lands close to "refund". Most systems keep keyword search as well, because it's better at exact terms like order numbers. That's called **hybrid search**. See [Keyword, Semantic and Hybrid Search](../../ai-engineering/embeddings-search/hybrid-search.mdx).
+
+**"How do you know the model really used the sources?"**
+
+You can't be fully sure, but you can check the citations: every `[n]` in the answer must point to a source we sent. An answer with no citations, or with a made-up `[3]`, is a warning sign.
+
+```js tab="JavaScript" tab-group="lang"
+// Every [n] in the answer must point to a source we actually sent.
+function citationsAreValid(text, sourceCount) {
+    const matches = text.match(/\[(\d+)\]/g) ?? [];
+    if (matches.length === 0) {
+        return false; // no citations at all
+    }
+    return matches.every((match) => {
+        const number = Number(match.slice(1, -1));
+        return number >= 1 && number <= sourceCount;
+    });
+}
+
+console.log(citationsAreValid("Returns take 30 days [1]. Refunds take 5 days [2].", 2));
+console.log(citationsAreValid("Refunds take 5 days [3].", 2));
+console.log(citationsAreValid("Refunds take 5 days.", 2));
+// true
+// false
+// false
+```
+
+```python tab="Python" tab-group="lang"
+import re
+
+
+# Every [n] in the answer must point to a source we actually sent.
+def citations_are_valid(text, source_count):
+    numbers = [int(n) for n in re.findall(r"\[(\d+)\]", text)]
+    if not numbers:
+        return False  # no citations at all
+    return all(1 <= number <= source_count for number in numbers)
+
+
+print(citations_are_valid("Returns take 30 days [1]. Refunds take 5 days [2].", 2))
+print(citations_are_valid("Refunds take 5 days [3].", 2))
+print(citations_are_valid("Refunds take 5 days.", 2))
+# True
+# False
+# False
+```
+
+(Python prints `True` and `False` with capital letters.) A stronger check asks a second model call whether each sentence is supported by the source it cites. See [Citations and Grounding](../../ai-engineering/rag/citations.mdx).
+
+**"What changes for a real company with thousands of documents?"**
+
+- **Chunk** long documents, and keep each chunk's document id and position.
+- **Store** the vectors in a **vector database** with an ANN index, instead of a loop over every document.
+- **Retrieve more, then rerank:** fetch about 50 candidates, and let a reranker pick the best few.
+- **Filter by permissions** during retrieval, so users only get documents they may see.
+- **Re-index** documents when they change or are deleted.
+
+<Callout title="Remember this" type="success">
+  - RAG = **indexing** (once: chunk, embed, store) + **answering** (each question: embed, retrieve, prompt, generate).
+  - Retrieval = score every chunk against the question, **drop zero scores**, sort, keep the **top k**.
+  - The prompt: **numbered sources first**, then the question, with the rules "**only these sources**", "**cite like [1]**", and "**say I don't know**".
+  - **No relevant chunks? Don't call the model.** Say you couldn't find it.
+  - Keyword matching misses meaning ("money" vs "refund"). Real systems use **embeddings**, usually **with** keyword search (hybrid).
+</Callout>

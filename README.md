@@ -1,6 +1,6 @@
 # Interview Ready
 
-Get ready for tech interviews in one place. Six tracks of short lessons in simple English: **System Design**, **Low-Level Design**, **React**, **DSA**, **JavaScript** and **Git**. Each lesson has clear diagrams, code you can run on the page, and what to say in the interview.
+Get ready for tech interviews in one place. Short lessons in simple English on **System Design**, **Low-Level Design**, **React**, **DSA**, **JavaScript**, **Git** and **AI**. Each lesson has clear diagrams, code you can run on the page, and what to say in the interview.
 
 **Live:** [interview-ready-two.vercel.app](https://interview-ready-two.vercel.app)
 
@@ -16,6 +16,8 @@ Preparing for interviews means jumping between books, blogs, paid courses and pr
 - **DSA.** Ordered by interview pattern, from two pointers to dynamic programming, with classic problems solved step by step.
 - **JavaScript.** The language from closures and the event loop to promises, OOP, TypeScript and guess-the-output puzzles.
 - **Git.** The commands interviews ask about: branches, merge and rebase, undoing changes, stash and cherry-pick.
+- **AI Interviews.** The questions AI engineer interviews ask: LLM basics, RAG, agents, MCP, evals and AI security, plus AI system design questions and coding rounds. Code comes in JavaScript and Python.
+- **AI Engineering** (in progress). A deep dive from how LLMs work to building and shipping AI apps, explained from scratch.
 
 Every track has a **cheat sheet** and a **last-minute revision** page, built from the key points of its lessons.
 
@@ -94,6 +96,8 @@ content/
   dsa/
   javascript/
   git/
+  ai-engineering/
+  ai-interviews/
 src/
   app/                the home page, each track's lesson pages, and the drawing boards
   components/         lesson page, Run button and playground, diagrams, progress, search

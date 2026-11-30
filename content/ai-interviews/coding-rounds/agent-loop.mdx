@@ -1,0 +1,358 @@
+---
+title: "Write an Agent Loop"
+description: "The tool-calling loop, with a fake model."
+icon: Repeat
+---
+
+<Callout title="About this question">
+  **Difficulty:** Medium. **What it tests:** whether you understand what an agent really is, and whether you think about loops that never end and tools that fail.
+  **Time:** 20 to 30 minutes.
+  **Builds on:** [AI Agents and Tool Calling](../questions/agents.mdx), [Tool Calling](../../ai-engineering/agents/tool-calling.mdx),
+  [The Agent Loop](../../ai-engineering/agents/agent-loop.mdx), [Common Interview Questions #7](../common-questions.mdx#q7).
+</Callout>
+
+## The problem
+
+"Write `runAgent(userMessage, callModel, tools)`. `callModel(messages)` returns either a **text answer** or a **tool call**: the name of a tool and its arguments. Run the tool, send the result back to the model, and repeat until the model answers with text. Stop after a maximum number of steps. A tool that doesn't exist, or that throws an error, must not crash the agent."
+
+```
+User: "What's the weather in Paris?"
+
+Step 1: model asks for get_weather({"city":"Paris"})  ->  your code runs it: "18°C and sunny"
+Step 2: model answers: "It's 18°C and sunny in Paris right now."
+```
+
+An **agent** is just this: **an LLM in a loop with tools**. The model decides what to do next; your code does it.
+
+## Questions to ask first
+
+- **What does a model reply look like?** We'll use `{ type: "text", text }` or `{ type: "tool_call", id, name, args }`. Real APIs differ in the details, but have the same two cases.
+- **Can the model ask for several tools in one reply?** We'll assume one at a time. (See the follow-ups.)
+- **What happens when we hit the step limit?** Return a clear "stopped" message instead of looping forever.
+- **What if a tool fails?** Send the error back to the model **as the tool's result**, so it can try something else.
+- **Which model?** A **fake model** that returns scripted replies, so the code runs without an API key. In a real app, an LLM API call goes there.
+
+## The approach
+
+1. Start the conversation with the user's message.
+2. Call the model with all the messages so far.
+3. If it answered with **text**, return it: the task is done.
+4. If it asked for a **tool**: add its request to the messages, run the tool, and add the result as a `tool` message with the **same id**.
+5. Go back to step 2, but **never more than `maxSteps` times**.
+
+The model doesn't remember anything between calls, so every call gets **the whole conversation**, including its own earlier tool requests and their results.
+
+## Solution
+
+```js tab="JavaScript" tab-group="lang"
+// The tools: plain functions, looked up by name.
+const tools = {
+    get_weather: ({ city }) => {
+        const weather = { Paris: "18°C and sunny", London: "12°C and rainy" };
+        if (!(city in weather)) {
+            throw new Error(`No weather data for ${city}`);
+        }
+        return weather[city];
+    },
+};
+
+// A FAKE model that returns scripted replies, one per call, and repeats the last one when the script runs out.
+// A real app calls an LLM API here, sending the messages and the tool descriptions.
+function scriptedModel(replies) {
+    let calls = 0;
+    return function callModel(messages) {
+        const reply = replies[Math.min(calls, replies.length - 1)];
+        calls += 1;
+        return reply;
+    };
+}
+
+// Run one tool call. Problems become a result the model can read, not a crash.
+function runTool(tools, call) {
+    const tool = tools[call.name];
+    if (tool === undefined) {
+        return `Error: unknown tool "${call.name}"`;
+    }
+    try {
+        return String(tool(call.args));
+    } catch (error) {
+        return `Error: ${error.message}`;
+    }
+}
+
+function runAgent(userMessage, callModel, tools, maxSteps = 5) {
+    const messages = [{ role: "user", content: userMessage }];
+
+    for (let step = 1; step <= maxSteps; step++) {
+        const reply = callModel(messages);
+
+        // The model answered with text: the task is done.
+        if (reply.type === "text") {
+            return reply.text;
+        }
+
+        // The model asked for a tool. Record the request, run the tool, and send the result back.
+        messages.push({ role: "assistant", toolCall: reply });
+        const result = runTool(tools, reply);
+        messages.push({ role: "tool", toolCallId: reply.id, content: result });
+
+        console.log(`Step ${step}: ${reply.name}(${JSON.stringify(reply.args)}) -> ${result}`);
+    }
+
+    return `Stopped: hit the limit of ${maxSteps} steps.`;
+}
+
+const model = scriptedModel([
+    { type: "tool_call", id: "call_1", name: "get_weather", args: { city: "Paris" } },
+    { type: "text", text: "It's 18°C and sunny in Paris right now." },
+]);
+
+console.log(runAgent("What's the weather in Paris?", model, tools));
+// Step 1: get_weather({"city":"Paris"}) -> 18°C and sunny
+// It's 18°C and sunny in Paris right now.
+```
+
+```python tab="Python" tab-group="lang"
+import json
+
+
+def get_weather(city):
+    weather = {"Paris": "18°C and sunny", "London": "12°C and rainy"}
+    if city not in weather:
+        raise ValueError(f"No weather data for {city}")
+    return weather[city]
+
+
+# The tools: plain functions, looked up by name.
+tools = {"get_weather": get_weather}
+
+
+# A FAKE model that returns scripted replies, one per call, and repeats the last one when the script runs out.
+# A real app calls an LLM API here, sending the messages and the tool descriptions.
+def scripted_model(replies):
+    calls = 0
+
+    def call_model(messages):
+        nonlocal calls
+        reply = replies[min(calls, len(replies) - 1)]
+        calls += 1
+        return reply
+
+    return call_model
+
+
+# Run one tool call. Problems become a result the model can read, not a crash.
+def run_tool(tools, call):
+    tool = tools.get(call["name"])
+    if tool is None:
+        return f'Error: unknown tool "{call["name"]}"'
+    try:
+        return str(tool(**call["args"]))
+    except Exception as error:
+        return f"Error: {error}"
+
+
+def run_agent(user_message, call_model, tools, max_steps=5):
+    messages = [{"role": "user", "content": user_message}]
+
+    for step in range(1, max_steps + 1):
+        reply = call_model(messages)
+
+        # The model answered with text: the task is done.
+        if reply["type"] == "text":
+            return reply["text"]
+
+        # The model asked for a tool. Record the request, run the tool, and send the result back.
+        messages.append({"role": "assistant", "tool_call": reply})
+        result = run_tool(tools, reply)
+        messages.append({"role": "tool", "tool_call_id": reply["id"], "content": result})
+
+        args = json.dumps(reply["args"], separators=(",", ":"), ensure_ascii=False)
+        print(f"Step {step}: {reply['name']}({args}) -> {result}")
+
+    return f"Stopped: hit the limit of {max_steps} steps."
+
+
+model = scripted_model([
+    {"type": "tool_call", "id": "call_1", "name": "get_weather", "args": {"city": "Paris"}},
+    {"type": "text", "text": "It's 18°C and sunny in Paris right now."},
+])
+
+print(run_agent("What's the weather in Paris?", model, tools))
+# Step 1: get_weather({"city":"Paris"}) -> 18°C and sunny
+# It's 18°C and sunny in Paris right now.
+```
+
+## How it works
+
+- **The tool registry** is a plain object (a dict in Python) from tool name to function. Looking a tool up by name is how your code turns the model's request into a real call.
+- **`runTool` never throws.** An unknown tool or an error inside a tool becomes a string starting with `Error:`, sent back as the tool's result. The model reads it and can try another way, or tell the user.
+- **The ids match.** Each tool result carries the `id` of the request it answers. Real APIs work the same way, so the model knows which result belongs to which request.
+- **The step limit** is the `for` loop itself. A model that never stops asking for tools ends with a clear message instead of an endless loop and an endless bill. Real agents also stop on a **time limit** and a **cost budget**.
+
+Here are both failure paths. The first model asks for a tool that doesn't exist, then for a city with no data, then gives up politely. The second never stops asking:
+
+```js tab="JavaScript" tab-group="lang"
+const confusedModel = scriptedModel([
+    { type: "tool_call", id: "call_1", name: "get_forecast", args: { city: "Tokyo" } },
+    { type: "tool_call", id: "call_2", name: "get_weather", args: { city: "Tokyo" } },
+    { type: "text", text: "Sorry, I can't get the weather for Tokyo right now." },
+]);
+console.log(runAgent("What's the weather in Tokyo?", confusedModel, tools));
+
+console.log("---");
+
+const stuckModel = scriptedModel([
+    { type: "tool_call", id: "call_1", name: "get_weather", args: { city: "London" } },
+]);
+console.log(runAgent("What's the weather in London?", stuckModel, tools, 3));
+// Step 1: get_forecast({"city":"Tokyo"}) -> Error: unknown tool "get_forecast"
+// Step 2: get_weather({"city":"Tokyo"}) -> Error: No weather data for Tokyo
+// Sorry, I can't get the weather for Tokyo right now.
+// ---
+// Step 1: get_weather({"city":"London"}) -> 12°C and rainy
+// Step 2: get_weather({"city":"London"}) -> 12°C and rainy
+// Step 3: get_weather({"city":"London"}) -> 12°C and rainy
+// Stopped: hit the limit of 3 steps.
+```
+
+```python tab="Python" tab-group="lang"
+confused_model = scripted_model([
+    {"type": "tool_call", "id": "call_1", "name": "get_forecast", "args": {"city": "Tokyo"}},
+    {"type": "tool_call", "id": "call_2", "name": "get_weather", "args": {"city": "Tokyo"}},
+    {"type": "text", "text": "Sorry, I can't get the weather for Tokyo right now."},
+])
+print(run_agent("What's the weather in Tokyo?", confused_model, tools))
+
+print("---")
+
+stuck_model = scripted_model([
+    {"type": "tool_call", "id": "call_1", "name": "get_weather", "args": {"city": "London"}},
+])
+print(run_agent("What's the weather in London?", stuck_model, tools, 3))
+# Step 1: get_forecast({"city":"Tokyo"}) -> Error: unknown tool "get_forecast"
+# Step 2: get_weather({"city":"Tokyo"}) -> Error: No weather data for Tokyo
+# Sorry, I can't get the weather for Tokyo right now.
+# ---
+# Step 1: get_weather({"city":"London"}) -> 12°C and rainy
+# Step 2: get_weather({"city":"London"}) -> 12°C and rainy
+# Step 3: get_weather({"city":"London"}) -> 12°C and rainy
+# Stopped: hit the limit of 3 steps.
+```
+
+**Time:** each step is one model call plus one tool call, so at most `maxSteps` of each. In practice the model calls dominate: they're slow, and they cost money.
+
+## Edge cases
+
+| Case | What happens |
+| --- | --- |
+| The model answers right away | No tools run. The loop returns on step 1 |
+| An unknown tool name | `Error: unknown tool "..."` goes back as the result |
+| The tool throws | `Error: <message>` goes back as the result |
+| Wrong argument names, like `{ town: "Paris" }` | The tool gets bad input. JavaScript says "No weather data for undefined"; Python says "unexpected keyword argument 'town'". Real code **checks the arguments against the tool's schema** before running it |
+| The model never stops asking | The step limit ends it with a "Stopped" message |
+
+## Follow-ups
+
+**"The model keeps making the same call. How do you catch that?"**
+
+Remember every call as **tool name + arguments**. If the same call comes again, don't run it. Send back an error telling the model to use the earlier result. The step limit is still there as the last safety net. (The lines marked `New` are the only changes.)
+
+```js tab="JavaScript" tab-group="lang"
+function runAgentNoRepeats(userMessage, callModel, tools, maxSteps = 5) {
+    const messages = [{ role: "user", content: userMessage }];
+    const seenCalls = new Set(); // New: every call made so far, as "name + arguments"
+
+    for (let step = 1; step <= maxSteps; step++) {
+        const reply = callModel(messages);
+
+        if (reply.type === "text") {
+            return reply.text;
+        }
+
+        messages.push({ role: "assistant", toolCall: reply });
+
+        // New: the same tool with the same arguments again? Don't run it; tell the model.
+        const key = reply.name + JSON.stringify(reply.args);
+        let result;
+        if (seenCalls.has(key)) {
+            result = "Error: you already made this exact call. Use the earlier result.";
+        } else {
+            seenCalls.add(key);
+            result = runTool(tools, reply);
+        }
+
+        messages.push({ role: "tool", toolCallId: reply.id, content: result });
+        console.log(`Step ${step}: ${reply.name}(${JSON.stringify(reply.args)}) -> ${result}`);
+    }
+
+    return `Stopped: hit the limit of ${maxSteps} steps.`;
+}
+
+const repeatingModel = scriptedModel([
+    { type: "tool_call", id: "call_1", name: "get_weather", args: { city: "Paris" } },
+    { type: "tool_call", id: "call_2", name: "get_weather", args: { city: "Paris" } },
+    { type: "text", text: "It's 18°C and sunny in Paris." },
+]);
+console.log(runAgentNoRepeats("What's the weather in Paris?", repeatingModel, tools));
+// Step 1: get_weather({"city":"Paris"}) -> 18°C and sunny
+// Step 2: get_weather({"city":"Paris"}) -> Error: you already made this exact call. Use the earlier result.
+// It's 18°C and sunny in Paris.
+```
+
+```python tab="Python" tab-group="lang"
+def run_agent_no_repeats(user_message, call_model, tools, max_steps=5):
+    messages = [{"role": "user", "content": user_message}]
+    seen_calls = set()  # New: every call made so far, as "name + arguments"
+
+    for step in range(1, max_steps + 1):
+        reply = call_model(messages)
+
+        if reply["type"] == "text":
+            return reply["text"]
+
+        messages.append({"role": "assistant", "tool_call": reply})
+
+        # New: the same tool with the same arguments again? Don't run it; tell the model.
+        key = reply["name"] + json.dumps(reply["args"], sort_keys=True)
+        if key in seen_calls:
+            result = "Error: you already made this exact call. Use the earlier result."
+        else:
+            seen_calls.add(key)
+            result = run_tool(tools, reply)
+
+        messages.append({"role": "tool", "tool_call_id": reply["id"], "content": result})
+        args = json.dumps(reply["args"], separators=(",", ":"), ensure_ascii=False)
+        print(f"Step {step}: {reply['name']}({args}) -> {result}")
+
+    return f"Stopped: hit the limit of {max_steps} steps."
+
+
+repeating_model = scripted_model([
+    {"type": "tool_call", "id": "call_1", "name": "get_weather", "args": {"city": "Paris"}},
+    {"type": "tool_call", "id": "call_2", "name": "get_weather", "args": {"city": "Paris"}},
+    {"type": "text", "text": "It's 18°C and sunny in Paris."},
+])
+print(run_agent_no_repeats("What's the weather in Paris?", repeating_model, tools))
+# Step 1: get_weather({"city":"Paris"}) -> 18°C and sunny
+# Step 2: get_weather({"city":"Paris"}) -> Error: you already made this exact call. Use the earlier result.
+# It's 18°C and sunny in Paris.
+```
+
+Python sorts the keys (`sort_keys=True`), so `{"a": 1, "b": 2}` and `{"b": 2, "a": 1}` count as the same call. JavaScript's `JSON.stringify` keeps the order they were written in. That's fine for a demo, but sort the keys in real code. Repeats aren't always wrong: checking a job's status again later is a fair repeat. So some agents allow a few repeats, or only block repeats of tools that change things.
+
+**"The model asks for several tools in one reply. What changes?"**
+
+Real APIs can return **several tool calls at once**, like the weather in Paris and in London. Run them all (at the same time if they don't depend on each other: `Promise.all` in JavaScript, `asyncio.gather` in Python). Send back **one result per call id**, all of them before the next model call.
+
+**"One tool sends emails. How do you keep it safe?"**
+
+Don't rely on the prompt. Mark risky tools in code, and **ask a person to approve** before running them. If they say no, send back `Error: the user did not approve this action` as the result. Also **check the arguments** in code (allowed recipients, limits), and give each tool **only the access it needs**. See [Common Interview Questions #9](../common-questions.mdx#q9) and [Safe and Reliable Agents](../../ai-engineering/agents/agent-safety.mdx).
+
+<Callout title="Remember this" type="success">
+  - An agent = **an LLM in a loop with tools**: call the model, run the tool it asks for, send the result back, repeat.
+  - Send **the whole conversation** every time, including the tool requests and their results. Match each result to its request with the **id**.
+  - **Errors are results**: an unknown tool or a failing tool goes back to the model as text. It never crashes the loop.
+  - **Always have a step limit**, plus time and cost limits in real systems. Catch **repeated identical calls**.
+  - **Check the arguments** in code before running a tool, and get a person's **approval** for risky actions.
+</Callout>

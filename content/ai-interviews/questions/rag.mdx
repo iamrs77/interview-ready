@@ -1,0 +1,129 @@
+---
+title: "RAG"
+description: "Why RAG, the end-to-end pipeline, chunking, retrieval accuracy, and RAG vs fine-tuning."
+icon: BookOpen
+---
+
+After the LLM basics, RAG is the most asked AI topic. Expect a definition, a design, and "it gives wrong answers. What do you do?".
+
+## What is RAG, and why do we need it?
+
+> "RAG, **retrieval-augmented generation**, means **looking up relevant information first, then letting the model answer using it**. Instead of relying on what the model memorized in training, I search my own data for the passages that match the question, and put them in the prompt. We need it because a model on its own doesn't know your **private data**, doesn't know anything **after its training cutoff**, and makes things up when it doesn't know. RAG fixes all three. Answers come from your current documents, you can show **citations**, and updating the knowledge just means re-indexing, with no retraining."
+
+It's the difference between a **closed-book exam**, where the model answers from memory, and an **open-book exam**, where it looks things up first.
+
+**Likely follow-up:** "Context windows are huge now. Why not put all the documents in the prompt?"
+
+**Answer:** "For a handful of documents, that can be the simplest choice. A real knowledge base doesn't fit. Even when it does, every request pays for and waits on all those tokens, and models miss things buried in a long context. Retrieval sends only what's relevant."
+
+**Go deeper:** [What Is RAG?](../../ai-engineering/rag/what-is-rag.mdx)
+
+## How does an end-to-end RAG pipeline work?
+
+> "It has two parts. **Indexing** happens ahead of time: load the documents, split them into chunks, embed each chunk, and store the vectors with their text and metadata. **Answering** happens for each question: embed the question with the same model, retrieve the most similar chunks, rerank them, put the best few in the prompt with instructions to answer only from them and cite them, and generate the answer."
+
+The full answer, with a diagram, is [Common Interview Questions #3](../common-questions.mdx#q3). The prompt that ties it together looks like this:
+
+```text
+Answer the question using only the sources below.
+If the sources don't contain the answer, say "I couldn't find this in the documents."
+Cite the sources you used, like [1].
+
+<sources>
+[1] Refund policy (updated 2026-03-01): You can ask for a refund within 30 days of delivery...
+[2] Shipping FAQ: Orders ship within 2 working days...
+</sources>
+
+Question: Can I get a refund after 6 weeks?
+```
+
+**Go deeper:** [A Basic RAG Pipeline](../../ai-engineering/rag/basic-pipeline.mdx)
+
+## What is semantic search?
+
+> "Semantic search finds results by **meaning** instead of by matching words. The question and the documents are turned into embeddings, and the search returns the documents whose vectors are closest to the question's. So 'How do I get my money back?' finds the 'Refund policy' page, even though the page never says 'money back'. Keyword search, like **BM25**, would miss it. But keyword search is better at exact terms: error codes, product IDs, names. That's why production RAG usually uses **hybrid search**: run both, then merge the two result lists."
+
+**Likely follow-up:** "How do you merge the two lists?"
+
+**Answer:** "A common way is **reciprocal rank fusion**. Each document gets a score from its position in each list, 1 divided by (a constant plus its rank), and the scores are added up. Documents near the top of both lists win. It uses ranks, not raw scores, so the two different scoring systems don't need to be on the same scale."
+
+**Go deeper:** [Keyword, Semantic and Hybrid Search](../../ai-engineering/embeddings-search/hybrid-search.mdx)
+
+## What is chunking, and what is chunk overlap?
+
+> "Chunking is splitting documents into smaller pieces before embedding them. We chunk for three reasons: one vector for a whole 50-page document blurs all its topics together, embedding models have an input limit, and we only want the relevant parts in the prompt. **Chunk overlap** means each chunk repeats the last bit of the one before it, say 50 to 100 tokens out of 500. Then a sentence or idea that falls on a boundary isn't cut in half and lost. Better than cutting at a fixed size is splitting along the document's **structure**, its headings, sections and paragraphs, and adding the document title and heading to each chunk, so it makes sense on its own."
+
+```text
+Chunk 1: [ token 1 ................................ token 500 ]
+Chunk 2:                            [ token 401 ................................ token 900 ]
+                                      └── 100 tokens of overlap
+```
+
+**Likely follow-up:** "How do you choose the chunk size?"
+
+**Answer:** "It's a trade-off. Small chunks, around 200 tokens, match precise questions well but lose context. Large chunks, around 1,000 tokens, keep context but blur topics and use more of the prompt. I start around 300 to 800 tokens with 10 to 20% overlap, then **test a few sizes against the eval set** and keep the one that retrieves best."
+
+**Trap:** picking a chunk size because a blog post said so. The right size depends on your documents and your questions, so measure it.
+
+**Go deeper:** [Chunking](../../ai-engineering/rag/chunking.mdx) · coding question: [Write a Text Chunker](../coding-rounds/text-chunker.mdx)
+
+## How do you improve retrieval accuracy?
+
+> "First I **measure**. I build an eval set of questions, each with the chunks that should be found, and score retrieval with **recall@k**: how often the right chunk is in the top k results. Then I try changes one at a time, roughly in order of payoff for the effort, and keep a change only if the score goes up."
+
+1. **Hybrid search:** add keyword search (BM25) next to embeddings, and merge them with reciprocal rank fusion. It catches exact terms like IDs and error codes.
+2. **Reranking:** retrieve more candidates, say 50, and let a **reranker** re-score them, then keep the top 5. A reranker is a model that reads the question and each chunk **together**. It's often one of the biggest single gains.
+3. **Better chunking:** split by structure, add the title and heading to each chunk, and tune the size and overlap.
+4. **Query rewriting:** turn follow-ups into full questions ("What about Germany?" becomes "What is the leave policy in Germany?"), split questions that ask two things, or search with a few rephrased versions of the question.
+5. **Metadata filters:** search only where the answer can be, by product, version, language, date and permissions.
+6. **A better embedding model:** a stronger or domain-specific one. It means re-embedding everything, so test it on the eval set first.
+7. **Evals for every change:** check recall@k, and the final answers, after each step.
+
+**Likely follow-up:** "Why is a reranker better than the embedding search?"
+
+**Answer:** "Embedding search compares two vectors that were made **separately**. That's fast enough for millions of chunks, but it misses detail. A reranker reads the question and the chunk **together**, so it judges relevance much better, but it's too slow to run on everything. So I use the fast search to find candidates, and the slow reranker for the final order."
+
+**Trap:** changing five things at once. You won't know which change helped, or which one made things worse.
+
+**Go deeper:** [Better Retrieval](../../ai-engineering/rag/better-retrieval.mdx) · [Keyword, Semantic and Hybrid Search](../../ai-engineering/embeddings-search/hybrid-search.mdx) · [Evaluating RAG and Agents](../../ai-engineering/evals/rag-agent-evals.mdx)
+
+## Your RAG gives wrong answers. How do you debug it?
+
+> "I find out which half is broken: **retrieval** or **generation**. I take the failing questions and look at the chunks that were actually retrieved. If the right information isn't in them, it's a retrieval problem. If it is there and the answer is still wrong, it's a generation problem. Then I fix the cause, and add each failing question to the eval set so the fix stays fixed."
+
+| What you see | Likely cause | Fix |
+| --- | --- | --- |
+| The right document is never retrieved | Missing from the index, bad chunks, different words in question and document | Check ingestion, add hybrid search and query rewriting |
+| It's retrieved, but too low to make the cut | Too few chunks kept, no reranking | Retrieve more candidates, add a reranker |
+| The answer is split across chunks | Chunks too small, or cut mid-section | Chunk by structure, add overlap, include neighboring chunks |
+| An old version is retrieved | The index is stale, no date or version filter | A sync job, metadata filters |
+| The right chunk is in the prompt, but the answer is wrong | The model ignores or misreads it, or sources conflict | Clearer instructions, fewer and better chunks, citations, a stronger model |
+| A confident answer when nothing relevant was found | No "I don't know" path | Tell it to say so, and skip answering below a similarity threshold |
+
+**Trap:** jumping straight to a bigger model or a new prompt. Many RAG failures are retrieval failures, and no prompt can fix a chunk that never arrived.
+
+**Go deeper:** [Why RAG Fails](../../ai-engineering/rag/rag-failures.mdx)
+
+## RAG vs fine-tuning
+
+> "RAG is for **knowledge**, fine-tuning is for **behavior**. If the model needs facts it doesn't have, or facts that change, or I need citations, I use RAG. If I need a consistent format, tone or narrow skill, or want a smaller, cheaper model to do the job, I fine-tune. I go prompting first, then RAG, then fine-tuning, and the two can be combined."
+
+The full answer, with a comparison table, is [Common Interview Questions #6](../common-questions.mdx#q6).
+
+**Go deeper:** [Fine-Tuning and Model Training](./fine-tuning.mdx) · [When to Fine-Tune](../../ai-engineering/fine-tuning/when-to-fine-tune.mdx)
+
+## What are embeddings and vector databases?
+
+> "An **embedding** is a list of numbers that represents the meaning of a text, so similar meanings get nearby vectors. A **vector database** stores those vectors and quickly finds the ones closest to a query vector, using an approximate nearest neighbor index like HNSW. In RAG they're the search engine: chunks are embedded and stored when indexing, and the question is embedded and matched when answering."
+
+**Go deeper:** [Embeddings and Vector Databases](./embeddings-and-vector-databases.mdx)
+
+<Callout title="Remember this" type="success">
+  - RAG = **retrieve, then generate**: an open-book exam. It brings private and fresh data, citations, fewer made-up answers, and no retraining.
+  - Pipeline: **indexing** (chunk, embed, store) + **answering** (embed, retrieve, rerank, generate with citations).
+  - **Semantic** search matches meaning, **keyword** search matches exact terms. Use **hybrid** search with reciprocal rank fusion.
+  - Chunk by **structure**, add titles, use **10 to 20% overlap**, and pick the size with evals.
+  - Improving retrieval: hybrid → **rerank** → chunking → query rewriting → filters → better embeddings. **Measure each change** with recall@k.
+  - Debugging: look at the retrieved chunks first. **Is it retrieval or generation?**
+  - RAG for **knowledge**, fine-tuning for **behavior**.
+</Callout>

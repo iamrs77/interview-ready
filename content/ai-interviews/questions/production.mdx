@@ -1,0 +1,140 @@
+---
+title: "Cost, Speed and Scale"
+description: "Timeouts, rate limits, token costs, caching, streaming and scaling an AI app."
+icon: Server
+---
+
+These questions check that you can run an AI feature for real users, not just in a demo. Most answers are normal web engineering, plus one new fact: the model is **slow, rate-limited and charged per token**.
+
+## How do you handle LLM API timeouts?
+
+> "Model calls are slow, and their time varies a lot: under a second for a short answer, minutes for a long one from a reasoning model. So I always set my **own timeout** for each kind of call, instead of trusting the default. For a streaming call, I use two: one for the **first token**, because if nothing arrives in, say, 10 seconds, something is wrong, and one for **gaps between chunks**, because a long answer that's still streaming is fine. When a timeout hits, I cancel the request, **retry** once or twice with backoff, and then **fall back**: to another model or provider, a cached answer, or a clear 'please try again' message. For long jobs, I don't keep the user's request open at all. I put the job on a queue and tell the user when it's done."
+
+**Likely follow-up:** "How do you pick the timeout?"
+
+**Answer:** "From real data. I look at how long that call takes for the slowest 1% of requests, the 99th percentile, and set the timeout a bit above it. A short classification call and a long report need very different timeouts."
+
+**Trap:** one huge timeout for everything. Users stare at a spinner for two minutes, and stuck requests pile up on your servers. Also, when you give up on a request, **cancel** it, so the model stops writing tokens you would pay for.
+
+Retry code, step by step: [Retry with Backoff](../coding-rounds/retry-with-backoff.mdx).
+
+**Go deeper:** [Rate Limits, Errors and Retries](../../ai-engineering/llm-apis/errors-and-retries.mdx) · [Making It Fast](../../ai-engineering/production/latency.mdx)
+
+## How do you handle rate limits?
+
+> "Providers limit **requests per minute** and **tokens per minute**, often input and output tokens separately, and I can hit any of them. When I go over, the API returns **429 Too Many Requests**, often with a **Retry-After** header that says how long to wait. I handle it in three layers. First, **retries with exponential backoff and jitter**: wait longer after each failure, plus a random amount so all my servers don't retry at the same moment, and follow Retry-After when it's there. Second, I **control my own traffic**: a queue in front of the API that sends requests at a steady rate, and per-user limits so one heavy user can't use up the whole quota. Third, **more capacity**: a higher limit from the provider, and a gateway that can spread load across regions or providers, within each provider's terms. Work that can wait goes to a batch job."
+
+| Wait before retry | Without jitter | With jitter (random, up to the limit) |
+| --- | --- | --- |
+| Attempt 1 | 0.5 s | 0 to 0.5 s |
+| Attempt 2 | 1 s | 0 to 1 s |
+| Attempt 3 | 2 s | 0 to 2 s |
+
+Without jitter, a hundred requests that failed together all retry together, and fail together again.
+
+**Likely follow-up:** "Is every 429 a rate limit?"
+
+**Answer:** "No. Some providers also return 429 when you've used up your quota or hit a spending cap. Retrying won't help then, so I read the error type and alert a person."
+
+**Trap:** retrying instantly in a loop. Failed requests usually count against the limit too, so instant retries make the 429s worse.
+
+**Go deeper:** [Rate Limits, Errors and Retries](../../ai-engineering/llm-apis/errors-and-retries.mdx)
+
+## How do you reduce token costs?
+
+> "I measure first: the cost per request and per feature, so I fix the biggest spender. Then I use the smallest model that passes my evals, send fewer tokens, ask for shorter answers, put the fixed part of the prompt first so **prompt caching** works, cache whole answers to repeated questions, and use batch APIs for work that can wait."
+
+Where the tokens in one chat request usually go:
+
+| Part of the request | Why it adds up |
+| --- | --- |
+| System prompt and tool definitions | Sent again on **every** request |
+| Chat history | Grows with every turn of the conversation |
+| Retrieved chunks (RAG) | Often the biggest part. Send fewer, better chunks |
+| The answer (output) | Output tokens usually cost several times more than input tokens |
+
+**Trap:** counting only the visible answer. Chat history sent again on every turn, retrieved chunks, tool results, and a reasoning model's thinking tokens all cost money too.
+
+Full answer: [Common Interview Questions #10](../common-questions.mdx#q10).
+
+**Go deeper:** [Tokens, Cost and Latency](../../ai-engineering/llm-apis/tokens-cost-latency.mdx) · [Keeping Costs Down](../../ai-engineering/production/cost.mdx)
+
+## How do you implement caching?
+
+> "There are three kinds, and I'd reach for them in this order. **Prompt caching** is done by the provider. If many requests start with the same long text, like the system prompt and tool definitions, the provider reuses its work on that start, the **prefix**. Those tokens cost much less, and the answer starts sooner. My job is to put the parts that never change **first** and the parts that change, like the user's question, **last**. **Exact caching** I build myself: hash the whole request, meaning the model, prompt and settings, and store the answer in something like Redis, so an identical request costs nothing. **Semantic caching** embeds the question and reuses a stored answer if an earlier question was close enough in meaning, so 'How do I reset my password?' and 'I forgot my password' get the same answer. It catches more repeats, but it's the riskiest."
+
+| Kind | Who builds it | When it hits | What it saves | Main risk |
+| --- | --- | --- | --- | --- |
+| **Prompt caching** | The provider | The same start of the prompt, above a minimum length | Cheaper input tokens, faster start | Almost none. Just order the prompt well |
+| **Exact cache** | You, for example in Redis | The exact same request | The whole call | Old answers. Set an expiry |
+| **Semantic cache** | You, with embeddings | A question close in meaning | The whole call | The right answer to a **different** question |
+
+Prompt caching only kicks in above a minimum prompt length, often around a thousand tokens, and the cache usually lasts minutes, not days. Some providers do it automatically. Others need you to mark where the reusable part ends.
+
+**Likely follow-up:** "How do you stop a cache from serving old answers?"
+
+**Answer:** "Give every entry an expiry time. And store, with each cached answer, which documents it came from, so when a document changes, I delete the answers built from it."
+
+**Trap:** a loose semantic cache. "How do I cancel my order?" and "How do I cancel my subscription?" are close in meaning but need different answers. And the same question from two users can need different answers if it depends on their accounts. Use a strict similarity threshold, and never share cached answers built from one user's private data.
+
+**Go deeper:** [Prompt Caching](../../ai-engineering/llm-apis/prompt-caching.mdx) · [Making It Fast](../../ai-engineering/production/latency.mdx)
+
+## Streaming vs normal responses
+
+> "With **streaming**, the model sends the answer piece by piece as it writes it. With a **normal** response, I wait for the whole thing. The total time is about the same, but with streaming the first words appear in well under a second, so for anything a person reads as it appears, like a chat, I stream. I **don't** stream when nobody is watching, like background and batch jobs, or when I need the **whole output before I can use it**: JSON I have to parse and validate, an answer that must pass a safety check before anyone sees it, or a tool call my code has to run."
+
+| | Streaming | Normal |
+| --- | --- | --- |
+| First words appear | Almost at once | Only when the whole answer is done |
+| Total time | About the same | About the same |
+| Best for | Chat, long answers a person reads | Background jobs, JSON to parse, answers you must check first |
+| What's harder | Partial chunks, errors halfway, a stop button, proxies that buffer | Users wait with a spinner |
+
+**Likely follow-up:** "What do you measure?"
+
+**Answer:** "**Time to first token**, which is how fast it feels, and **tokens per second**, which is how fast the rest arrives. Streaming improves the first one, not the second."
+
+How to build streaming in a web app: [Common Interview Questions #13](../common-questions.mdx#q13).
+
+**Go deeper:** [Streaming Responses](../../ai-engineering/llm-apis/streaming.mdx) · [Building AI User Interfaces](../../ai-engineering/production/ai-ui.mdx)
+
+## How do you scale an AI application?
+
+> "Most of an AI app scales like any web app: **stateless** servers behind a load balancer, state in a database, and **queues** for slow work. The difference is that the bottleneck is usually the model provider's limits, counted in **tokens per minute**, not my own servers. So I plan capacity in tokens: requests per minute times the average tokens per request. I put an **LLM gateway** in front of the providers: one place that handles timeouts, retries, fallback to another model or provider, caching, per-user rate limits and cost tracking. Slow or non-urgent work goes through a queue and workers, so spikes wait instead of failing. And I cut demand: send easy requests to small models, cache answers, and batch work that can wait."
+
+```mermaid
+flowchart LR
+  Users["Users"]:::client --> LB["Load Balancer"]:::lb --> App["App Servers<br/>(stateless)"]:::service
+  App --> DB[("Conversations DB")]:::db
+  App -->|"slow jobs"| Q["Queue"]:::queue --> W["Workers"]:::service
+  App --> GW["LLM Gateway<br/>timeouts, retries, fallback,<br/>rate limits, cost"]:::lb
+  W --> GW
+  GW --> Cache[("Answer cache")]:::cache
+  GW --> P1["Provider A"]:::external
+  GW --> P2["Provider B (fallback)"]:::external
+```
+
+A quick capacity check: at a peak of 50 requests per second, with about 2,000 input tokens and 500 output tokens each, you need:
+
+- 50 × 60 = **3,000 requests per minute**
+- 3,000 × 2,000 = **6 million input tokens per minute**
+- 3,000 × 500 = **1.5 million output tokens per minute**
+
+Compare those numbers with your provider's limits **before** launch, and ask for higher limits early.
+
+**Likely follow-up:** "What if a provider goes down?"
+
+**Answer:** "The gateway fails over to a backup model or provider. I run my evals on the backup first, because a different model can answer differently with the same prompt."
+
+**Trap:** scaling only your servers. More app servers don't help when the provider's tokens-per-minute limit is the bottleneck.
+
+**Go deeper:** [How an LLM App Fits Together](../../ai-engineering/production/llm-app-architecture.mdx) · [Design an AI Chatbot](../system-design/chatgpt.mdx) · [Design ChatGPT](../../system-design/questions/chatgpt.mdx)
+
+<Callout title="Remember this" type="success">
+  - Set **your own timeouts**. For streams, one for the first token and one for gaps between chunks. Retry a little with backoff, then **fall back**.
+  - Rate limits are **requests and tokens per minute**. On a 429: backoff with **jitter**, follow **Retry-After**, and control your own traffic with a queue and per-user limits.
+  - Cost: **measure first**. Small models, fewer tokens, short answers, caching, batch.
+  - Three caches: **prompt caching** (fixed part first), **exact**, and **semantic** (strict threshold, never share private answers).
+  - **Stream** when a person reads the answer. **Don't** when you need the whole output first.
+  - Scale like a web app, but plan capacity in **tokens per minute**, behind an **LLM gateway** with fallback.
+</Callout>

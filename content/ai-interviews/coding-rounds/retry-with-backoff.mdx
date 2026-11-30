@@ -1,0 +1,355 @@
+---
+title: "Retry with Backoff"
+description: "Retry failed API calls the right way."
+icon: RefreshCw
+---
+
+<Callout title="About this question">
+  **Difficulty:** Medium. **What it tests:** async code, and judgment: which errors to retry, how long to wait, and when to give up.
+  **Time:** 20 to 30 minutes.
+  **Builds on:** [Cost, Speed and Scale](../questions/production.mdx), [Rate Limits, Errors and Retries](../../ai-engineering/llm-apis/errors-and-retries.mdx),
+  [Circuit Breaker](../../system-design/reliability-security/circuit-breaker.mdx).
+</Callout>
+
+## The problem
+
+"LLM APIs fail now and then: rate limits, overloaded servers, timeouts. Write `withRetry(fn, options)`. It calls an async function and, on a **temporary** failure, waits and tries again, using **exponential backoff with jitter**. Follow the server's **Retry-After** header when it sends one. Don't retry errors that will never fix themselves, and give up after a maximum number of attempts."
+
+```
+Attempt 1 failed (503 Service Unavailable). Waiting 250 ms.
+Attempt 2 failed (429 Too Many Requests). Waiting 2000 ms.     ← the server said "Retry-After: 2"
+Attempt 3 failed (timed out after 20 ms). Waiting 1000 ms.
+Result: Hello from the model!
+```
+
+## Questions to ask first
+
+- **Which errors are temporary?** 408 (request timeout), 429 (rate limit), 5xx (server errors) and our own timeouts. **Not** 400 (bad request), 401 (bad API key), 403 or 404: they'll fail the same way every time.
+- **How many attempts?** We'll use 4 in total: the first try plus 3 retries.
+- **How long can we wait in total?** If a user is waiting, a few seconds at most. A background job can wait much longer. We'll cap each wait at 30 seconds.
+- **Does each attempt need a timeout?** Yes. A call that hangs forever is worse than one that fails, so each attempt gets one.
+- **How do we test it?** We'll pass in the random function and the sleep function, so the demo runs instantly and prints the same thing every time.
+
+## The approach
+
+- **Exponential backoff:** wait longer after each failure (500 ms, then 1 s, 2 s, 4 s...), up to a **cap**. A struggling server gets time to recover instead of being hammered.
+- **Full jitter:** wait a **random** time between 0 and that number. If a thousand clients fail at the same moment, waiting the exact same time would make them all retry at the same moment again, and knock the server over a second time. Randomness spreads them out.
+- **Retry-After wins:** if the server says how long to wait, do that instead.
+- **Give up** on errors that won't fix themselves, and after the last attempt. Then throw the last error, so the caller knows what went wrong.
+
+The delay before retry number n is: **random(0 … min(cap, base × 2ⁿ⁻¹))**.
+
+## Solution
+
+```js tab="JavaScript" tab-group="lang"
+class ApiError extends Error {
+    constructor(status, message, retryAfterSeconds = null) {
+        super(message);
+        this.status = status;
+        this.retryAfterSeconds = retryAfterSeconds; // from the Retry-After header, if the server sent one
+    }
+}
+
+class TimeoutError extends Error {}
+
+// Retry only problems that can fix themselves.
+function isRetryable(error) {
+    if (error instanceof TimeoutError) {
+        return true;
+    }
+    if (error instanceof ApiError) {
+        // 408 request timeout, 429 rate limit, 5xx server trouble.
+        // 400, 401, 403 and 404 will fail the same way every time.
+        return error.status === 408 || error.status === 429 || error.status >= 500;
+    }
+    return false; // a bug in our own code: retrying won't help
+}
+
+// Reject if the call takes longer than ms.
+function withTimeout(promise, ms) {
+    let timer;
+    const timeout = new Promise((resolve, reject) => {
+        timer = setTimeout(() => reject(new TimeoutError(`timed out after ${ms} ms`)), ms);
+    });
+    return Promise.race([promise, timeout]).finally(() => clearTimeout(timer));
+}
+
+const realSleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+
+async function withRetry(fn, options = {}) {
+    const {
+        maxAttempts = 4,
+        baseMs = 500,
+        capMs = 30000,
+        timeoutMs = 60000,
+        randomFn = Math.random,
+        sleep = realSleep,
+    } = options;
+
+    for (let attempt = 1; ; attempt++) {
+        try {
+            return await withTimeout(fn(), timeoutMs);
+        } catch (error) {
+            // Give up: the error won't fix itself, or we're out of attempts.
+            if (!isRetryable(error) || attempt === maxAttempts) {
+                throw error;
+            }
+
+            let delay;
+            if (error.retryAfterSeconds != null) {
+                // The server told us how long to wait. Do what it says.
+                delay = error.retryAfterSeconds * 1000;
+            } else {
+                // Exponential backoff with full jitter: a random wait between 0 and base * 2^(attempt - 1), capped.
+                const ceiling = Math.min(capMs, baseMs * 2 ** (attempt - 1));
+                delay = randomFn() * ceiling;
+            }
+
+            console.log(`Attempt ${attempt} failed (${error.message}). Waiting ${Math.round(delay)} ms.`);
+            await sleep(delay);
+        }
+    }
+}
+```
+
+```python tab="Python" tab-group="lang"
+import asyncio
+import random
+
+
+class ApiError(Exception):
+    def __init__(self, status, message, retry_after_seconds=None):
+        super().__init__(message)
+        self.status = status
+        self.retry_after_seconds = retry_after_seconds  # from the Retry-After header, if the server sent one
+
+
+# Retry only problems that can fix themselves.
+def is_retryable(error):
+    if isinstance(error, TimeoutError):
+        return True
+    if isinstance(error, ApiError):
+        # 408 request timeout, 429 rate limit, 5xx server trouble.
+        # 400, 401, 403 and 404 will fail the same way every time.
+        return error.status == 408 or error.status == 429 or error.status >= 500
+    return False  # a bug in our own code: retrying won't help
+
+
+# Raise TimeoutError if the call takes longer than ms.
+async def with_timeout(fn, ms):
+    try:
+        return await asyncio.wait_for(fn(), ms / 1000)
+    except TimeoutError:
+        raise TimeoutError(f"timed out after {ms} ms") from None
+
+
+async def real_sleep(ms):
+    await asyncio.sleep(ms / 1000)
+
+
+async def with_retry(fn, max_attempts=4, base_ms=500, cap_ms=30_000, timeout_ms=60_000,
+                     random_fn=random.random, sleep=real_sleep):
+    attempt = 1
+    while True:
+        try:
+            return await with_timeout(fn, timeout_ms)
+        except Exception as error:
+            # Give up: the error won't fix itself, or we're out of attempts.
+            if not is_retryable(error) or attempt == max_attempts:
+                raise
+
+            retry_after = getattr(error, "retry_after_seconds", None)
+            if retry_after is not None:
+                # The server told us how long to wait. Do what it says.
+                delay = retry_after * 1000
+            else:
+                # Exponential backoff with full jitter: a random wait between 0 and base * 2^(attempt - 1), capped.
+                ceiling = min(cap_ms, base_ms * 2 ** (attempt - 1))
+                delay = random_fn() * ceiling
+
+            print(f"Attempt {attempt} failed ({error}). Waiting {round(delay)} ms.")
+            await sleep(delay)
+            attempt += 1
+```
+
+Now a fake API to try it on. Each call follows a script: fail, fail, hang, succeed. For the demo, `sleep` doesn't really wait, and the "random" number is always 0.5, so every run prints the same thing. The only real wait is the 20 ms timeout.
+
+```js tab="JavaScript" tab-group="lang"
+// A fake LLM API that fails in a scripted way: one entry per call.
+function fakeApi(script) {
+    let calls = 0;
+    return async function callApi() {
+        const step = script[calls];
+        calls += 1;
+        if (step instanceof Error) {
+            throw step;
+        }
+        if (step === "slow") {
+            return new Promise((resolve) => setTimeout(() => resolve("too late"), 100));
+        }
+        return step;
+    };
+}
+
+// For the demo: don't really wait, and use a fixed "random" number so the output is always the same.
+const demo = { timeoutMs: 20, randomFn: () => 0.5, sleep: async () => {} };
+
+const callApi = fakeApi([
+    new ApiError(503, "503 Service Unavailable"),
+    new ApiError(429, "429 Too Many Requests", 2),
+    "slow",
+    "Hello from the model!",
+]);
+console.log("Result:", await withRetry(callApi, demo));
+
+console.log("---");
+
+try {
+    await withRetry(fakeApi([new ApiError(401, "401 Unauthorized")]), demo);
+} catch (error) {
+    console.log("Gave up:", error.message);
+}
+
+console.log("---");
+
+const alwaysDown = fakeApi([
+    new ApiError(503, "503 Service Unavailable"),
+    new ApiError(503, "503 Service Unavailable"),
+    new ApiError(503, "503 Service Unavailable"),
+]);
+try {
+    await withRetry(alwaysDown, { ...demo, maxAttempts: 3 });
+} catch (error) {
+    console.log("Gave up:", error.message);
+}
+// Attempt 1 failed (503 Service Unavailable). Waiting 250 ms.
+// Attempt 2 failed (429 Too Many Requests). Waiting 2000 ms.
+// Attempt 3 failed (timed out after 20 ms). Waiting 1000 ms.
+// Result: Hello from the model!
+// ---
+// Gave up: 401 Unauthorized
+// ---
+// Attempt 1 failed (503 Service Unavailable). Waiting 250 ms.
+// Attempt 2 failed (503 Service Unavailable). Waiting 500 ms.
+// Gave up: 503 Service Unavailable
+```
+
+```python tab="Python" tab-group="lang"
+# A fake LLM API that fails in a scripted way: one entry per call.
+def fake_api(script):
+    calls = 0
+
+    async def call_api():
+        nonlocal calls
+        step = script[calls]
+        calls += 1
+        if isinstance(step, Exception):
+            raise step
+        if step == "slow":
+            await asyncio.sleep(0.1)
+            return "too late"
+        return step
+
+    return call_api
+
+
+async def no_wait(ms):
+    pass
+
+
+async def main():
+    # For the demo: don't really wait, and use a fixed "random" number so the output is always the same.
+    demo = {"timeout_ms": 20, "random_fn": lambda: 0.5, "sleep": no_wait}
+
+    call_api = fake_api([
+        ApiError(503, "503 Service Unavailable"),
+        ApiError(429, "429 Too Many Requests", 2),
+        "slow",
+        "Hello from the model!",
+    ])
+    print("Result:", await with_retry(call_api, **demo))
+
+    print("---")
+
+    try:
+        await with_retry(fake_api([ApiError(401, "401 Unauthorized")]), **demo)
+    except ApiError as error:
+        print("Gave up:", error)
+
+    print("---")
+
+    always_down = fake_api([
+        ApiError(503, "503 Service Unavailable"),
+        ApiError(503, "503 Service Unavailable"),
+        ApiError(503, "503 Service Unavailable"),
+    ])
+    try:
+        await with_retry(always_down, **{**demo, "max_attempts": 3})
+    except ApiError as error:
+        print("Gave up:", error)
+
+
+asyncio.run(main())
+# Attempt 1 failed (503 Service Unavailable). Waiting 250 ms.
+# Attempt 2 failed (429 Too Many Requests). Waiting 2000 ms.
+# Attempt 3 failed (timed out after 20 ms). Waiting 1000 ms.
+# Result: Hello from the model!
+# ---
+# Gave up: 401 Unauthorized
+# ---
+# Attempt 1 failed (503 Service Unavailable). Waiting 250 ms.
+# Attempt 2 failed (503 Service Unavailable). Waiting 500 ms.
+# Gave up: 503 Service Unavailable
+```
+
+## How it works
+
+Walk through the first demo, with base 500 ms and "random" fixed at 0.5:
+
+| Attempt | What happens | Wait before the next attempt |
+| --- | --- | --- |
+| 1 | 503: retryable | 0.5 × min(30000, 500 × 2⁰) = **250 ms** |
+| 2 | 429 with Retry-After: 2 | the server's **2000 ms** |
+| 3 | No answer within 20 ms: our timeout | 0.5 × 500 × 2² = **1000 ms** |
+| 4 | Success | the result is returned |
+
+- **`isRetryable`** is the judgment part. The 401 demo fails once and stops: a wrong API key won't fix itself, however long we wait.
+- **The last attempt throws** the real error, so the caller still sees "503 Service Unavailable", not a vague "retry failed".
+- **Passing `randomFn` and `sleep` in** makes the code easy to test. Real code uses the defaults: `Math.random` (or `random.random`) and a real sleep.
+- **The timeout:** Python's `wait_for` cancels the slow call. JavaScript's `Promise.race` only stops **waiting** for it, and the call keeps running in the background. With `fetch`, pass `signal: AbortSignal.timeout(ms)` to really cancel the request.
+
+With a 500 ms base and 4 attempts, the waits add up to at most 0.5 + 1 + 2 = **3.5 seconds**, not counting the calls themselves.
+
+## Edge cases
+
+| Case | What happens |
+| --- | --- |
+| 400, 401, 403, 404 | Thrown at once, with no retry |
+| A bug in our own code (a `TypeError`) | Not an `ApiError`, so it's thrown at once. Retrying a bug only hides it |
+| Out of attempts | The last error is thrown |
+| Retry-After is present | We wait exactly that long instead of the backoff |
+| Retry-After is huge (say, an hour) | Our code would wait an hour. Real code should give up when the wait is longer than the user can wait, and show an error or try another model |
+| Many failures in a row | The waits stop growing at `capMs` |
+| Retry-After as a date instead of seconds | HTTP allows both. Real code converts a date into "seconds from now" |
+
+## Follow-ups
+
+**"Your app uses the OpenAI or Anthropic SDK. Should you wrap its calls in this?"**
+
+Careful: the official SDKs **already retry** temporary errors with backoff, twice by default. Wrapping them in your own retry **multiplies** the attempts: 3 of yours × 3 of theirs = 9 calls to an API that's already struggling. Retry in **one place**: either set the SDK's `max_retries` (`maxRetries` in JavaScript), or turn it off and use your own.
+
+**"The provider is down for ten minutes. What then?"**
+
+Retries are for short blips. For a long outage, every request would wait through all its retries and then fail anyway. Add a **circuit breaker**: after many failures in a row, stop calling the provider for a while, and fail fast. Better still, **fall back** to another model or provider so users still get an answer. See [Circuit Breaker](../../system-design/reliability-security/circuit-breaker.mdx).
+
+**"Is it always safe to retry?"**
+
+Retrying a model call is safe. At worst it costs tokens twice. Retrying an **action** is not: if a "refund" call timed out but actually worked, a retry refunds twice. Send an **idempotency key** with such actions, so the server can spot the repeat and ignore it. And a streaming answer that fails halfway starts again from the beginning when you retry it.
+
+<Callout title="Remember this" type="success">
+  - Retry only **temporary** errors: **408, 429, 5xx and timeouts**. Never 400, 401, 403 or 404, and never your own bugs.
+  - **Exponential backoff with full jitter:** wait random(0 … min(cap, base × 2ⁿ⁻¹)). The randomness stops all clients retrying at the same moment.
+  - If the server sends **Retry-After**, wait that long instead.
+  - **Limit the attempts**, give **each attempt a timeout**, and **throw the last real error** when you give up.
+  - Retry in **one layer only**: the official SDKs already retry. For long outages, use a **circuit breaker** and a **fallback model**.
+</Callout>

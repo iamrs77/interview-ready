@@ -1,0 +1,248 @@
+---
+title: "Write a Text Chunker"
+description: "Split text into overlapping chunks."
+icon: Scissors
+---
+
+<Callout title="About this question">
+  **Difficulty:** Easy. **What it tests:** careful loop boundaries, input checks, and knowing why RAG needs chunks.
+  **Time:** 15 to 20 minutes.
+  **Builds on:** [RAG](../questions/rag.mdx), [Chunking](../../ai-engineering/rag/chunking.mdx).
+</Callout>
+
+## The problem
+
+"Write `chunkText(text, chunkSize, overlap)`. Split the text into chunks of at most `chunkSize` words. Each chunk starts with the last `overlap` words of the chunk before it. Don't cut words in half."
+
+```
+text = "RAG finds the right chunks of your documents and gives them to the model so it can answer from them"
+chunkSize = 8, overlap = 2
+
+1: RAG finds the right chunks of your documents
+2: your documents and gives them to the model
+3: the model so it can answer from them
+```
+
+**Why RAG needs this:** a whole document is too big to embed and too big to put in a prompt. So we cut it into small pieces, called **chunks**, and search over those. The **overlap** means an idea that crosses a cut still appears whole in at least one chunk.
+
+## Questions to ask first
+
+- **Do we measure size in characters, words or tokens?** Models count **tokens**, but words are close and never get cut in half. We'll use words. (Follow-up 2 covers tokens.)
+- **What if `overlap` is as big as `chunkSize` or bigger?** Then the window can't move forward, and the loop never ends. We'll throw an error.
+- **Do we need to keep the original spacing and new lines?** We'll say no, and join the words with single spaces.
+- **What should we return?** A list of strings. (Real systems also keep where each chunk came from. See follow-up 3.)
+
+## The approach
+
+1. Split the text into **words**.
+2. Slide a **window** of `chunkSize` words along them. After each chunk, move forward by **step = chunkSize − overlap** words.
+3. **Stop** as soon as a window reaches the last word.
+
+With 20 words, `chunkSize` 8 and `overlap` 2, the step is 6:
+
+| Chunk | Starts at word | Words |
+| --- | --- | --- |
+| 1 | 0 | 0 to 7 |
+| 2 | 6 | 6 to 13 |
+| 3 | 12 | 12 to 19, and it reaches the end, so we stop |
+
+Step 3 matters. Without it, the loop would make a fourth chunk starting at word 18, holding only "from them", which is already in chunk 3.
+
+## Solution
+
+```js tab="JavaScript" tab-group="lang"
+function chunkText(text, chunkSize, overlap) {
+    if (chunkSize <= 0) {
+        throw new Error("chunkSize must be at least 1");
+    }
+    if (overlap < 0 || overlap >= chunkSize) {
+        throw new Error("overlap must be at least 0 and smaller than chunkSize");
+    }
+
+    // Split on spaces and new lines, and drop the empty strings.
+    const words = text.split(/\s+/).filter((word) => word !== "");
+    const chunks = [];
+    const step = chunkSize - overlap;
+
+    for (let start = 0; start < words.length; start += step) {
+        const chunkWords = words.slice(start, start + chunkSize);
+        chunks.push(chunkWords.join(" "));
+
+        // This chunk reached the end. Another one would only repeat the overlap.
+        if (start + chunkSize >= words.length) {
+            break;
+        }
+    }
+
+    return chunks;
+}
+
+const text = "RAG finds the right chunks of your documents and gives them to the model so it can answer from them";
+
+const chunks = chunkText(text, 8, 2);
+chunks.forEach((chunk, index) => {
+    console.log(`${index + 1}: ${chunk}`);
+});
+// 1: RAG finds the right chunks of your documents
+// 2: your documents and gives them to the model
+// 3: the model so it can answer from them
+```
+
+```python tab="Python" tab-group="lang"
+def chunk_text(text, chunk_size, overlap):
+    if chunk_size <= 0:
+        raise ValueError("chunk_size must be at least 1")
+    if overlap < 0 or overlap >= chunk_size:
+        raise ValueError("overlap must be at least 0 and smaller than chunk_size")
+
+    # split() with no argument splits on spaces and new lines, and drops empty strings.
+    words = text.split()
+    chunks = []
+    step = chunk_size - overlap
+
+    for start in range(0, len(words), step):
+        chunk_words = words[start:start + chunk_size]
+        chunks.append(" ".join(chunk_words))
+
+        # This chunk reached the end. Another one would only repeat the overlap.
+        if start + chunk_size >= len(words):
+            break
+
+    return chunks
+
+
+text = "RAG finds the right chunks of your documents and gives them to the model so it can answer from them"
+
+chunks = chunk_text(text, 8, 2)
+for index, chunk in enumerate(chunks):
+    print(f"{index + 1}: {chunk}")
+# 1: RAG finds the right chunks of your documents
+# 2: your documents and gives them to the model
+# 3: the model so it can answer from them
+```
+
+## How it works
+
+- The checks come first. `overlap >= chunkSize` would make the step 0 or less, and the loop would never end.
+- Splitting on `\s+` (any run of spaces, tabs or new lines) means we only ever cut **between** words.
+- Each chunk is a `slice` of the word list. `slice` stops at the end of the list on its own, so the last chunk can be shorter.
+- The `break` stops us as soon as a chunk reaches the last word.
+
+See the overlap in the output: chunk 2 starts with "your documents", the last two words of chunk 1, and chunk 3 starts with "the model".
+
+With **n** words:
+
+- **Time:** O(n) to split. The chunks hold about n × chunkSize ÷ step words in total, which is O(n) when the overlap is a fixed share of the size.
+- **Space:** the same as the output.
+
+## Edge cases
+
+| Input | Result |
+| --- | --- |
+| Empty text, or only spaces | `[]` |
+| Fewer words than one chunk | One chunk with all the words |
+| Exactly `chunkSize` words | One chunk. The `break` stops a second chunk that would only repeat the overlap |
+| `overlap >= chunkSize`, or `chunkSize <= 0` | An error, instead of an endless loop |
+| `overlap = 0` | Chunks side by side, with no repeats |
+| Many spaces or new lines in a row | Treated as one space |
+
+## Follow-ups
+
+**"Fixed-size chunks can cut a sentence in the middle. Can you do better?"**
+
+Yes: split by **structure first**, then pack. Real chunkers try the biggest natural break first (headings, then paragraphs, then sentences) and fall back to words only when a piece is still too big. Here is the sentence step: split into sentences, then add whole sentences to a chunk until the next one won't fit.
+
+```js tab="JavaScript" tab-group="lang"
+function chunkBySentences(text, maxWords) {
+    // A sentence ends with ".", "!" or "?" followed by a space.
+    const sentences = text.trim().split(/(?<=[.!?])\s+/).filter((sentence) => sentence !== "");
+    const chunks = [];
+    let current = [];
+    let currentWords = 0;
+
+    for (const sentence of sentences) {
+        const sentenceWords = sentence.split(/\s+/).length;
+
+        // This sentence doesn't fit: close the current chunk first.
+        if (currentWords + sentenceWords > maxWords && current.length > 0) {
+            chunks.push(current.join(" "));
+            current = [];
+            currentWords = 0;
+        }
+
+        current.push(sentence);
+        currentWords += sentenceWords;
+    }
+
+    if (current.length > 0) {
+        chunks.push(current.join(" "));
+    }
+
+    return chunks;
+}
+
+const policy = "Refunds take 5 days. Shipping is free over $50. Returns are accepted for 30 days. Contact support for damaged items.";
+
+chunkBySentences(policy, 10).forEach((chunk, index) => {
+    console.log(`${index + 1}: ${chunk}`);
+});
+// 1: Refunds take 5 days. Shipping is free over $50.
+// 2: Returns are accepted for 30 days.
+// 3: Contact support for damaged items.
+```
+
+```python tab="Python" tab-group="lang"
+import re
+
+
+def chunk_by_sentences(text, max_words):
+    # A sentence ends with ".", "!" or "?" followed by a space.
+    sentences = [s for s in re.split(r"(?<=[.!?])\s+", text.strip()) if s != ""]
+    chunks = []
+    current = []
+    current_words = 0
+
+    for sentence in sentences:
+        sentence_words = len(sentence.split())
+
+        # This sentence doesn't fit: close the current chunk first.
+        if current_words + sentence_words > max_words and current:
+            chunks.append(" ".join(current))
+            current = []
+            current_words = 0
+
+        current.append(sentence)
+        current_words += sentence_words
+
+    if current:
+        chunks.append(" ".join(current))
+
+    return chunks
+
+
+policy = "Refunds take 5 days. Shipping is free over $50. Returns are accepted for 30 days. Contact support for damaged items."
+
+for index, chunk in enumerate(chunk_by_sentences(policy, 10)):
+    print(f"{index + 1}: {chunk}")
+# 1: Refunds take 5 days. Shipping is free over $50.
+# 2: Returns are accepted for 30 days.
+# 3: Contact support for damaged items.
+```
+
+`(?<=[.!?])\s+` means "the spaces right after a `.`, `!` or `?`", so the punctuation stays with its sentence. Every chunk now holds whole sentences. A single sentence longer than `maxWords` still becomes its own, too-big chunk. Pass that one to `chunkText` to cut it by words. For overlap, start each new chunk with the last sentence of the one before. For Markdown, split at the headings first, and put the heading at the top of each of its chunks, so a chunk still makes sense on its own.
+
+**"Why words? The model counts tokens."**
+
+Right. Embedding models and LLMs have limits in **tokens**, so real chunkers measure in tokens, using the model's own tokenizer. The loop is the same: split into tokens instead of words, slide the window, and turn each window of tokens back into text. In English, a token is roughly three quarters of a word.
+
+**"What chunk size would you pick, and what do you store with each chunk?"**
+
+There's no single right size. Small chunks match questions precisely but lose context; big ones keep context but match loosely and fill the prompt. A few hundred tokens with an overlap of about 10 to 20% is a common start. Then **test the size on your eval set**. Store each chunk with its **document id**, its **position** in the document and its **heading**. That gives you citations, lets you filter, and lets you delete and replace all of a document's chunks when the document changes.
+
+<Callout title="Remember this" type="success">
+  - Slide a window of `chunkSize`; move by **step = chunkSize − overlap**.
+  - **Reject `overlap >= chunkSize`**: the step would be 0 or less, and the loop would never end.
+  - **Stop when a chunk reaches the end**, or the last chunk only repeats the overlap.
+  - Split on **word boundaries**. Better still, split by **headings, paragraphs and sentences first**, and fall back to words.
+  - Real chunkers count **tokens**, and keep each chunk's **document id, position and heading**.
+</Callout>
