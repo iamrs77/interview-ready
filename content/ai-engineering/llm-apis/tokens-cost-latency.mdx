@@ -2,9 +2,415 @@
 title: "Tokens, Cost and Latency"
 description: "What you pay for, and what makes a response slow."
 icon: Coins
-planned: true
 ---
 
-- Input vs output tokens
-- Counting tokens before you send
-- Time to first token and tokens per second
+Every model call has a price and a wait. Both are measured in the same unit: **tokens**. If you know where the tokens in a request come from, you can predict what it will cost and how long it will take, before you send it. You can also see which change will help most. This lesson shows how to read the token counts the API sends back, how to count tokens yourself, and why the length of the **answer** matters far more for speed than the length of the question.
+
+If tokens are new to you, read [Tokens](../how-llms-work/tokens.mdx) first. For now: a token is a chunk of text, about 4 characters of English.
+
+## What you pay for: input and output tokens
+
+Every request has two sides, and providers price them separately, per million tokens:
+
+- **Input tokens**: everything you **send**. Your instructions, the chat history, retrieved documents, tool definitions, images, and the user's message.
+- **Output tokens**: everything the model **writes**. That includes the visible answer, and, for [reasoning models](../how-llms-work/reasoning-models.mdx), the hidden **thinking tokens** it writes before answering. You pay for those even though you never see them.
+
+Output tokens usually cost **several times more** than input tokens, because writing is the slow, one-token-at-a-time part. (More on that below.)
+
+There's a third kind: **cached input tokens**. When the start of your prompt is the same as a recent request's, the provider can reuse its work on that part, and charges much less for those tokens. See [Prompt Caching](./prompt-caching.mdx).
+
+```mermaid
+flowchart LR
+  subgraph Input ["Input tokens: what you send"]
+    Inst["Instructions"]:::service
+    Hist["Chat history"]:::service
+    Docs["Retrieved documents"]:::service
+    Q["The new message"]:::client
+  end
+  subgraph Output ["Output tokens: what the model writes"]
+    Think["Hidden thinking<br/>(reasoning models)"]:::external
+    Ans["The answer"]:::client
+  end
+  Input --> Model["Model"]:::service --> Output
+```
+
+## Reading the usage object
+
+You don't have to guess. Every response comes with a **`usage`** object that counts exactly what you were billed for:
+
+```js tab="JavaScript" tab-group="lang" noRun
+import OpenAI from "openai";
+
+const client = new OpenAI();
+
+const response = await client.responses.create({
+    model: process.env.OPENAI_MODEL,
+    input: "Explain what a token is, in two sentences.",
+});
+
+const usage = response.usage;
+console.log("input tokens: ", usage.input_tokens, "of which cached:", usage.input_tokens_details.cached_tokens);
+console.log("output tokens:", usage.output_tokens, "of which reasoning:", usage.output_tokens_details.reasoning_tokens);
+console.log("total tokens: ", usage.total_tokens);
+// Example output (yours will differ):
+// input tokens:  2350 of which cached: 2048
+// output tokens: 412 of which reasoning: 256
+// total tokens:  2762
+```
+
+```python tab="Python" tab-group="lang"
+import os
+
+from openai import OpenAI
+
+client = OpenAI()
+
+response = client.responses.create(
+    model=os.environ["OPENAI_MODEL"],
+    input="Explain what a token is, in two sentences.",
+)
+
+usage = response.usage
+print("input tokens: ", usage.input_tokens, "of which cached:", usage.input_tokens_details.cached_tokens)
+print("output tokens:", usage.output_tokens, "of which reasoning:", usage.output_tokens_details.reasoning_tokens)
+print("total tokens: ", usage.total_tokens)
+# Example output (yours will differ):
+# input tokens:  2350 of which cached: 2048
+# output tokens: 412 of which reasoning: 256
+# total tokens:  2762
+```
+
+Two details trip people up:
+
+- **Cached tokens are part of `input_tokens`**, not added on top. Here, 2,048 of the 2,350 input tokens were cached, so only 302 were charged at the full price.
+- **Reasoning tokens are part of `output_tokens`.** Here, 256 of the 412 output tokens were hidden thinking. The visible answer was only 156 tokens.
+
+Log the `usage` of every request, together with the feature it belongs to. That's how you find out which feature costs the most. See [Logging, Tracing and Monitoring](../production/observability.mdx).
+
+## What a request costs
+
+With the counts and a price list, the cost is simple arithmetic. These prices are **made up**, so the maths is easy to follow. Look up your provider's pricing page for real ones.
+
+```js tab="JavaScript" tab-group="lang"
+// Made-up prices, in dollars per million tokens. Check your provider's pricing page for real ones.
+const PRICE = { input: 2.0, cachedInput: 0.2, output: 8.0 };
+
+function costOf(usage) {
+    const cached = usage.cachedTokens;
+    const fresh = usage.inputTokens - cached; // cached tokens are counted inside input_tokens
+    const dollars = fresh * PRICE.input + cached * PRICE.cachedInput + usage.outputTokens * PRICE.output;
+    return dollars / 1_000_000;
+}
+
+const examples = [
+    ["Short chat answer", { inputTokens: 1200, cachedTokens: 0, outputTokens: 150 }],
+    ["Same, with prompt caching", { inputTokens: 1200, cachedTokens: 1024, outputTokens: 150 }],
+    ["RAG answer with 8 chunks", { inputTokens: 6000, cachedTokens: 1024, outputTokens: 400 }],
+    ["Reasoning model answer", { inputTokens: 1200, cachedTokens: 0, outputTokens: 3150 }], // 3,000 thinking
+];
+
+for (const [name, usage] of examples) {
+    const perRequest = costOf(usage);
+    const perMonth = perRequest * 100_000 * 30; // 100,000 requests a day
+    console.log(`${name.padEnd(27)} $${perRequest.toFixed(5)} each   $${perMonth.toFixed(0)} a month`);
+}
+// Short chat answer           $0.00360 each   $10800 a month
+// Same, with prompt caching   $0.00176 each   $5270 a month
+// RAG answer with 8 chunks    $0.01336 each   $40070 a month
+// Reasoning model answer      $0.02760 each   $82800 a month
+```
+
+```python tab="Python" tab-group="lang"
+# Made-up prices, in dollars per million tokens. Check your provider's pricing page for real ones.
+PRICE = {"input": 2.0, "cached_input": 0.2, "output": 8.0}
+
+
+def cost_of(usage):
+    cached = usage["cached_tokens"]
+    fresh = usage["input_tokens"] - cached  # cached tokens are counted inside input_tokens
+    dollars = fresh * PRICE["input"] + cached * PRICE["cached_input"] + usage["output_tokens"] * PRICE["output"]
+    return dollars / 1_000_000
+
+
+examples = [
+    ("Short chat answer", {"input_tokens": 1200, "cached_tokens": 0, "output_tokens": 150}),
+    ("Same, with prompt caching", {"input_tokens": 1200, "cached_tokens": 1024, "output_tokens": 150}),
+    ("RAG answer with 8 chunks", {"input_tokens": 6000, "cached_tokens": 1024, "output_tokens": 400}),
+    ("Reasoning model answer", {"input_tokens": 1200, "cached_tokens": 0, "output_tokens": 3150}),  # 3,000 thinking
+]
+
+for name, usage in examples:
+    per_request = cost_of(usage)
+    per_month = per_request * 100_000 * 30  # 100,000 requests a day
+    print(f"{name:<27} ${per_request:.5f} each   ${per_month:.0f} a month")
+# Short chat answer           $0.00360 each   $10800 a month
+# Same, with prompt caching   $0.00176 each   $5270 a month
+# RAG answer with 8 chunks    $0.01336 each   $40070 a month
+# Reasoning model answer      $0.02760 each   $82800 a month
+```
+
+Fractions of a cent per request become real money at scale. The numbers also show where the money goes:
+
+- **Caching** the fixed start of the prompt halved the cost of the chat answer.
+- **Retrieved chunks** made the RAG answer almost four times more expensive. Sending 4 good chunks instead of 8 so-so ones is a real saving.
+- The **reasoning model** cost the most, almost all of it from thinking tokens nobody sees. Use reasoning only where the task needs it.
+
+## Counting tokens before you send
+
+Sometimes you need the count **before** the call: to check that a long document fits in the [context window](../how-llms-work/context-window.mdx), to trim old chat messages, or to estimate a bill. There are three ways, from rough to exact:
+
+| Way | How | Good for | Catch |
+| --- | --- | --- | --- |
+| **Rule of thumb** | Characters ÷ 4 | Quick estimates | English only, and only roughly. Code, numbers and other languages use more tokens |
+| **A tokenizer library** | `tiktoken` in Python, `js-tiktoken` in JavaScript | Counting lots of text fast, offline, for free | Counts only your text, not the hidden formatting around messages. Each model family has its own tokenizer |
+| **The provider's count endpoint** | Ask the API how many input tokens a request would use | The exact number for this model, including instructions | A network call |
+
+All three, on the same message:
+
+```js tab="JavaScript" tab-group="lang" noRun
+import OpenAI from "openai";
+import { getEncoding } from "js-tiktoken"; // npm install js-tiktoken
+
+const text = "Hi, I was charged twice for order A-1042. Please fix this today!";
+
+// 1. The rule of thumb: about 4 characters per token in English.
+console.log("rule of thumb:", Math.round(text.length / 4));
+
+// 2. A tokenizer on your own machine: fast and free, but it counts only this text.
+const encoding = getEncoding("o200k_base"); // the encoding recent OpenAI models use
+console.log("tokenizer:    ", encoding.encode(text).length);
+
+// 3. Ask the API: exact for this model, including instructions and formatting.
+const client = new OpenAI();
+const count = await client.responses.inputTokens.count({
+    model: process.env.OPENAI_MODEL,
+    instructions: "Turn the customer's message into a support ticket.",
+    input: text,
+});
+console.log("API count:    ", count.input_tokens);
+// rule of thumb: 16
+// tokenizer:     18
+// API count:     33   <- example output (yours will differ)
+```
+
+```python tab="Python" tab-group="lang"
+import os
+
+import tiktoken  # pip install tiktoken
+from openai import OpenAI
+
+text = "Hi, I was charged twice for order A-1042. Please fix this today!"
+
+# 1. The rule of thumb: about 4 characters per token in English.
+print("rule of thumb:", round(len(text) / 4))
+
+# 2. A tokenizer on your own machine: fast and free, but it counts only this text.
+encoding = tiktoken.get_encoding("o200k_base")  # the encoding recent OpenAI models use
+print("tokenizer:    ", len(encoding.encode(text)))
+
+# 3. Ask the API: exact for this model, including instructions and formatting.
+client = OpenAI()
+count = client.responses.input_tokens.count(
+    model=os.environ["OPENAI_MODEL"],
+    instructions="Turn the customer's message into a support ticket.",
+    input=text,
+)
+print("API count:    ", count.input_tokens)
+# rule of thumb: 16
+# tokenizer:     18
+# API count:     33   <- example output (yours will differ)
+```
+
+The API count is bigger because it also counts the instructions, and the small markers the API adds around each message. A practical habit: use a tokenizer library for trimming and estimates in a loop, and leave a safety margin of about 10%. Use the count endpoint when you must be exact, like right at the edge of the context window.
+
+## Latency: why answers take time
+
+**Latency** is how long the user waits. For a model call, it has two parts, and they behave very differently:
+
+1. **Time to first token (TTFT):** from sending the request to the first piece of the answer arriving. This covers the network, waiting in the provider's queue, and **reading your prompt**.
+2. **Writing time:** the answer comes out at a roughly steady speed, measured in **tokens per second**.
+
+So: **total time ≈ time to first token + output tokens ÷ tokens per second.**
+
+Remember from [What Is an LLM?](../how-llms-work/what-is-an-llm.mdx) how the model works. It reads the whole prompt **at once**, in parallel, so long prompts add surprisingly little time. But it writes the answer **one token at a time**, each one needing a full pass through the model. That's why the length of the answer usually matters far more than the length of the question.
+
+This estimator uses made-up but realistic speeds:
+
+```js tab="JavaScript" tab-group="lang"
+// Made-up but realistic speeds. Real ones depend on the model, the provider and the load.
+const READ_SPEED = 10_000; // prompt tokens read per second: fast, they're processed in parallel
+const WRITE_SPEED = 50;    // tokens written per second: slow, one token at a time
+const OVERHEAD = 0.3;      // seconds for the network and queueing
+
+function estimate(inputTokens, outputTokens, thinkingTokens = 0) {
+    // Hidden thinking tokens are written before the first visible token.
+    const firstToken = OVERHEAD + inputTokens / READ_SPEED + thinkingTokens / WRITE_SPEED;
+    const total = firstToken + outputTokens / WRITE_SPEED;
+    return { firstToken, total };
+}
+
+const cases = [
+    ["Short question, short answer", 500, 50, 0],
+    ["Long prompt, short answer", 20_000, 50, 0],
+    ["Short question, long answer", 500, 1_000, 0],
+    ["Reasoning model, short answer", 500, 50, 2_000],
+];
+
+for (const [name, input, output, thinking] of cases) {
+    const { firstToken, total } = estimate(input, output, thinking);
+    console.log(`${name.padEnd(30)} first token ${firstToken.toFixed(2)} s   total ${total.toFixed(2)} s`);
+}
+// Short question, short answer   first token 0.35 s   total 1.35 s
+// Long prompt, short answer      first token 2.30 s   total 3.30 s
+// Short question, long answer    first token 0.35 s   total 20.35 s
+// Reasoning model, short answer  first token 40.35 s   total 41.35 s
+```
+
+```python tab="Python" tab-group="lang"
+# Made-up but realistic speeds. Real ones depend on the model, the provider and the load.
+READ_SPEED = 10_000  # prompt tokens read per second: fast, they're processed in parallel
+WRITE_SPEED = 50     # tokens written per second: slow, one token at a time
+OVERHEAD = 0.3       # seconds for the network and queueing
+
+
+def estimate(input_tokens, output_tokens, thinking_tokens=0):
+    # Hidden thinking tokens are written before the first visible token.
+    first_token = OVERHEAD + input_tokens / READ_SPEED + thinking_tokens / WRITE_SPEED
+    total = first_token + output_tokens / WRITE_SPEED
+    return first_token, total
+
+
+cases = [
+    ("Short question, short answer", 500, 50, 0),
+    ("Long prompt, short answer", 20_000, 50, 0),
+    ("Short question, long answer", 500, 1_000, 0),
+    ("Reasoning model, short answer", 500, 50, 2_000),
+]
+
+for name, input_tokens, output_tokens, thinking in cases:
+    first_token, total = estimate(input_tokens, output_tokens, thinking)
+    print(f"{name:<30} first token {first_token:.2f} s   total {total:.2f} s")
+# Short question, short answer   first token 0.35 s   total 1.35 s
+# Long prompt, short answer      first token 2.30 s   total 3.30 s
+# Short question, long answer    first token 0.35 s   total 20.35 s
+# Reasoning model, short answer  first token 40.35 s   total 41.35 s
+```
+
+Read the four lines:
+
+- **40 times more prompt** (500 to 20,000 tokens) added about 2 seconds.
+- **20 times more answer** (50 to 1,000 tokens) added about 19 seconds.
+- **Hidden thinking** delayed the first visible word by 40 seconds, even though the visible answer was short.
+
+### Measuring it for real
+
+Speeds vary by model, provider and time of day, so measure your own. With [streaming](./streaming.mdx), you can see the moment the first piece of the answer arrives:
+
+```js tab="JavaScript" tab-group="lang" noRun
+import OpenAI from "openai";
+
+const client = new OpenAI();
+const start = performance.now();
+let firstTokenAt = null;
+
+const stream = await client.responses.create({
+    model: process.env.OPENAI_MODEL,
+    input: "Explain what a token is, in two sentences.",
+    stream: true,
+});
+
+for await (const event of stream) {
+    if (event.type === "response.output_text.delta" && firstTokenAt === null) {
+        firstTokenAt = performance.now(); // the first visible piece of the answer
+    }
+    if (event.type === "response.completed") {
+        const end = performance.now();
+        const outputTokens = event.response.usage.output_tokens;
+        const writingSeconds = (end - firstTokenAt) / 1000;
+        console.log(`time to first token: ${((firstTokenAt - start) / 1000).toFixed(2)} s`);
+        console.log(`total time:          ${((end - start) / 1000).toFixed(2)} s`);
+        console.log(`tokens per second:   ${(outputTokens / writingSeconds).toFixed(0)}`);
+    }
+}
+// Example output (yours will differ):
+// time to first token: 0.48 s
+// total time:          1.62 s
+// tokens per second:   62
+```
+
+```python tab="Python" tab-group="lang"
+import os
+import time
+
+from openai import OpenAI
+
+client = OpenAI()
+start = time.perf_counter()
+first_token_at = None
+
+stream = client.responses.create(
+    model=os.environ["OPENAI_MODEL"],
+    input="Explain what a token is, in two sentences.",
+    stream=True,
+)
+
+for event in stream:
+    if event.type == "response.output_text.delta" and first_token_at is None:
+        first_token_at = time.perf_counter()  # the first visible piece of the answer
+    if event.type == "response.completed":
+        end = time.perf_counter()
+        output_tokens = event.response.usage.output_tokens
+        writing_seconds = end - first_token_at
+        print(f"time to first token: {first_token_at - start:.2f} s")
+        print(f"total time:          {end - start:.2f} s")
+        print(f"tokens per second:   {output_tokens / writing_seconds:.0f}")
+# Example output (yours will differ):
+# time to first token: 0.48 s
+# total time:          1.62 s
+# tokens per second:   62
+```
+
+Track these over time, and look at the slow ones, the 95th and 99th percentiles, not just the average. The slowest requests are the ones users complain about.
+
+## The levers
+
+Once you know where the tokens and the seconds go, the fixes follow. Most help with both cost and speed:
+
+| Lever | Cost | Speed | Notes |
+| --- | --- | --- | --- |
+| **Smaller model** | Much cheaper | Faster | Use the smallest model that passes your evals. See [Choosing a Model](./choosing-a-model.mdx) |
+| **Shorter answers** | Cheaper | Much faster | Ask for brevity, and set `max_output_tokens` as a safety cap |
+| **Fewer input tokens** | Cheaper | A little faster | Fewer, better chunks; trimmed or summarized history |
+| **Prompt caching** | Cheaper | Faster first token | Fixed text first, changing text last. See [Prompt Caching](./prompt-caching.mdx) |
+| **Less reasoning** | Cheaper | Much faster | Lower the reasoning effort, or use a non-reasoning model for simple tasks |
+| **Streaming** | Same | **Feels** much faster | The first words appear early. The total time doesn't change. See [Streaming](./streaming.mdx) |
+| **Batch API** | Often about half price | Much slower | For work that can wait hours, like nightly jobs |
+| **Parallel calls** | Same | Faster | Independent calls run at the same time instead of one after another |
+
+The [Keeping Costs Down](../production/cost.mdx) and [Making It Fast](../production/latency.mdx) lessons go deeper on each one.
+
+## Other providers
+
+Every provider reports token counts, but the field names, and what each one includes, differ:
+
+| Provider | Where the counts are | Watch out for |
+| --- | --- | --- |
+| **OpenAI** | `usage`: `input_tokens`, `output_tokens`, with cached and reasoning counts in the `_details` fields | Cached tokens are **inside** `input_tokens` |
+| **Anthropic** | `usage`: `input_tokens`, `output_tokens`, plus separate cache-read and cache-write counts | Cache reads are reported **separately**, not inside `input_tokens`, so add them up for the total input |
+| **Google Gemini** | `usageMetadata`: prompt, candidates (answer), thoughts and cached-content counts | Thinking tokens have their own count. The prompt count includes cached tokens |
+| **Ollama (local)** | Counts for the prompt and the answer, plus timings | No bill per token. You pay in hardware and waiting time instead |
+
+Anthropic and Gemini also have their own token-counting endpoints. If you support several providers, convert their counts into one shape of your own before you log them or add up costs.
+
+## In the interview
+
+Cost and latency questions come up in almost every AI system design round. The short answers are in [Cost, Speed and Scale](../../ai-interviews/questions/production.mdx#how-do-you-reduce-token-costs), [Streaming vs normal responses](../../ai-interviews/questions/production.mdx#streaming-vs-normal-responses), and [Common Interview Questions #10](../../ai-interviews/common-questions.mdx#q10).
+
+<Callout title="Remember this" type="success">
+  - You pay for **input tokens** (everything you send) and **output tokens** (everything the model writes, including hidden **thinking**). Output costs several times more per token.
+  - Read the real counts from **`usage`**. Cached tokens are inside `input_tokens`; reasoning tokens are inside `output_tokens`.
+  - Count before sending: **characters ÷ 4** to estimate, a **tokenizer library** for speed, the **count endpoint** to be exact.
+  - **Total time ≈ time to first token + output tokens ÷ tokens per second.** The model reads fast and writes slowly, so **answer length** drives speed.
+  - Thinking tokens delay the **first visible word**, and cost money nobody sees.
+  - Levers: smaller models, shorter answers, fewer input tokens, caching, less reasoning, streaming, batch, parallel calls. **Measure first**.
+</Callout>

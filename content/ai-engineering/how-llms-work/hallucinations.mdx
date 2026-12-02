@@ -2,9 +2,316 @@
 title: "Why Models Hallucinate"
 description: "Why a model confidently makes things up, and how to make it happen less."
 icon: Ghost
-planned: true
 ---
 
-- Fluent is not the same as true
-- When hallucinations happen most
-- Ways to reduce them
+Ask a model for a paper on your topic, and it may give you a perfect-looking citation: real-sounding authors, a believable title, a journal, a year. The paper doesn't exist. This is a **hallucination**: the model states something false, with full confidence. It's the most important weakness to understand as an AI engineer, because you can't train it away completely. You have to design around it.
+
+## Fluent is not the same as true
+
+A **hallucination** is any output that sounds right but isn't supported by the truth or by the sources the model was given: a made-up library function, a fake citation, a wrong date, a policy that doesn't exist.
+
+Remember what an LLM does: it [predicts the next token](./what-is-an-llm.mdx), picking text that is **likely** to come next. "Likely" and "true" usually overlap, because most of what the model learned from was true. But they are not the same thing.
+
+Here's what that looks like inside. Ask "In what year was the Eiffel Tower finished?" The model has seen the answer thousands of times, so the probability piles up on one year:
+
+| Next token | Probability (made-up numbers) |
+| --- | --- |
+| " 1889" | 97% |
+| " 1887" | 2% |
+| others | 1% |
+
+Now ask for the founding year of a small local company the model saw mentioned once, or never. It has no strong memory, so the probability is spread out:
+
+| Next token | Probability (made-up numbers) |
+| --- | --- |
+| " 1998" | 14% |
+| " 2001" | 12% |
+| " 1995" | 11% |
+| many others | the rest |
+
+The model still has to write **something**, and a year is the most likely kind of thing to come next. So it picks one, and writes it in the same calm, confident sentence it would use for the Eiffel Tower. Nothing in the text tells you that one answer came from a strong memory and the other was close to a guess.
+
+That's the core of it: **the model's confidence in the writing style is not connected to how sure it actually is.**
+
+## Why it happens
+
+There are five main reasons, and they add up.
+
+### 1. It's trained to be fluent, not to be right
+
+In [pre-training](./how-models-are-trained.mdx), the model is rewarded for predicting the next token of real text. It learns to sound like a well-written answer. There is no step where it looks something up and checks it.
+
+### 2. Training and tests reward guessing
+
+Think of a multiple-choice exam where a wrong answer and a blank both score zero. The best strategy is to always guess: a guess might be right, and a blank never is.
+
+Many of the tests used to train and compare models work the same way. They count right answers, and "I don't know" scores the same as a wrong answer. A 2025 research paper from OpenAI argued that this is a big reason models hallucinate: when a model is tuned to score well on such tests, it learns to guess instead of admitting it's unsure. Their example: asked for someone's birthday, a guess has a 1-in-365 chance of being right, while "I don't know" always scores zero. Their proposed fix is to change how answers are scored, so that a confident wrong answer costs more than an honest "I don't know".
+
+### 3. Gaps in what it learned
+
+The model only knows what was in its training text, and only up to its **cutoff date**. Rare facts, private company data and recent events are missing or barely there. When you ask about them, it falls back on what **sounds** right.
+
+### 4. Long answers carry mistakes forward
+
+Each token is predicted from everything before it, including the tokens the model just wrote. If it makes one wrong step early in a long answer or a long chain of reasoning, every later step builds on that mistake. The answer stays fluent and drifts further from the truth.
+
+### 5. It goes along with the question
+
+Ask "Why did Einstein win two Nobel Prizes?" and a model may explain both prizes. Einstein won one. A question with a false **premise**, a wrong assumption built into it, pushes the model towards an answer that fits the question, because an answer is the most likely continuation of a question.
+
+## When it happens most
+
+| Situation | Example | Why it's risky |
+| --- | --- | --- |
+| Rare facts | "Who founded this small startup?" | Weak or no memory, so it guesses |
+| Exact numbers and dates | "What was the revenue in Q3 2023?" | Many numbers look equally likely |
+| Quotes | "What exactly did the CEO say?" | It reconstructs a plausible quote |
+| Citations, links and IDs | "Give me sources for this claim." | Made-up references look very real |
+| Recent events | Anything after the cutoff | It simply doesn't know |
+| False premises | "Why did X happen?" when X didn't happen | It answers the question as asked |
+| Code with less common libraries | "Use the library's `parseAll()` method." | It invents functions that sound right |
+| Long answers and long reasoning | A 2,000-word report | Early mistakes carry through |
+
+If your feature lives in one of these situations, plan for hallucinations from day one.
+
+## Three kinds of hallucination
+
+| Kind | What it looks like | Example |
+| --- | --- | --- |
+| **Made-up facts** | A false statement about the world | "The return window is 90 days" when it's 30 |
+| **Wrong or fake sources** | A citation that doesn't exist, or doesn't say what's claimed | "[2] says shipping is free" when source 2 never mentions it |
+| **Unfaithful to the context** | You gave the model documents, and the answer goes beyond or against them | The documents say 30 days. The answer says 60 |
+
+The third kind matters most in [RAG](../rag/what-is-rag.mdx) apps. A RAG answer should be **faithful**, or **grounded**: every claim should be backed by the sources in the prompt. An answer can even be correct and still unfaithful, because the model used its own memory instead of the sources. That's still a problem: next time its memory may be wrong, and the citation won't back it up.
+
+## Ways to reduce them
+
+You can't get hallucinations to zero, but you can make them much rarer. Here are the main levers, roughly in order of impact.
+
+### 1. Give it the facts: grounding with RAG
+
+Most hallucinations come from the model answering from memory. So don't make it. Retrieve the relevant documents and put them in the prompt, so the answer only needs to **read** instead of **remember**. This is [RAG](../rag/what-is-rag.mdx), and it's the single biggest fix for factual questions.
+
+### 2. Allow "I don't know"
+
+The model guesses partly because it has learned that an answer is expected. Tell it plainly that not answering is fine:
+
+```text
+Answer the question using only the sources below.
+If the sources don't contain the answer, reply exactly:
+"I couldn't find this in the documents."
+Don't use outside knowledge. Cite the source for each claim, like [1].
+```
+
+You can also skip the model entirely when retrieval finds nothing relevant. If the best match is weak, return "I couldn't find this" without asking the model at all.
+
+### 3. Ask for citations, and check them in code
+
+Make the model cite a source for each claim. Then check in code that each cited source exists and supports the claim. The toy below shows the idea, and its limits. See [Citations and Grounding](../rag/citations.mdx).
+
+### 4. Use tools for maths and lookups
+
+A model doing arithmetic in its head, or remembering an order status, is guessing. Give it tools instead: a calculator, a database query, a search. The model asks, your code computes, and the real answer goes back into the context. See [Tool Calling](../agents/tool-calling.mdx).
+
+### 5. Keep tasks narrow, and the output structured
+
+"Extract the invoice total as a number" hallucinates far less than "write a summary of this invoice". Narrow tasks with [structured output](../llm-apis/structured-output.mdx) give fewer places to make things up, and the output can be validated in code.
+
+### 6. Use a low temperature for factual work
+
+A low [temperature](./sampling-and-temperature.mdx) makes the model pick its most likely token more often, so it drifts less. Be honest about the limit, though: if the most likely token is wrong, a low temperature just makes the model **reliably** wrong.
+
+### 7. Add a verification pass
+
+After the answer is written, check it:
+
+- **A second model call** splits the answer into claims and checks each one against the sources.
+- **Ask several times.** Facts the model really knows stay the same across runs. Facts it's guessing often change. If three runs give three different dates, don't trust any of them.
+
+This costs extra calls, so use it where mistakes are expensive.
+
+Put together, a grounded answer flows like this:
+
+```mermaid
+flowchart LR
+  Q["Question"]:::client --> R["Retrieve sources"]:::service
+  R -->|"nothing relevant"| IDK["'I couldn't find this'"]:::client
+  R -->|"good matches"| M["Model answers<br/>only from sources, with citations"]:::external
+  M --> C["Check citations<br/>and claims in code"]:::service
+  C -->|"pass"| A["Answer + sources"]:::client
+  C -->|"fail"| F["Retry, or flag for a person"]:::service
+```
+
+## A tiny citation checker
+
+Here's a simple checker. For each sentence of an answer, it finds the cited source, and flags the sentence if:
+
+- it cites nothing,
+- it contains a number that isn't in the source,
+- or fewer than half of its key words (words of 4 or more letters) appear in the source.
+
+```js tab="JavaScript" tab-group="lang"
+// The sources the answer was built from, by number.
+const sources = {
+    1: "Refunds are accepted within 30 days of delivery.",
+    2: "Standard shipping takes 3 to 5 business days.",
+};
+
+// The model's answer, one sentence per line, with [n] citations.
+const answer = [
+    "Refunds are accepted within 30 days of delivery [1].",
+    "Shipping is free for all orders [2].",
+    "Express shipping takes 2 days [2].",
+    "Gift cards never expire.",
+    "Refunds are not accepted within 30 days of delivery [1].",
+];
+
+const keyWords = (text) => (text.toLowerCase().match(/[a-z]+/g) ?? []).filter((w) => w.length >= 4);
+const numbers = (text) => text.match(/\d+/g) ?? [];
+
+function check(sentence) {
+    const cited = [...sentence.matchAll(/\[(\d+)\]/g)].map((m) => sources[m[1]]).filter(Boolean);
+    if (cited.length === 0) {
+        return "no citation";
+    }
+    const claim = sentence.replace(/\[\d+\]/g, "");
+    const sourceText = cited.join(" ");
+
+    // Every number in the sentence must appear in the source.
+    const sourceNumbers = numbers(sourceText);
+    const missing = numbers(claim).filter((n) => !sourceNumbers.includes(n));
+    if (missing.length > 0) {
+        return `number ${missing.join(", ")} is not in the source`;
+    }
+
+    // Most of the key words must appear in the source.
+    const sourceWords = new Set(keyWords(sourceText));
+    const words = keyWords(claim);
+    if (words.length === 0) {
+        return null;
+    }
+    const found = words.filter((w) => sourceWords.has(w)).length;
+    const share = Math.round((found / words.length) * 100);
+    if (share < 50) {
+        return `only ${share}% of its key words are in the source`;
+    }
+    return null;
+}
+
+for (const sentence of answer) {
+    const problem = check(sentence);
+    console.log(problem ? `FLAG ${sentence} -> ${problem}` : `OK   ${sentence}`);
+}
+// OK   Refunds are accepted within 30 days of delivery [1].
+// FLAG Shipping is free for all orders [2]. -> only 33% of its key words are in the source
+// FLAG Express shipping takes 2 days [2]. -> number 2 is not in the source
+// FLAG Gift cards never expire. -> no citation
+// OK   Refunds are not accepted within 30 days of delivery [1].
+```
+
+```python tab="Python" tab-group="lang"
+import re
+
+# The sources the answer was built from, by number.
+sources = {
+    "1": "Refunds are accepted within 30 days of delivery.",
+    "2": "Standard shipping takes 3 to 5 business days.",
+}
+
+# The model's answer, one sentence per line, with [n] citations.
+answer = [
+    "Refunds are accepted within 30 days of delivery [1].",
+    "Shipping is free for all orders [2].",
+    "Express shipping takes 2 days [2].",
+    "Gift cards never expire.",
+    "Refunds are not accepted within 30 days of delivery [1].",
+]
+
+
+def key_words(text):
+    return [w for w in re.findall(r"[a-z]+", text.lower()) if len(w) >= 4]
+
+
+def numbers(text):
+    return re.findall(r"\d+", text)
+
+
+def check(sentence):
+    cited = [sources[n] for n in re.findall(r"\[(\d+)\]", sentence) if n in sources]
+    if not cited:
+        return "no citation"
+    claim = re.sub(r"\[\d+\]", "", sentence)
+    source_text = " ".join(cited)
+
+    # Every number in the sentence must appear in the source.
+    source_numbers = numbers(source_text)
+    missing = [n for n in numbers(claim) if n not in source_numbers]
+    if missing:
+        return f"number {', '.join(missing)} is not in the source"
+
+    # Most of the key words must appear in the source.
+    source_words = set(key_words(source_text))
+    words = key_words(claim)
+    if not words:
+        return None
+    found = sum(1 for w in words if w in source_words)
+    share = round(found / len(words) * 100)
+    if share < 50:
+        return f"only {share}% of its key words are in the source"
+    return None
+
+
+for sentence in answer:
+    problem = check(sentence)
+    print(f"FLAG {sentence} -> {problem}" if problem else f"OK   {sentence}")
+# OK   Refunds are accepted within 30 days of delivery [1].
+# FLAG Shipping is free for all orders [2]. -> only 33% of its key words are in the source
+# FLAG Express shipping takes 2 days [2]. -> number 2 is not in the source
+# FLAG Gift cards never expire. -> no citation
+# OK   Refunds are not accepted within 30 days of delivery [1].
+```
+
+It catches three real problems: a claim the source doesn't make, a number the source doesn't contain, and a sentence with no source at all.
+
+Now look at the **last line**. "Refunds are **not** accepted within 30 days" says the opposite of the source, and the checker passes it. Every key word and every number matches. Only the meaning is wrong.
+
+That's the honest limit of checks like this. They're cheap and fast, and they catch a lot, but matching words is not the same as matching **meaning**. To check meaning, real systems use a second model: an [LLM judge](../evals/grading.mdx), or a smaller model trained to decide whether one text supports another. Use cheap checks first, and the model-based check for what's left.
+
+## Measuring hallucinations
+
+You can't fix what you don't measure. For RAG apps, the standard measure is **faithfulness**, also called **groundedness**:
+
+1. Split the answer into separate **claims**.
+2. Check each claim against the sources. Is it supported or not?
+3. Faithfulness = supported claims ÷ all claims.
+
+For example, the answer "Refunds take 5 to 7 days, go back to your original card, and include the shipping cost" makes **3 claims**. If the sources back the first two but say nothing about shipping costs, faithfulness is 2 ÷ 3 ≈ **0.67**, and the shipping claim is flagged.
+
+Track it on two things:
+
+- **Your eval set**, on every prompt or model change. See [Evaluating RAG and Agents](../evals/rag-agent-evals.mdx).
+- **A sample of real answers** in production, scored automatically every day.
+
+Track the **"I don't know" rate** next to it. If you push hallucinations down by making the model refuse everything, users get nothing useful. The goal is a model that answers when the sources cover the question, and says so when they don't.
+
+## Design for the ones that remain
+
+Even with all of this, some hallucinations will get through. So design the product for them:
+
+- **Show the sources** next to the answer, so people can check.
+- **Send high-stakes answers to a person**: medical, legal, money, anything that can't be undone.
+- **Let users report** wrong answers, and turn every report into a new eval case.
+- **Don't let a single model answer** trigger an irreversible action without checks in code.
+
+## In the interview
+
+"Why do models hallucinate, and what do you do about it?" is asked in almost every AI interview. The crisp answers are in [LLM Fundamentals](../../ai-interviews/questions/llm-fundamentals.mdx#what-are-hallucinations-and-why-do-they-happen), [How Do You Measure Hallucinations?](../../ai-interviews/questions/evals.mdx#how-do-you-measure-hallucinations) and [Common Interview Questions #12](../../ai-interviews/common-questions.mdx#q12).
+
+<Callout title="Remember this" type="success">
+  - A hallucination is a confident answer that isn't supported by the truth or by the given sources. **Fluent is not the same as true.**
+  - Causes: trained for **fluency, not truth**; tests that **reward guessing** over "I don't know"; knowledge gaps and the **cutoff**; long answers that **carry mistakes forward**; questions with **false premises**.
+  - Riskiest: rare facts, exact numbers, quotes, **citations**, recent events, uncommon library functions.
+  - Reduce: **RAG** first, then allow **"I don't know"**, check **citations** in code, use **tools** for maths and lookups, keep tasks **narrow**, use a low temperature, add a **verification pass**.
+  - Measure **faithfulness** = supported claims ÷ all claims, next to the "I don't know" rate.
+  - You can't reach zero: **reduce, detect, and design for them**.
+</Callout>

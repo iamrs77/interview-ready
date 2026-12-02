@@ -2,9 +2,197 @@
 title: "What Is RAG?"
 description: "Look things up first, then answer: how models use your own data."
 icon: BookOpen
-planned: true
 ---
 
-- Retrieve, then generate
-- Why: fresh and private data, fewer made-up answers
-- RAG vs fine-tuning vs long context
+Ask a general-purpose model "How many days do I have to return a jacket to our shop?" and it will answer confidently. It might say 30 days. Your shop's policy might be 14. The model has never seen your returns policy, so it wrote the most likely-sounding answer instead. **RAG**, short for **retrieval-augmented generation**, is the standard fix: before the model answers, your code **looks up** the relevant parts of your own documents and puts them in the prompt. It's the most common pattern in AI engineering, behind most "chat with your docs" products, support bots and internal assistants. This section builds it from the ground up. This lesson is the why and the big picture.
+
+## The problem: a model only knows what it read
+
+From [How Models Are Trained](../how-llms-work/how-models-are-trained.mdx), you know a model's knowledge comes from its training text, frozen at a **cutoff date**. That leaves three gaps every real app runs into:
+
+| Gap | Example |
+| --- | --- |
+| **Private data** | Your company's handbook, your product docs, a customer's orders. The model never saw any of it. |
+| **Fresh data** | A policy changed last week. A new product launched today. The model's knowledge stops at its cutoff. |
+| **Unsure facts** | Rare details, exact numbers, specific prices. The model half-remembers them, and [makes up](../how-llms-work/hallucinations.mdx) the rest. |
+
+The model won't tell you which gap it fell into. It writes a fluent answer either way. That's what makes these gaps dangerous.
+
+## Closed book vs open book
+
+Think of two exams.
+
+- In a **closed-book exam**, you answer from memory. If you studied the topic, great. If not, you guess, and a confident guess looks just like a real answer.
+- In an **open-book exam**, you first find the right pages in the textbook, read them, then write your answer. You can also say which page you used.
+
+A plain LLM call is a closed-book exam. **RAG turns it into an open-book exam.** Your code plays the librarian: it finds the right pages and hands them over with the question. The model's job changes from "remember the answer" to "read these pages and answer from them". Models are much better at the second job.
+
+## How RAG works: retrieve, then generate
+
+The name says it: **retrieval-augmented generation**. The model's text **generation** is **augmented** (improved) by **retrieval** (looking things up). For each question:
+
+1. **Retrieve:** search your documents for the few passages most related to the question.
+2. **Augment:** put those passages into the prompt, together with the question and instructions like "answer only from these sources, and cite them".
+3. **Generate:** the model writes the answer from the passages it was given.
+
+```mermaid
+flowchart LR
+  Q["Question"]:::client --> Search["Search your documents"]:::service
+  Docs[("Your documents")]:::db --> Search
+  Search -->|"the best few passages"| Prompt["Prompt =<br/>instructions + passages + question"]:::service
+  Prompt --> LLM["LLM"]:::external --> A["Answer, with sources"]:::client
+```
+
+Here's what the model actually receives for the jacket question:
+
+```text
+Answer the customer's question using only the sources below.
+Cite the sources you use, like [1].
+If the sources don't contain the answer, say "I couldn't find this in our help center."
+
+<sources>
+[1] Returns policy: You can return most items within 14 days of delivery.
+    Items must be unused, with the tags still on.
+[2] Sale items: Items bought on sale can be exchanged, but not returned.
+</sources>
+
+Question: How many days do I have to return a jacket?
+```
+
+And it answers: "You have 14 days from delivery, as long as it's unused with the tags on [1]. If you bought it on sale, you can exchange it, but not return it [2]."
+
+Notice what changed. The model didn't need to **know** your policy. It needed to **read** it. That's a much easier task, and one you can check.
+
+The search step usually works by **meaning**, not by matching words: the question and the passages are turned into [embeddings](../embeddings-search/embeddings.mdx), and the passages whose vectors are closest to the question's win. That's why "How do I get my money back?" can find a page titled "Refunds". Often it's combined with keyword search too, which Section 5 covered in [Keyword, Semantic and Hybrid Search](../embeddings-search/hybrid-search.mdx).
+
+## What RAG fixes
+
+| Problem | How RAG helps |
+| --- | --- |
+| The model doesn't know your private data | It searches your documents, so the answer comes from them |
+| The model's knowledge is out of date | Update the documents and re-index them, in minutes. No retraining |
+| The model makes things up | It answers from real passages, and you give it a way out: "I couldn't find this" |
+| Nobody can check the answer | Each answer **cites** its sources, so people can click and verify |
+| Different users may see different documents | Search only the documents this user is allowed to see |
+| Updating knowledge is expensive | Changing a document costs one re-embedding, not a training run |
+
+RAG **reduces** made-up answers. It doesn't remove them. The model can still misread a passage, or ignore it. The [Citations and Grounding](./citations.mdx) and [Why RAG Fails](./rag-failures.mdx) lessons deal with that.
+
+## RAG vs fine-tuning vs a long context
+
+RAG isn't the only way to give a model knowledge. There are three, and interviewers love asking you to compare them.
+
+**Put everything in the prompt (long context).** Today's models accept huge prompts, often hundreds of thousands of tokens (see [The Context Window](../how-llms-work/context-window.mdx)). So why not paste in the whole manual? For a handful of documents that rarely change, this can be the simplest choice, and it's a fine first prototype. But:
+
+- **It doesn't scale.** A company wiki, or years of support tickets, doesn't fit in any window.
+- **Every request pays for every token.** You pay for the whole manual on every question, and the model reads all of it before writing a word, so it's slower too. [Prompt caching](../llm-apis/prompt-caching.mdx) cuts the cost, but not to RAG's level.
+- **More text, more misses.** Models use information in the middle of a very long prompt less reliably. This is called "lost in the middle".
+
+Here's the cost difference, with made-up prices:
+
+```js tab="JavaScript" tab-group="lang"
+// Made-up numbers: a 60,000-token product manual, and 2,000 questions a day.
+const manualTokens = 60000;
+const questionsPerDay = 2000;
+const pricePerMillion = 1.0; // a MADE-UP price: $1 per million input tokens
+
+const options = [
+    ["Whole manual in every prompt", manualTokens, 1.0],
+    ["Whole manual, with prompt caching", manualTokens, 0.1], // made-up: cached tokens cost 10%
+    ["RAG: 5 chunks of 500 tokens", 5 * 500, 1.0],
+];
+
+for (const [name, tokens, priceFactor] of options) {
+    const dollarsPerDay = (tokens * questionsPerDay / 1_000_000) * pricePerMillion * priceFactor;
+    console.log(`${name.padEnd(34)} ${tokens.toLocaleString("en-US").padStart(6)} tokens/question  $${dollarsPerDay.toFixed(2)}/day`);
+}
+// Whole manual in every prompt       60,000 tokens/question  $120.00/day
+// Whole manual, with prompt caching  60,000 tokens/question  $12.00/day
+// RAG: 5 chunks of 500 tokens         2,500 tokens/question  $5.00/day
+```
+
+```python tab="Python" tab-group="lang"
+# Made-up numbers: a 60,000-token product manual, and 2,000 questions a day.
+manual_tokens = 60000
+questions_per_day = 2000
+price_per_million = 1.0  # a MADE-UP price: $1 per million input tokens
+
+options = [
+    ("Whole manual in every prompt", manual_tokens, 1.0),
+    ("Whole manual, with prompt caching", manual_tokens, 0.1),  # made-up: cached tokens cost 10%
+    ("RAG: 5 chunks of 500 tokens", 5 * 500, 1.0),
+]
+
+for name, tokens, price_factor in options:
+    dollars_per_day = (tokens * questions_per_day / 1_000_000) * price_per_million * price_factor
+    print(f"{name:<34} {tokens:>6,} tokens/question  ${dollars_per_day:.2f}/day")
+# Whole manual in every prompt       60,000 tokens/question  $120.00/day
+# Whole manual, with prompt caching  60,000 tokens/question  $12.00/day
+# RAG: 5 chunks of 500 tokens         2,500 tokens/question  $5.00/day
+```
+
+Even with caching, the long prompt sends 24 times more tokens per question, and the model has to read all of them before it answers.
+
+**Fine-tuning.** Training the model further on your own examples changes how it **behaves**: a format, a tone, a narrow skill. It's a poor way to add **facts**. The model can still make them up, it can't cite where they came from, and every change to your documents means training again. The [Fine-Tuning](../fine-tuning/when-to-fine-tune.mdx) section covers it.
+
+**RAG.** Changes what the model **knows** for this one answer, by putting the right passages in the prompt.
+
+| Your situation | Reach for |
+| --- | --- |
+| A few short documents that rarely change | **Long context**: put them in the prompt, with caching |
+| Lots of documents, or documents that change often | **RAG** |
+| Answers must cite their sources | **RAG** |
+| Different users may see different documents | **RAG**, filtered by permissions |
+| A fixed output format, a tone, or one narrow task | **Prompting** first, then **fine-tuning** |
+| A small, cheap model must do a big model's narrow job at high volume | **Fine-tuning** (or distillation) |
+| Both: your data **and** a special style | **RAG + fine-tuning** together |
+
+The rule to remember: **RAG for knowledge, fine-tuning for behavior.** And the usual order is: better prompts first, then RAG, and fine-tuning only when those aren't enough.
+
+## The two pipelines
+
+Every RAG system is two pipelines that meet at the search index:
+
+```mermaid
+flowchart LR
+  subgraph Indexing ["Indexing: ahead of time"]
+    Load["Load documents"]:::storage --> Chunk["Chunk"]:::service --> Embed1["Embed"]:::service --> Store[("Vector store")]:::db
+  end
+  subgraph Answering ["Answering: for each question"]
+    Q["Question"]:::client --> Embed2["Embed"]:::service --> Retrieve["Retrieve top-k"]:::service --> Prompt["Build the prompt"]:::service --> LLM["LLM"]:::external --> A["Answer + sources"]:::client
+  end
+  Store --> Retrieve
+```
+
+- **Indexing** runs ahead of time, and again whenever documents change. It **loads** the documents, cuts them into small pieces called **chunks**, turns each chunk into an embedding, and **stores** them in a vector store.
+- **Answering** runs for every question. It embeds the question with the **same** embedding model, **retrieves** the closest chunks, builds the prompt, and **generates** the answer.
+
+The next lesson, [A Basic RAG Pipeline](./basic-pipeline.mdx), builds both, first as a toy you can run here, then with a real API. [Chunking](./chunking.mdx) covers how to cut documents well, and [Better Retrieval](./better-retrieval.mdx) covers how to find the right chunk more often.
+
+## What RAG doesn't fix
+
+RAG is powerful, but it's not magic. Knowing its limits is a strong interview signal.
+
+| Limit | What happens | What helps |
+| --- | --- | --- |
+| **Bad documents** | Out of date, contradictory or missing information gives wrong answers, cited confidently | Fix the source documents, and keep the index in sync |
+| **Retrieval misses** | The right passage exists but isn't found, so the model can't use it | [Better retrieval](./better-retrieval.mdx): hybrid search, reranking, chunking |
+| **The model ignores the sources** | It answers from memory anyway, or misreads a passage | Clear instructions, [citations checked in code](./citations.mdx), [evals](../evals/rag-agent-evals.mdx) |
+| **Questions about all the data** | "How many tickets did we get last month?" No single passage holds that answer | Give the model tools: a SQL query, an API. See [Agentic RAG](./advanced-rag.mdx) |
+| **Behavior and format** | RAG adds knowledge, not a style or a skill | Prompting, then fine-tuning |
+| **Security** | A retrieved document can contain hidden instructions | Treat retrieved text as data. See [Prompt Injection](../prompting/prompt-injection.mdx) |
+
+The most common real-world failure is the second one. When a RAG answer is wrong, look at what was **retrieved** first. [Why RAG Fails](./rag-failures.mdx) shows how.
+
+## In the interview
+
+"What is RAG, and why do we need it?" and "RAG vs fine-tuning?" are two of the most asked AI questions. The crisp answers are in [RAG](../../ai-interviews/questions/rag.mdx#what-is-rag-and-why-do-we-need-it) and [RAG vs fine-tuning](../../ai-interviews/questions/rag.mdx#rag-vs-fine-tuning), with the comparison table in [Common Interview Questions #6](../../ai-interviews/common-questions.mdx#q6). The full architecture is [Common Interview Questions #3](../../ai-interviews/common-questions.mdx#q3).
+
+<Callout title="Remember this" type="success">
+  - RAG = **retrieve, then generate**: look up the relevant passages, put them in the prompt, answer from them. An **open-book exam** instead of a closed-book one.
+  - It fixes **private data**, **fresh data** and **made-up answers**, adds **citations**, and updating knowledge means re-indexing, not retraining.
+  - **Long context** works for a few small documents. It doesn't scale, and it pays for every token on every question.
+  - **RAG for knowledge, fine-tuning for behavior.** Prompts first, then RAG, then fine-tuning. They combine.
+  - Two pipelines: **indexing** (load, chunk, embed, store) ahead of time, and **answering** (embed, retrieve, prompt, generate) per question.
+  - RAG doesn't fix bad documents, retrieval misses or questions about all the data. When it's wrong, **check what was retrieved first**.
+</Callout>

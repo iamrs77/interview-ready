@@ -2,9 +2,305 @@
 title: "Letting the Model Think"
 description: "Ask for reasoning before the answer, and get better answers."
 icon: Brain
-planned: true
 ---
 
-- Chain of thought
-- Thinking and answering in separate parts
-- When to use a reasoning model instead
+Ask a friend "What's 17 × 24?" and demand the answer in one second, and you'll often get a wrong guess. Give them a moment and a scrap of paper, and they'll get it right. Models are similar. If a hard question has to be answered in the very first words, the model has to guess. If it can write out the steps first, it gets a scrap of paper. This lesson covers chain-of-thought prompting, how to keep the thinking separate from the answer your app uses, when to use a reasoning model instead, and why the written steps aren't a true record of how the model decided.
+
+## Chain of thought
+
+**Chain of thought** (CoT) means asking the model to **reason step by step before it gives the final answer**.
+
+```text
+Without CoT:
+A shop sells pens in packs of 12. A class of 31 students needs 2 pens each.
+How many packs must the teacher buy? Reply with the number only.
+```
+
+The model has to produce the number as its very first token. It might write "5" (31 × 2 = 62, and 62 ÷ 12 is about 5) and forget that 5 packs is only 60 pens.
+
+```text
+With CoT:
+A shop sells pens in packs of 12. A class of 31 students needs 2 pens each.
+How many packs must the teacher buy?
+Work it out step by step first, then give the final number on its own line.
+```
+
+```text
+Example output (yours will differ):
+The class needs 31 × 2 = 62 pens.
+62 ÷ 12 = 5.17, so 5 packs (60 pens) aren't enough.
+The teacher must buy 6 packs.
+6
+```
+
+There are three common ways to ask for it:
+
+| Style | What you write | Good for |
+| --- | --- | --- |
+| **"Think step by step"** | One line added to the prompt | A quick try on any reasoning task |
+| **Guided steps** | "First list the rules that apply. Then check each one. Then decide." | Tasks where you know the right method |
+| **Examples with reasoning** | [Few-shot examples](./few-shot.mdx) that show the steps, not just the answer | Teaching a specific way of working through a problem |
+
+## Why writing the steps helps
+
+Two facts from [How LLMs Work](../how-llms-work/what-is-an-llm.mdx) explain it:
+
+1. **Each token gets a fixed amount of computation.** To produce one token, the model does one pass through its layers. A hard question answered in a single token gets a single pass. Writing 50 tokens of working gives it 50 passes.
+2. **Every token it writes becomes context for the next.** Once "62 pens" is written down, the model doesn't have to keep that number "in its head". It can just read it, like your scrap of paper.
+
+```mermaid
+flowchart LR
+  Q["Question"]:::client --> S1["Step 1:<br/>31 × 2 = 62 pens"]:::service
+  S1 --> S2["Step 2:<br/>62 ÷ 12 = 5.17"]:::service
+  S2 --> S3["Step 3:<br/>5 packs is too few"]:::service
+  S3 --> A["Answer: 6"]:::client
+```
+
+Each box is text the model wrote, and each one is part of the context when it writes the next.
+
+**Where it helps:** maths and word problems, logic, applying several rules, comparing options, planning, and finding a bug.
+
+**Where it doesn't:** simple lookups, extraction, translation, and classification with clear labels. There, the extra tokens only add cost and waiting time.
+
+## Thinking and answering in separate parts
+
+Your app usually needs only the **answer**: a number to store, a label to route a ticket, a reply to show. So ask for the reasoning and the answer in **separate, tagged parts**, and have your code read only the answer:
+
+```text
+Decide whether the refund request below follows our policy.
+Think it through inside <thinking> tags: check the purchase date, the item type,
+and whether it was used. Then give only "approve" or "reject" inside <answer> tags.
+
+<policy>...</policy>
+<request>...</request>
+```
+
+Then pull the answer out in code. Your code must cope when the model forgets a tag, and when it writes a draft answer inside its thinking before the real one:
+
+```js tab="JavaScript" tab-group="lang"
+// Returns the text inside the LAST <answer>...</answer> pair, or null if there isn't one.
+function extractAnswer(output) {
+    const matches = [...output.matchAll(/<answer>([\s\S]*?)<\/answer>/g)];
+    if (matches.length === 0) {
+        return null;
+    }
+    return matches[matches.length - 1][1].trim();
+}
+
+const outputs = [
+    // 1. The normal case.
+    "<thinking>17 x 24 = 17 x 20 + 17 x 4 = 340 + 68 = 408</thinking>\n<answer> 408 </answer>",
+    // 2. The model forgot the answer tag.
+    "<thinking>17 x 20 is 340, plus 17 x 4 is 68.</thinking>\nSo the answer is 408.",
+    // 3. A draft answer inside the thinking, then the real one: take the last.
+    "<thinking>Maybe <answer>400</answer>? No: 340 + 68 = 408.</thinking>\n<answer>408</answer>",
+];
+
+for (const output of outputs) {
+    const answer = extractAnswer(output);
+    console.log(answer === null ? "No <answer> tag: retry, or fall back" : `Answer: ${answer}`);
+}
+// Answer: 408
+// No <answer> tag: retry, or fall back
+// Answer: 408
+```
+
+```python tab="Python" tab-group="lang"
+import re
+
+
+# Returns the text inside the LAST <answer>...</answer> pair, or None if there isn't one.
+def extract_answer(output):
+    matches = re.findall(r"<answer>(.*?)</answer>", output, re.DOTALL)
+    if not matches:
+        return None
+    return matches[-1].strip()
+
+
+outputs = [
+    # 1. The normal case.
+    "<thinking>17 x 24 = 17 x 20 + 17 x 4 = 340 + 68 = 408</thinking>\n<answer> 408 </answer>",
+    # 2. The model forgot the answer tag.
+    "<thinking>17 x 20 is 340, plus 17 x 4 is 68.</thinking>\nSo the answer is 408.",
+    # 3. A draft answer inside the thinking, then the real one: take the last.
+    "<thinking>Maybe <answer>400</answer>? No: 340 + 68 = 408.</thinking>\n<answer>408</answer>",
+]
+
+for output in outputs:
+    answer = extract_answer(output)
+    print("No <answer> tag: retry, or fall back" if answer is None else f"Answer: {answer}")
+# Answer: 408
+# No <answer> tag: retry, or fall back
+# Answer: 408
+```
+
+The three cases are the ones you'll really meet:
+
+- **The normal case.** Strip the spaces around the answer.
+- **No tag.** Don't guess from free text. Retry once, or return a safe default, like "send to a person". Then log it, because a model that keeps forgetting the tag needs a clearer prompt.
+- **A draft answer inside the thinking.** Take the **last** one, which comes after the thinking.
+
+### The same idea with structured output
+
+If you use [structured output](../llm-apis/structured-output.mdx), you can do the same with JSON fields. Put a `reasoning` field **before** the `answer` field in the schema:
+
+```json
+{
+  "reasoning": "The purchase was 12 days ago, within the 30-day limit. The item is unopened.",
+  "answer": "approve"
+}
+```
+
+Order matters. The model writes the fields in the order of the schema, so the reasoning is written first, and the answer can build on it. Put `answer` first, and the reasoning becomes an excuse written after the decision.
+
+## Reasoning models: thinking built in
+
+A **reasoning model** is trained to think before it answers, without being asked. It writes its own working, often a lot of it, and then the answer. See [Reasoning Models](../how-llms-work/reasoning-models.mdx) for how they're trained. Three things are different for you:
+
+- **The thinking is usually hidden.** You get the answer, plus at most a **summary** of the thinking.
+- **You pay for all of it.** Thinking tokens are billed as output tokens, even the ones you never see.
+- **You control the amount.** In the OpenAI Responses API, the `reasoning.effort` setting says how hard to think. The allowed values depend on the model. `low`, `medium` and `high` are the usual ones, and some models also accept settings like `none`, `minimal` or `xhigh`.
+
+```js tab="JavaScript" tab-group="lang" noRun
+import OpenAI from "openai";
+
+const client = new OpenAI();
+
+const response = await client.responses.create({
+    model: process.env.OPENAI_MODEL, // a reasoning model
+    reasoning: { effort: "low" },    // how much to think; the values depend on the model
+    input: "A train leaves at 9:40 and the trip takes 2 hours 35 minutes. "
+        + "When does it arrive? Reply with the time only.",
+});
+
+console.log(response.output_text);
+console.log("Thinking tokens:", response.usage.output_tokens_details.reasoning_tokens);
+// Example output (yours will differ):
+// 12:15
+// Thinking tokens: 192
+```
+
+```python tab="Python" tab-group="lang"
+import os
+from openai import OpenAI
+
+client = OpenAI()
+
+response = client.responses.create(
+    model=os.environ["OPENAI_MODEL"],  # a reasoning model
+    reasoning={"effort": "low"},       # how much to think; the values depend on the model
+    input="A train leaves at 9:40 and the trip takes 2 hours 35 minutes. "
+    "When does it arrive? Reply with the time only.",
+)
+
+print(response.output_text)
+print("Thinking tokens:", response.usage.output_tokens_details.reasoning_tokens)
+# Example output (yours will differ):
+# 12:15
+# Thinking tokens: 192
+```
+
+The answer was 5 characters long, but the model may have thought for a few hundred tokens. That's why it's worth printing the usage while you build. To see what it thought about, add `summary: "auto"` to the `reasoning` setting, and the response includes a short summary of the thinking.
+
+**Prompt reasoning models differently.** Don't add "think step by step": they already do, and scripting every step can make results worse. Give them the **goal**, the **constraints** and the exact **output format**, and let them plan. See [Prompting a reasoning model](../how-llms-work/reasoning-models.mdx#prompting-a-reasoning-model).
+
+## Which to use: CoT, a reasoning model, or neither
+
+| Task | Use | Why |
+| --- | --- | --- |
+| Classify a ticket, extract fields, translate | **Neither** | No real reasoning needed; extra tokens only cost time and money |
+| A chat reply that must feel instant | **Neither**, or the lowest effort | Users won't wait while the model thinks |
+| Multi-step maths, planning, tricky rules, hard code bugs | **A reasoning model** | Built and trained for this; usually the best quality |
+| A reasoning task at high volume, on a cheap fast model | **CoT on a small model** | Much of the benefit, at a fraction of the cost |
+| A reviewer must see why a decision was made | **CoT in tags**, or a reasoning summary | Useful for review, but see the warning below |
+| You're not sure | **Run your evals** | Try neither, CoT and a reasoning model at low and high effort; compare quality, cost and time |
+
+The last row is the real rule. Reasoning is a cost you pay on every request, so use the cheapest setup that passes your [eval set](../evals/why-evals.mdx).
+
+## Self-checks and verify passes
+
+Thinking first is one way to get better answers. Checking afterwards is another.
+
+**1. A self-check in the same prompt.** Add a final step: "Before you answer, check your result against each rule above. If any fails, fix it." It's cheap, and it catches some mistakes, but the same model can repeat the same mistake.
+
+**2. A separate verify pass.** A second model call checks the first answer, often with a different prompt, or a different model:
+
+```mermaid
+flowchart LR
+  In["Question + sources"]:::client --> Gen["Call 1:<br/>write the answer"]:::service
+  Gen --> Ver["Call 2:<br/>check it against the sources<br/>pass or fail, with a reason"]:::service
+  Ver -->|"pass"| Out["Send the answer"]:::client
+  Ver -->|"fail"| Fix["Retry, or send to a person"]:::queue
+```
+
+It costs a second call, but a fresh call that only has to **check** is often better at spotting problems than the call that wrote the answer. This is the same idea as an [LLM judge](../evals/grading.mdx), used live instead of in testing.
+
+**3. Check in code, whenever you can.** Code doesn't hallucinate. If the model claims a calculation, redo it. If it writes code, run the tests. If it returns JSON, validate it.
+
+```js tab="JavaScript" tab-group="lang"
+// Check a claim like "17 x 24 = 408" with real arithmetic, instead of trusting the model.
+function checkMultiplication(claim) {
+    const match = claim.match(/(\d+)\s*x\s*(\d+)\s*=\s*(\d+)/);
+    if (!match) {
+        return "can't check this claim";
+    }
+    const [a, b, result] = match.slice(1).map(Number);
+    return a * b === result ? "correct" : `wrong: it's ${a * b}`;
+}
+
+console.log("17 x 24 = 408 ->", checkMultiplication("17 x 24 = 408"));
+console.log("17 x 24 = 418 ->", checkMultiplication("17 x 24 = 418"));
+console.log("about 400     ->", checkMultiplication("about 400"));
+// 17 x 24 = 408 -> correct
+// 17 x 24 = 418 -> wrong: it's 408
+// about 400     -> can't check this claim
+```
+
+```python tab="Python" tab-group="lang"
+import re
+
+
+# Check a claim like "17 x 24 = 408" with real arithmetic, instead of trusting the model.
+def check_multiplication(claim):
+    match = re.search(r"(\d+)\s*x\s*(\d+)\s*=\s*(\d+)", claim)
+    if not match:
+        return "can't check this claim"
+    a, b, result = map(int, match.groups())
+    return "correct" if a * b == result else f"wrong: it's {a * b}"
+
+
+print("17 x 24 = 408 ->", check_multiplication("17 x 24 = 408"))
+print("17 x 24 = 418 ->", check_multiplication("17 x 24 = 418"))
+print("about 400     ->", check_multiplication("about 400"))
+# 17 x 24 = 408 -> correct
+# 17 x 24 = 418 -> wrong: it's 408
+# about 400     -> can't check this claim
+```
+
+Even better than checking the model's maths is not asking it to do maths at all: give it a calculator **tool** and let your code compute. See [Tool Calling](../agents/tool-calling.mdx).
+
+**4. Ask several times and vote.** For a question with one right answer, run it 3 or 5 times and take the most common answer. This is called **self-consistency**. It costs several calls, so keep it for important, low-volume decisions.
+
+## The written steps aren't the real explanation
+
+It's tempting to read the model's steps as **why** it gave its answer. Be careful. Research on reasoning models found that they often don't mention things that really influenced their answer. In Anthropic's 2025 study, models given a hint about the answer used it, but said so in their reasoning only a minority of the time. The steps can look tidy and convincing, and still not be how the answer was reached.
+
+So:
+
+- **Use the reasoning to debug** your prompt and spot misunderstandings.
+- **Don't show it to users as proof** that an answer is right.
+- **Don't build logic on its exact wording.** Parse the tagged answer, not the thinking.
+- **Check the answer itself**, with code, sources and evals.
+
+## In the interview
+
+"What is chain-of-thought prompting?" usually comes with the follow-up "Do you still need it with reasoning models?". The crisp answers are in [Prompt Engineering: chain of thought](../../ai-interviews/questions/prompting.mdx#what-is-chain-of-thought-prompting).
+
+<Callout title="Remember this" type="success">
+  - **Chain of thought:** ask for the reasoning **before** the answer. More tokens means more computation, and each step becomes context for the next.
+  - It helps with maths, logic, rules and planning. It **wastes** tokens on lookups, extraction and simple classification.
+  - Put the thinking and the answer in **separate tags**, parse only the last `<answer>`, and handle a missing tag.
+  - With JSON, put the `reasoning` field **before** the `answer` field.
+  - **Reasoning models** think on their own: don't add "think step by step". Set `reasoning.effort`, and remember hidden thinking is still **billed**.
+  - Check answers with a **verify pass** or, better, **in code**. The written steps are **not** a faithful explanation.
+</Callout>

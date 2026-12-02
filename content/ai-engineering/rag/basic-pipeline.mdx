@@ -2,10 +2,614 @@
 title: "A Basic RAG Pipeline"
 description: "Load, chunk, embed, store, retrieve, answer: a small working example."
 icon: Workflow
-planned: true
 ---
 
-- Loading documents
-- Indexing: chunk, embed, store
-- Answering: retrieve, then generate
-- The prompt that ties it together
+[What Is RAG?](./what-is-rag.mdx) gave you the idea: look things up, then answer. Now we build it. In this lesson you'll write a complete RAG pipeline twice. First as a **toy** that runs right here on the page, with no API key, so you can see every step and change anything. Then as the **real thing**, with an embedding model and an LLM through the OpenAI SDK. The two versions have the same seven steps, so once the toy makes sense, the real one will too.
+
+## The seven steps
+
+| Step | What happens | When |
+| --- | --- | --- |
+| 1. **Load** | Get the text out of your sources, with where it came from | Indexing, ahead of time |
+| 2. **Chunk** | Cut each document into small pieces | Indexing |
+| 3. **Embed** | Turn each chunk into a vector | Indexing |
+| 4. **Store** | Keep the chunks and vectors in a searchable store | Indexing |
+| 5. **Retrieve** | Embed the question, find the closest chunks | Answering, per question |
+| 6. **Build the prompt** | Instructions + numbered sources + the question | Answering |
+| 7. **Generate** | The LLM writes the answer, citing its sources | Answering |
+
+Steps 1 to 4 are the **indexing pipeline**. They run once, and again whenever a document changes. Steps 5 to 7 are the **answering pipeline**, run for every question.
+
+Our data is a small help center for an online shop called Acme: four short articles about returns, refunds, shipping and accounts.
+
+## Steps 1 to 4: build the index
+
+**Load.** Loading means getting plain text out of wherever documents live: files, a wiki, a database, PDFs. The important habit starts here: keep each document's **metadata**, its id, title and link. You'll need them later to show sources. In a real app, loaders for PDFs and web pages do the hard part. Here, the documents are already text.
+
+**Chunk.** Our articles are short, so we cut each one into **paragraphs**. Real documents need more care, which is the whole of the next lesson, [Chunking](./chunking.mdx).
+
+**Embed.** A real app sends each chunk to an embedding model. The toy uses a stand-in: it **counts the words** in the chunk, after dropping common words like "the" and "to". That captures shared words, not meaning, but it's enough to see the pipeline work.
+
+**Store.** Our "vector database" is a plain list. Each entry is a chunk with its text, its metadata and its vector.
+
+```js tab="JavaScript" tab-group="lang"
+// Step 1: load. Each document keeps its text and where it came from.
+const documents = [
+    {
+        id: "returns",
+        title: "Returns policy",
+        url: "/help/returns",
+        text: "You can return most items within 30 days of delivery. Items must be unused and in their original packaging.\n\nTo start a return, open your order and choose Return item. Sale items can be exchanged but not returned.",
+    },
+    {
+        id: "refunds",
+        title: "Refunds",
+        url: "/help/refunds",
+        text: "Once your return arrives, we check it within 2 working days.\n\nRefunds go back to your original payment method. Card refunds take up to 5 working days to appear.",
+    },
+    {
+        id: "shipping",
+        title: "Shipping",
+        url: "/help/shipping",
+        text: "Standard shipping takes 3 to 5 working days. Express shipping arrives the next working day.\n\nShipping is free on orders over $50.",
+    },
+    {
+        id: "account",
+        title: "Your account",
+        url: "/help/account",
+        text: "To reset your password, click Forgot password on the sign-in page. We email you a link that works for 1 hour.",
+    },
+];
+
+// Step 2: chunk. Here, one chunk per paragraph. The Chunking lesson does this properly.
+function chunkDocument(doc) {
+    return doc.text.split("\n\n").map((text, i) => ({
+        id: `${doc.id}#${i}`,
+        title: doc.title,
+        url: doc.url,
+        text,
+    }));
+}
+
+// Step 3: embed. A TOY embedder that counts words. A real app calls an embedding model here.
+const STOP_WORDS = new Set([
+    "a", "an", "the", "is", "are", "to", "of", "and", "or", "in", "on", "for", "it", "i", "my",
+    "your", "you", "we", "can", "do", "does", "how", "what", "after", "be", "but", "most", "must", "once",
+]);
+
+function embed(text) {
+    const counts = new Map();
+    for (let word of text.toLowerCase().split(/[^a-z0-9$]+/)) {
+        if (word.length > 3 && word.endsWith("s") && !word.endsWith("ss")) {
+            word = word.slice(0, -1); // "refunds" -> "refund": a very rough stemmer
+        }
+        if (word && !STOP_WORDS.has(word)) {
+            counts.set(word, (counts.get(word) ?? 0) + 1);
+        }
+    }
+    return counts;
+}
+
+// Step 4: store. Our "vector database" is a list of chunks, each with its vector.
+const store = [];
+for (const doc of documents) {
+    for (const chunk of chunkDocument(doc)) {
+        store.push({ ...chunk, vector: embed(chunk.text) });
+    }
+}
+
+console.log(`Indexed ${store.length} chunks from ${documents.length} documents`);
+const sample = store[3];
+console.log(sample.id, "->", [...sample.vector].map(([word, n]) => `${word}:${n}`).join(" "));
+// Indexed 7 chunks from 4 documents
+// refunds#1 -> refund:2 go:1 back:1 original:1 payment:1 method:1 card:1 take:1 up:1 5:1 working:1 day:1 appear:1
+```
+
+```python tab="Python" tab-group="lang"
+import re
+
+# Step 1: load. Each document keeps its text and where it came from.
+documents = [
+    {
+        "id": "returns",
+        "title": "Returns policy",
+        "url": "/help/returns",
+        "text": "You can return most items within 30 days of delivery. Items must be unused and in their original packaging.\n\nTo start a return, open your order and choose Return item. Sale items can be exchanged but not returned.",
+    },
+    {
+        "id": "refunds",
+        "title": "Refunds",
+        "url": "/help/refunds",
+        "text": "Once your return arrives, we check it within 2 working days.\n\nRefunds go back to your original payment method. Card refunds take up to 5 working days to appear.",
+    },
+    {
+        "id": "shipping",
+        "title": "Shipping",
+        "url": "/help/shipping",
+        "text": "Standard shipping takes 3 to 5 working days. Express shipping arrives the next working day.\n\nShipping is free on orders over $50.",
+    },
+    {
+        "id": "account",
+        "title": "Your account",
+        "url": "/help/account",
+        "text": "To reset your password, click Forgot password on the sign-in page. We email you a link that works for 1 hour.",
+    },
+]
+
+
+# Step 2: chunk. Here, one chunk per paragraph. The Chunking lesson does this properly.
+def chunk_document(doc):
+    return [
+        {"id": f"{doc['id']}#{i}", "title": doc["title"], "url": doc["url"], "text": text}
+        for i, text in enumerate(doc["text"].split("\n\n"))
+    ]
+
+
+# Step 3: embed. A TOY embedder that counts words. A real app calls an embedding model here.
+STOP_WORDS = {
+    "a", "an", "the", "is", "are", "to", "of", "and", "or", "in", "on", "for", "it", "i", "my",
+    "your", "you", "we", "can", "do", "does", "how", "what", "after", "be", "but", "most", "must", "once",
+}
+
+
+def embed(text):
+    counts = {}
+    for word in re.split(r"[^a-z0-9$]+", text.lower()):
+        if len(word) > 3 and word.endswith("s") and not word.endswith("ss"):
+            word = word[:-1]  # "refunds" -> "refund": a very rough stemmer
+        if word and word not in STOP_WORDS:
+            counts[word] = counts.get(word, 0) + 1
+    return counts
+
+
+# Step 4: store. Our "vector database" is a list of chunks, each with its vector.
+store = []
+for doc in documents:
+    for chunk in chunk_document(doc):
+        store.append({**chunk, "vector": embed(chunk["text"])})
+
+print(f"Indexed {len(store)} chunks from {len(documents)} documents")
+sample = store[3]
+print(sample["id"], "->", " ".join(f"{word}:{n}" for word, n in sample["vector"].items()))
+# Indexed 7 chunks from 4 documents
+# refunds#1 -> refund:2 go:1 back:1 original:1 payment:1 method:1 card:1 take:1 up:1 5:1 working:1 day:1 appear:1
+```
+
+Four documents became seven chunks. Each chunk carries an **id** like `refunds#1` (document id + chunk number), plus the title and link of its document. Stable ids like this make it easy to update or delete a chunk later, as [Vector Databases](../embeddings-search/vector-databases.mdx) explains.
+
+## Step 5: retrieve
+
+To answer a question, embed it the **same way** as the chunks, compare it with every chunk, and keep the best few. We compare with **cosine similarity**, from [Measuring Similarity](../embeddings-search/similarity.mdx). Two extra rules matter in practice:
+
+- **Keep the top k**, here 3. Too few and you miss the answer. Too many and the prompt fills with noise.
+- **Drop weak matches.** A chunk below a minimum score isn't worth sending. If nothing clears the bar, there's nothing to answer from, and that's useful to know.
+
+```js tab="JavaScript" tab-group="lang"
+// Step 5: retrieve. Score every chunk against the question, keep the best few.
+function cosine(a, b) {
+    let dot = 0;
+    for (const [word, count] of a) {
+        dot += count * (b.get(word) ?? 0);
+    }
+    if (dot === 0) {
+        return 0;
+    }
+    const length = (v) => Math.sqrt([...v.values()].reduce((sum, n) => sum + n * n, 0));
+    return dot / (length(a) * length(b));
+}
+
+function retrieve(question, k = 3, minScore = 0.1) {
+    const queryVector = embed(question);
+    return store
+        .map((chunk) => ({ ...chunk, score: cosine(queryVector, chunk.vector) }))
+        .filter((chunk) => chunk.score >= minScore) // too weak to be useful
+        .sort((a, b) => b.score - a.score)
+        .slice(0, k);
+}
+
+for (const hit of retrieve("How long does a card refund take after I return an item?")) {
+    console.log(hit.score.toFixed(2), hit.id, "|", hit.text);
+}
+// 0.38 returns#1 | To start a return, open your order and choose Return item. Sale items can be exchanged but not returned.
+// 0.38 refunds#1 | Refunds go back to your original payment method. Card refunds take up to 5 working days to appear.
+// 0.31 returns#0 | You can return most items within 30 days of delivery. Items must be unused and in their original packaging.
+```
+
+```python tab="Python" tab-group="lang"
+import math
+
+
+# Step 5: retrieve. Score every chunk against the question, keep the best few.
+def cosine(a, b):
+    dot = sum(count * b.get(word, 0) for word, count in a.items())
+    if dot == 0:
+        return 0
+
+    def length(v):
+        return math.sqrt(sum(n * n for n in v.values()))
+
+    return dot / (length(a) * length(b))
+
+
+def retrieve(question, k=3, min_score=0.1):
+    query_vector = embed(question)
+    scored = [{**chunk, "score": cosine(query_vector, chunk["vector"])} for chunk in store]
+    scored = [chunk for chunk in scored if chunk["score"] >= min_score]  # too weak to be useful
+    scored.sort(key=lambda chunk: chunk["score"], reverse=True)
+    return scored[:k]
+
+
+for hit in retrieve("How long does a card refund take after I return an item?"):
+    print(f"{hit['score']:.2f}", hit["id"], "|", hit["text"])
+# 0.38 returns#1 | To start a return, open your order and choose Return item. Sale items can be exchanged but not returned.
+# 0.38 refunds#1 | Refunds go back to your original payment method. Card refunds take up to 5 working days to appear.
+# 0.31 returns#0 | You can return most items within 30 days of delivery. Items must be unused and in their original packaging.
+```
+
+The chunk with the answer, `refunds#1`, made it into the top 3. But look at the tie for first place: "To start a return..." scores just as high, only because it shares the words "return" and "item". It doesn't answer the question at all. And `refunds#0`, about checking the return within 2 working days, didn't make the cut, because it uses "arrives" instead of "refund".
+
+That's the toy's word counting showing its limits, and it's exactly what real systems improve on: real embeddings match **meaning**, [hybrid search](../embeddings-search/hybrid-search.mdx) adds exact keywords, and a reranker re-orders the candidates ([Better Retrieval](./better-retrieval.mdx)). For now, the answer is in the top 3, and that's what the model needs.
+
+## Step 6: build the prompt
+
+The prompt is where retrieval meets generation. It has four parts, and each one has a job:
+
+| Part | Job |
+| --- | --- |
+| **Instructions**: "Use only the sources below" | Make the model answer from the passages, not from memory |
+| **Citation rule**: "Cite the sources you use, like [1]" | Let people check the answer, and let your code check it too |
+| **The way out**: "If the sources don't answer, say..." | Give the model an honest option, so it doesn't guess |
+| **Numbered sources, then the question** | The passages in clear tags, with the question last, after the material |
+
+Two things happen in code, not in the prompt:
+
+- **If retrieval found nothing**, don't call the model at all. Answer "I couldn't find this" yourself. It's cheaper, faster, and the model can't guess.
+- **After the model answers**, turn its `[1]`, `[2]` markers back into links. Ignore any number that doesn't match a real source: models occasionally cite `[4]` when there were only three.
+
+```js tab="JavaScript" tab-group="lang"
+// Step 6: build the prompt. Numbered sources, then the question at the end.
+const INSTRUCTIONS = [
+    "You answer questions from Acme Shop customers.",
+    "Use only the sources below. Cite the sources you use, like [1].",
+    `If the sources don't answer the question, say "I couldn't find this in our help center."`,
+].join("\n");
+
+function buildInput(question, chunks) {
+    const sources = chunks.map((chunk, i) => `[${i + 1}] ${chunk.title}: ${chunk.text}`).join("\n");
+    return `<sources>\n${sources}\n</sources>\n\nQuestion: ${question}`;
+}
+
+// Step 7: generate. A FAKE model, so this runs without an API key.
+// A real app sends INSTRUCTIONS and the input to an LLM here.
+function fakeModel(instructions, input) {
+    return "Card refunds take up to 5 working days to appear [2]. The money goes back to your original payment method [2].";
+}
+
+// Turn the [1], [3] markers back into links the user can click.
+function citedSources(answerText, chunks) {
+    const numbers = [...answerText.matchAll(/\[(\d+)\]/g)].map((match) => Number(match[1]));
+    const links = [];
+    for (const n of numbers) {
+        const chunk = chunks[n - 1]; // a made-up number like [9] finds nothing and is skipped
+        const link = chunk && `${chunk.title} (${chunk.url})`;
+        if (link && !links.includes(link)) {
+            links.push(link);
+        }
+    }
+    return links;
+}
+
+function answer(question) {
+    const chunks = retrieve(question);
+    if (chunks.length === 0) {
+        // Nothing relevant: don't let the model guess.
+        return { text: "I couldn't find this in our help center.", sources: [] };
+    }
+    const input = buildInput(question, chunks);
+    console.log(input);
+    console.log("---");
+    const text = fakeModel(INSTRUCTIONS, input);
+    return { text, sources: citedSources(text, chunks) };
+}
+
+const result = answer("How long does a card refund take after I return an item?");
+console.log(result.text);
+console.log("Sources:", result.sources.join(", "));
+
+const unknown = answer("Can I pay with crypto?");
+console.log(unknown.text, "| sources:", unknown.sources.length);
+// <sources>
+// [1] Returns policy: To start a return, open your order and choose Return item. Sale items can be exchanged but not returned.
+// [2] Refunds: Refunds go back to your original payment method. Card refunds take up to 5 working days to appear.
+// [3] Returns policy: You can return most items within 30 days of delivery. Items must be unused and in their original packaging.
+// </sources>
+//
+// Question: How long does a card refund take after I return an item?
+// ---
+// Card refunds take up to 5 working days to appear [2]. The money goes back to your original payment method [2].
+// Sources: Refunds (/help/refunds)
+// I couldn't find this in our help center. | sources: 0
+```
+
+```python tab="Python" tab-group="lang"
+import re
+
+# Step 6: build the prompt. Numbered sources, then the question at the end.
+INSTRUCTIONS = "\n".join([
+    "You answer questions from Acme Shop customers.",
+    "Use only the sources below. Cite the sources you use, like [1].",
+    "If the sources don't answer the question, say \"I couldn't find this in our help center.\"",
+])
+
+
+def build_input(question, chunks):
+    sources = "\n".join(f"[{i + 1}] {chunk['title']}: {chunk['text']}" for i, chunk in enumerate(chunks))
+    return f"<sources>\n{sources}\n</sources>\n\nQuestion: {question}"
+
+
+# Step 7: generate. A FAKE model, so this runs without an API key.
+# A real app sends INSTRUCTIONS and the input to an LLM here.
+def fake_model(instructions, input_text):
+    return "Card refunds take up to 5 working days to appear [2]. The money goes back to your original payment method [2]."
+
+
+# Turn the [1], [3] markers back into links the user can click.
+def cited_sources(answer_text, chunks):
+    links = []
+    for n in (int(match) for match in re.findall(r"\[(\d+)\]", answer_text)):
+        if 1 <= n <= len(chunks):  # a made-up number like [9] finds nothing and is skipped
+            chunk = chunks[n - 1]
+            link = f"{chunk['title']} ({chunk['url']})"
+            if link not in links:
+                links.append(link)
+    return links
+
+
+def answer(question):
+    chunks = retrieve(question)
+    if not chunks:
+        # Nothing relevant: don't let the model guess.
+        return {"text": "I couldn't find this in our help center.", "sources": []}
+    input_text = build_input(question, chunks)
+    print(input_text)
+    print("---")
+    text = fake_model(INSTRUCTIONS, input_text)
+    return {"text": text, "sources": cited_sources(text, chunks)}
+
+
+result = answer("How long does a card refund take after I return an item?")
+print(result["text"])
+print("Sources:", ", ".join(result["sources"]))
+
+unknown = answer("Can I pay with crypto?")
+print(unknown["text"], "| sources:", len(unknown["sources"]))
+# <sources>
+# [1] Returns policy: To start a return, open your order and choose Return item. Sale items can be exchanged but not returned.
+# [2] Refunds: Refunds go back to your original payment method. Card refunds take up to 5 working days to appear.
+# [3] Returns policy: You can return most items within 30 days of delivery. Items must be unused and in their original packaging.
+# </sources>
+#
+# Question: How long does a card refund take after I return an item?
+# ---
+# Card refunds take up to 5 working days to appear [2]. The money goes back to your original payment method [2].
+# Sources: Refunds (/help/refunds)
+# I couldn't find this in our help center. | sources: 0
+```
+
+To run the Python version on your computer, put the three Python blocks in one file, in order. On this page, the JavaScript **Run** button adds the earlier steps for you.
+
+Look at the two answers:
+
+- The refund question got an answer built from chunk `[2]`, and the code turned `[2]` into a link: **Refunds (/help/refunds)**. The model was given three chunks but only used one. That's normal, and it's why you show only the **cited** sources, not everything retrieved.
+- "Can I pay with crypto?" matched nothing above the minimum score, so the model was **never called**. The honest "I couldn't find this" came from your code.
+
+The [Build a Tiny RAG](../../ai-interviews/coding-rounds/tiny-rag.mdx) coding round asks for a smaller version of this in about 30 minutes. It's good practice once this lesson makes sense.
+
+## The real version
+
+Now swap the toy parts for real ones. Only two things change:
+
+- **Step 3, embed**, calls an embedding model (`client.embeddings.create`), as in [Embeddings in Depth](../embeddings-search/embeddings.mdx).
+- **Step 7, generate**, calls an LLM through the Responses API (`client.responses.create`), as in [Your First API Call](../llm-apis/first-api-call.mdx).
+
+Everything else, the chunking, the store, the scoring, the prompt, stays the same. Save the four help articles from the toy as `docs.json`, set `OPENAI_API_KEY`, `OPENAI_MODEL` and `OPENAI_EMBEDDING_MODEL`, and run:
+
+```js tab="JavaScript" tab-group="lang" noRun
+import { readFile } from "node:fs/promises";
+import OpenAI from "openai";
+
+const client = new OpenAI(); // reads OPENAI_API_KEY (and OPENAI_BASE_URL, if set)
+const model = process.env.OPENAI_MODEL;
+const embeddingModel = process.env.OPENAI_EMBEDDING_MODEL; // for example "text-embedding-3-small"
+
+// 1. Load: the four help articles from the toy, saved in a file.
+const documents = JSON.parse(await readFile("docs.json", "utf8"));
+
+// 2. Chunk: one chunk per paragraph, as before.
+const chunks = documents.flatMap((doc) =>
+    doc.text.split("\n\n").map((text, i) => ({ id: `${doc.id}#${i}`, title: doc.title, url: doc.url, text })),
+);
+
+// 3. Embed: all chunks in one request. The title goes in too, so each chunk says what it's about.
+async function embed(texts) {
+    const response = await client.embeddings.create({ model: embeddingModel, input: texts });
+    return response.data.map((item) => item.embedding);
+}
+const vectors = await embed(chunks.map((chunk) => `${chunk.title}: ${chunk.text}`));
+
+// 4. Store: in memory here. pgvector or a vector database in a real app.
+const store = chunks.map((chunk, i) => ({ ...chunk, vector: vectors[i] }));
+
+// 5. Retrieve. The vectors have length 1, so the dot product is the cosine similarity.
+const dot = (a, b) => a.reduce((sum, x, i) => sum + x * b[i], 0);
+
+async function retrieve(question, k = 3, minScore = 0.3) {
+    // minScore depends on the embedding model: pick it by testing on your own questions.
+    const [queryVector] = await embed([question]);
+    return store
+        .map((chunk) => ({ ...chunk, score: dot(queryVector, chunk.vector) }))
+        .filter((chunk) => chunk.score >= minScore)
+        .sort((a, b) => b.score - a.score)
+        .slice(0, k);
+}
+
+// 6 and 7. Build the prompt, and generate the answer.
+const INSTRUCTIONS = [
+    "You answer questions from Acme Shop customers.",
+    "Use only the sources below. Cite the sources you use, like [1].",
+    `If the sources don't answer the question, say "I couldn't find this in our help center."`,
+].join("\n");
+
+async function answer(question) {
+    const hits = await retrieve(question);
+    if (hits.length === 0) {
+        return { text: "I couldn't find this in our help center.", hits };
+    }
+    const sources = hits.map((hit, i) => `[${i + 1}] ${hit.title}: ${hit.text}`).join("\n");
+    const response = await client.responses.create({
+        model,
+        instructions: INSTRUCTIONS,
+        input: `<sources>\n${sources}\n</sources>\n\nQuestion: ${question}`,
+    });
+    return { text: response.output_text, hits };
+}
+
+const result = await answer("How long does a card refund take after I return an item?");
+console.log(result.text);
+result.hits.forEach((hit, i) => console.log(`[${i + 1}] ${hit.title} (${hit.url}) score ${hit.score.toFixed(2)}`));
+// Example output (yours will differ):
+// Card refunds take up to 5 working days to appear [1]. Before that, we check your return within 2 working days [2].
+// [1] Refunds (/help/refunds) score 0.62
+// [2] Refunds (/help/refunds) score 0.55
+// [3] Returns policy (/help/returns) score 0.41
+```
+
+```python tab="Python" tab-group="lang"
+import json
+import os
+
+from openai import OpenAI
+
+client = OpenAI()  # reads OPENAI_API_KEY (and OPENAI_BASE_URL, if set)
+model = os.environ["OPENAI_MODEL"]
+embedding_model = os.environ["OPENAI_EMBEDDING_MODEL"]  # for example "text-embedding-3-small"
+
+# 1. Load: the four help articles from the toy, saved in a file.
+with open("docs.json", encoding="utf-8") as file:
+    documents = json.load(file)
+
+# 2. Chunk: one chunk per paragraph, as before.
+chunks = [
+    {"id": f"{doc['id']}#{i}", "title": doc["title"], "url": doc["url"], "text": text}
+    for doc in documents
+    for i, text in enumerate(doc["text"].split("\n\n"))
+]
+
+
+# 3. Embed: all chunks in one request. The title goes in too, so each chunk says what it's about.
+def embed(texts):
+    response = client.embeddings.create(model=embedding_model, input=texts)
+    return [item.embedding for item in response.data]
+
+
+vectors = embed([f"{chunk['title']}: {chunk['text']}" for chunk in chunks])
+
+# 4. Store: in memory here. pgvector or a vector database in a real app.
+store = [{**chunk, "vector": vector} for chunk, vector in zip(chunks, vectors)]
+
+
+# 5. Retrieve. The vectors have length 1, so the dot product is the cosine similarity.
+def dot(a, b):
+    return sum(x * y for x, y in zip(a, b))
+
+
+def retrieve(question, k=3, min_score=0.3):
+    # min_score depends on the embedding model: pick it by testing on your own questions.
+    [query_vector] = embed([question])
+    scored = [{**chunk, "score": dot(query_vector, chunk["vector"])} for chunk in store]
+    scored = [chunk for chunk in scored if chunk["score"] >= min_score]
+    scored.sort(key=lambda chunk: chunk["score"], reverse=True)
+    return scored[:k]
+
+
+# 6 and 7. Build the prompt, and generate the answer.
+INSTRUCTIONS = "\n".join([
+    "You answer questions from Acme Shop customers.",
+    "Use only the sources below. Cite the sources you use, like [1].",
+    "If the sources don't answer the question, say \"I couldn't find this in our help center.\"",
+])
+
+
+def answer(question):
+    hits = retrieve(question)
+    if not hits:
+        return {"text": "I couldn't find this in our help center.", "hits": hits}
+    sources = "\n".join(f"[{i + 1}] {hit['title']}: {hit['text']}" for i, hit in enumerate(hits))
+    response = client.responses.create(
+        model=model,
+        instructions=INSTRUCTIONS,
+        input=f"<sources>\n{sources}\n</sources>\n\nQuestion: {question}",
+    )
+    return {"text": response.output_text, "hits": hits}
+
+
+result = answer("How long does a card refund take after I return an item?")
+print(result["text"])
+for i, hit in enumerate(result["hits"]):
+    print(f"[{i + 1}] {hit['title']} ({hit['url']}) score {hit['score']:.2f}")
+# Example output (yours will differ):
+# Card refunds take up to 5 working days to appear [1]. Before that, we check your return within 2 working days [2].
+# [1] Refunds (/help/refunds) score 0.62
+# [2] Refunds (/help/refunds) score 0.55
+# [3] Returns policy (/help/returns) score 0.41
+```
+
+What's different from the toy, and why:
+
+- **Real embeddings find meaning.** "after I return an item" now matches "Once your return arrives, we check it within 2 working days", even though the words differ. That's the chunk the toy missed.
+- **The title is embedded with the chunk.** "Refunds: Card refunds take up to 5 working days" carries more meaning than the bare sentence. [Chunking](./chunking.mdx#adding-context-to-each-chunk) explains why this helps.
+- **The minimum score changes.** Real similarity scores live on a different scale for every embedding model, so `minScore` is a number you pick by testing, not a universal constant ([Measuring Similarity](../embeddings-search/similarity.mdx) shows why).
+- **Embed in batches.** All seven chunks go in one request. For thousands, batch them, as in [Embeddings in Depth](../embeddings-search/embeddings.mdx#embedding-many-texts-batching).
+- **Embed the documents once, not on every run.** Here we embed at start-up to keep the example short. A real app embeds when documents change, and stores the vectors.
+
+### Swapping the list for pgvector
+
+The in-memory list is fine for a few thousand chunks. Beyond that, or when you need the index to survive a restart, store the chunks in a vector database. With pgvector, steps 4 and 5 become an `INSERT` when indexing and this query when answering, where `$1` is the question's vector:
+
+```sql
+SELECT id, content, 1 - (embedding <=> $1) AS similarity
+FROM chunks
+ORDER BY embedding <=> $1
+LIMIT 3;
+```
+
+The rest of the pipeline doesn't change. [Vector Databases](../embeddings-search/vector-databases.mdx#pgvector-step-by-step) has the full table, index, upsert and delete.
+
+## What this pipeline leaves out
+
+This is a **basic** pipeline. It works, and it's the right place to start, but every production RAG system adds more. Each gap has its own lesson:
+
+| What's missing | Why it matters | Where |
+| --- | --- | --- |
+| Smarter chunking | Paragraphs can be too long, too short, or cut in the wrong place | [Chunking](./chunking.mdx) |
+| Hybrid search | Embeddings miss exact terms like order numbers and error codes | [Keyword, Semantic and Hybrid Search](../embeddings-search/hybrid-search.mdx) |
+| Reranking and query rewriting | The best chunk isn't always ranked first | [Better Retrieval](./better-retrieval.mdx) |
+| Checking citations | The model can cite a source that doesn't support its claim | [Citations and Grounding](./citations.mdx) |
+| Permissions | Users must only retrieve documents they may see | [Design a Document Q&A App](../../ai-interviews/system-design/rag-chatbot.mdx) |
+| Keeping the index fresh | Edited and deleted documents must be re-indexed | [Vector Databases](../embeddings-search/vector-databases.mdx) |
+| Measuring quality | Without an eval set, you can't tell if a change helped | [Evaluating RAG and Agents](../evals/rag-agent-evals.mdx) |
+
+The full system, with all of these, is the [Chat with Your Docs](../build-it/chat-with-your-docs.mdx) project.
+
+## In the interview
+
+"Walk me through an end-to-end RAG pipeline" is a classic. Say the two halves, indexing and answering, then name the steps in order. The crisp answer is in [RAG](../../ai-interviews/questions/rag.mdx#how-does-an-end-to-end-rag-pipeline-work), the version with a diagram is [Common Interview Questions #3](../../ai-interviews/common-questions.mdx#q3), and the company-docs design is [Common Interview Questions #4](../../ai-interviews/common-questions.mdx#q4). For a coding round, practice [Build a Tiny RAG](../../ai-interviews/coding-rounds/tiny-rag.mdx).
+
+<Callout title="Remember this" type="success">
+  - Seven steps: **load, chunk, embed, store** (indexing, ahead of time), then **retrieve, build the prompt, generate** (answering, per question).
+  - Keep **metadata** from the start: id, title, link. Give every chunk a **stable id** like `doc#3`.
+  - Embed the question with the **same model** as the chunks. Keep the **top k**, and **drop weak matches**.
+  - The prompt: **use only these sources**, **cite like [1]**, a **way out** ("I couldn't find this"), numbered sources in tags, the **question last**.
+  - In code: if nothing was retrieved, **don't call the model**. Turn citations into links, and **ignore made-up numbers**.
+  - The real version only swaps two parts: **embedding model** and **LLM**. Everything else is plain code you control.
+</Callout>

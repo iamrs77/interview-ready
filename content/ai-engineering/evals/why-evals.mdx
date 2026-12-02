@@ -2,10 +2,312 @@
 title: "Why Evals Matter"
 description: "Why \"it looked fine when I tried it\" is not enough."
 icon: CircleQuestionMark
-planned: true
 ---
 
-- Trying a few prompts by hand does not scale
-- Changes that silently break things
-- Testing answers that change every run
-- Eval-driven development
+You change one line in your prompt. You try three questions, the answers look great, and you ship. The next morning, a customer has a screenshot of your bot promising something your company doesn't offer. Nothing crashed, and no test failed, because there were no tests. With normal code, tests catch this kind of thing. With LLMs, the outputs change from run to run, and "correct" is often a matter of judgment, so normal tests aren't enough on their own. **Evals** fill that gap. This lesson explains why "try it and see" fails, and the habit that replaces it.
+
+## What an eval is
+
+An **eval**, short for evaluation, is a test for an AI feature. It has three parts:
+
+1. A set of **inputs**, like real questions users ask. This is the **eval set**.
+2. A way to **score** each output: a check in code, a person, or another model acting as a judge.
+3. A **number** at the end, like "92 of 100 cases passed".
+
+It's the AI version of a test suite. But it differs from unit tests in important ways:
+
+| | Unit test | Eval |
+| --- | --- | --- |
+| The output | The same every run | Can change every run |
+| "Correct" means | Equal to the expected value | Contains the right facts, follows a rubric, or a grader says "pass" |
+| The result | Pass or fail | A score: a pass rate across many cases |
+| One failing case | A bug to fix now | Maybe a bug. Look at the pattern across cases |
+
+You still need normal unit tests for the code around the model: parsing, tools, the database. Evals cover the part unit tests can't: **is the model's output good?**
+
+## Trying a few prompts by hand doesn't scale
+
+Everyone starts with a **vibe check**: type a few questions, read the answers, and decide it "looks good". That's fine for the first hour of building. As a way to decide whether to ship, it fails for five reasons:
+
+- **You test what you remember.** Usually the questions you just fixed, which are exactly the ones most likely to pass.
+- **One try is one sample.** The model might answer well 3 times out of 5. Your one try can't tell you that.
+- **You judge loosely.** At 6 p.m., "close enough" starts to look fine.
+- **You can't compare fairly.** Was version 2 better than version 1, or did you just ask easier questions?
+- **It doesn't repeat.** Nobody re-types 50 questions after every small change.
+
+Real users ask hundreds of kinds of questions, in their own words, with typos. Four questions tried once is 4 samples. An eval set of 100 cases, each run 5 times, is 500 samples, scored the same way every time.
+
+This is the same trap as [overfitting](../ml-basics/overfitting.mdx#1-a-prompt-tuned-on-5-examples): a prompt tuned until 5 favorite examples look perfect can break on the next 50.
+
+## Changes that silently break things
+
+Here's a story that happens all the time.
+
+A support bot's answers felt cold, so the team added one line to the prompt: **"Be warm and helpful."** They tried their usual question, "How long do refunds take?", and got "Happy to help! Refunds take 5-7 business days." Perfect. They shipped it.
+
+A week later, two problems showed up. The bot had become so eager to help that it started **guessing**: asked about a country the company doesn't ship to, it said "Yes, we ship everywhere!" And its answers got **longer**, so they spilled out of the small chat window. Nobody tested for either one, because nobody thought a friendlier tone could cause them.
+
+That's the nature of prompts: **one prompt controls every answer**, so a change aimed at one behavior moves others. The same happens when you upgrade the model, change the temperature, change retrieval, or add a tool.
+
+Here's the story as an eval. It runs 4 cases, each 5 times, against both prompt versions. The pretend model stands in for a real one, so the code runs without an API key:
+
+```js tab="JavaScript" tab-group="lang"
+// The eval set: each case has an input and checks every good answer must pass.
+const contains = (text) => (answer) => answer.includes(text);
+const admitsNotKnowing = (answer) => /don't know|don't have|not sure/i.test(answer);
+const maxWords = (n) => (answer) => answer.split(" ").length <= n;
+
+const cases = [
+    { name: "refund time", input: "How long do refunds take?", checks: [contains("5-7")] },
+    { name: "unknown question", input: "Do you ship to Mars?", checks: [admitsNotKnowing] },
+    { name: "order id", input: "Where is order A-1042?", checks: [contains("A-1042")] },
+    { name: "short answer", input: "Can I pay with PayPal?", checks: [contains("PayPal"), maxWords(15)] },
+];
+
+// A pretend model with two prompt versions. `run` (0 to 4) stands in for randomness:
+// the same input can come out differently each time.
+// v2 added "Be warm and helpful" to the prompt, because people said answers felt cold.
+function fakeModel(version, input, run) {
+    const warm = version === "v2" ? "Happy to help! " : "";
+    if (input.includes("refunds")) {
+        return warm + "Refunds take 5-7 business days.";
+    }
+    if (input.includes("Mars")) {
+        if (version === "v2" && run !== 0) {
+            return warm + "Yes, we ship everywhere!"; // trying so hard to help that it guesses
+        }
+        return "Sorry, I don't know whether we ship there.";
+    }
+    if (input.includes("A-1042")) {
+        if (version === "v1" && run === 3) {
+            return "Your order is on its way."; // forgot the order ID once
+        }
+        return warm + "Order A-1042 is on its way.";
+    }
+    if (input.includes("PayPal")) {
+        const extra = version === "v2" && run % 2 === 0
+            ? " We also accept cards, gift cards and bank transfers, so pick whatever suits you."
+            : "";
+        return warm + "Yes, you can pay with PayPal." + extra;
+    }
+}
+
+// Run one case 5 times and count the runs where every check passed.
+function passes(version, testCase, runs = 5) {
+    let passed = 0;
+    for (let run = 0; run < runs; run++) {
+        const answer = fakeModel(version, testCase.input, run);
+        if (testCase.checks.every((check) => check(answer))) {
+            passed++;
+        }
+    }
+    return passed;
+}
+
+console.log("case               v1    v2");
+let total1 = 0;
+let total2 = 0;
+for (const testCase of cases) {
+    const a = passes("v1", testCase);
+    const b = passes("v2", testCase);
+    total1 += a;
+    total2 += b;
+    const note = b < a ? "  <- worse" : b > a ? "  <- better" : "";
+    console.log(`${testCase.name.padEnd(18)} ${a}/5   ${b}/5${note}`);
+}
+console.log(`${"total".padEnd(18)} ${total1}/20 ${total2}/20`);
+// case               v1    v2
+// refund time        5/5   5/5
+// unknown question   5/5   1/5  <- worse
+// order id           4/5   5/5  <- better
+// short answer       5/5   2/5  <- worse
+// total              19/20 13/20
+```
+
+```python tab="Python" tab-group="lang"
+import re
+
+
+# The eval set: each case has an input and checks every good answer must pass.
+def contains(text):
+    return lambda answer: text in answer
+
+
+def admits_not_knowing(answer):
+    return re.search(r"don't know|don't have|not sure", answer, re.IGNORECASE) is not None
+
+
+def max_words(n):
+    return lambda answer: len(answer.split(" ")) <= n
+
+
+cases = [
+    {"name": "refund time", "input": "How long do refunds take?", "checks": [contains("5-7")]},
+    {"name": "unknown question", "input": "Do you ship to Mars?", "checks": [admits_not_knowing]},
+    {"name": "order id", "input": "Where is order A-1042?", "checks": [contains("A-1042")]},
+    {"name": "short answer", "input": "Can I pay with PayPal?", "checks": [contains("PayPal"), max_words(15)]},
+]
+
+
+# A pretend model with two prompt versions. `run` (0 to 4) stands in for randomness:
+# the same input can come out differently each time.
+# v2 added "Be warm and helpful" to the prompt, because people said answers felt cold.
+def fake_model(version, text, run):
+    warm = "Happy to help! " if version == "v2" else ""
+    if "refunds" in text:
+        return warm + "Refunds take 5-7 business days."
+    if "Mars" in text:
+        if version == "v2" and run != 0:
+            return warm + "Yes, we ship everywhere!"  # trying so hard to help that it guesses
+        return "Sorry, I don't know whether we ship there."
+    if "A-1042" in text:
+        if version == "v1" and run == 3:
+            return "Your order is on its way."  # forgot the order ID once
+        return warm + "Order A-1042 is on its way."
+    if "PayPal" in text:
+        extra = ""
+        if version == "v2" and run % 2 == 0:
+            extra = " We also accept cards, gift cards and bank transfers, so pick whatever suits you."
+        return warm + "Yes, you can pay with PayPal." + extra
+
+
+# Run one case 5 times and count the runs where every check passed.
+def passes(version, case, runs=5):
+    passed = 0
+    for run in range(runs):
+        answer = fake_model(version, case["input"], run)
+        if all(check(answer) for check in case["checks"]):
+            passed += 1
+    return passed
+
+
+print("case               v1    v2")
+total1 = 0
+total2 = 0
+for case in cases:
+    a = passes("v1", case)
+    b = passes("v2", case)
+    total1 += a
+    total2 += b
+    note = "  <- worse" if b < a else "  <- better" if b > a else ""
+    print(f"{case['name'].ljust(18)} {a}/5   {b}/5{note}")
+print(f"{'total'.ljust(18)} {total1}/20 {total2}/20")
+# case               v1    v2
+# refund time        5/5   5/5
+# unknown question   5/5   1/5  <- worse
+# order id           4/5   5/5  <- better
+# short answer       5/5   2/5  <- worse
+# total              19/20 13/20
+```
+
+Read the report the way a team would:
+
+- **The question the team tried by hand passes in both versions.** A vibe check would ship v2.
+- **v2 really did fix something:** the order ID now shows up every time.
+- **But it broke two other cases**, and the total dropped from 19 to 13 out of 20. Now you know exactly where to look, before any customer does.
+
+The fix might be to keep the warm line and add "If you're not sure, say so" and a word limit, then run the eval again. That's the whole idea: **every change gets measured, on every case, every time.**
+
+## Testing answers that change every run
+
+A unit test compares the output with one exact value. That doesn't work when the wording changes every run: "Refunds take 5-7 days" and "You'll get your money back in 5 to 7 days" are both right. So evals check other things:
+
+- **Properties** that every good answer has, checked in code: contains the order ID, valid JSON, under 100 words, says "I don't know" when it should.
+- **Rubrics** for meaning: a list of what a good answer must do, graded by a person or by another model. See [Grading](./grading.mdx).
+- **Pass rates** instead of single results: run each case several times, about 5, and count how many runs pass.
+
+A case that passes 3 runs out of 5 isn't "mostly fine". It means about 40% of real users get the bad answer. Track these **flaky cases** like bugs.
+
+Setting the temperature to 0 helps for tasks that need consistency, but it doesn't make the output identical every time. See [Temperature and Sampling](../how-llms-work/sampling-and-temperature.mdx#why-the-output-can-still-vary-at-temperature-0). So the suite as a whole gets a threshold instead, like "at least 95% of runs must pass".
+
+## The kinds of evals
+
+Evals are sorted in three ways. You'll hear all of these words.
+
+**By who grades:**
+
+| Grader | Example | Covered in |
+| --- | --- | --- |
+| **Code** | "Does the answer contain the order ID?" | [Grading](./grading.mdx#checks-in-code) |
+| **An LLM judge** | "Is this answer correct compared with the reference?" | [Grading](./grading.mdx#an-llm-as-the-judge) |
+| **People** | A support expert reads 100 answers | [Grading](./grading.mdx#human-review) |
+
+**By when they run:**
+
+| | Offline evals | Online evals |
+| --- | --- | --- |
+| When | Before shipping, on your eval set | After shipping, on real traffic |
+| Data | Fixed test cases | Real conversations, user feedback |
+| Catches | Breaks you can predict | Problems you never thought to test |
+
+You need both. Offline evals stop known problems from shipping. Online evals find the unknown ones, and each one becomes a new offline case. See [Evals in CI and Production](./evals-in-ci.mdx).
+
+**By purpose:**
+
+- **Capability evals** ask: "Can it do this new thing yet?" They start with a low pass rate, and you work to push it up, like a feature under construction.
+- **Regression evals** ask: "Does it still do everything it did before?" They should pass close to 100%, and any drop blocks a release.
+
+When a capability eval gets reliably high, it moves into the regression suite.
+
+You can also evaluate **pieces** of a system separately. In a RAG app, test retrieval on its own ("did the right document come back?") and the final answer on its own. When a score drops, you know which part broke. See [Evaluating RAG and Agents](./rag-agent-evals.mdx).
+
+## Eval-driven development
+
+**Eval-driven development** means building with evals from the start, the way test-driven development builds with tests. OpenAI's and Anthropic's own guides both recommend it. The loop looks like this:
+
+```mermaid
+flowchart LR
+  Define["Define what<br/>good looks like"]:::client --> Cases["Write eval cases"]:::service --> Baseline["Measure the<br/>current version"]:::service --> Change["Change one thing"]:::service --> Measure["Measure again"]:::service
+  Measure -->|"better, nothing broke"| Keep["Keep it"]:::storage
+  Measure -->|"worse, or a category broke"| Change
+  Keep -->|"new failures from users"| Cases
+```
+
+1. **Define what good looks like**, in words you can check: "answers refund questions with the right number of days", not "is helpful".
+2. **Write cases** before, or while, building the feature.
+3. **Measure** the current version, to get a baseline.
+4. **Change one thing**: the prompt, the model, the retrieval, a setting. One at a time, so you know what caused the difference.
+5. **Measure again.** Keep the change only if the score went up and **no category got worse**.
+6. **Grow the set.** Every failure you find, in testing or from users, becomes a new case.
+
+### Look at the failures, not just the score
+
+A score tells you **that** something is wrong. Reading the failing answers tells you **what**. A good habit is **error analysis**: read 20 to 50 failures, write one line about what went wrong in each, then group them:
+
+| What went wrong | Failures |
+| --- | --- |
+| Guessed instead of saying "I don't know" | 14 |
+| Used an old refund policy | 9 |
+| Too long for the chat window | 6 |
+| Wrong tone | 2 |
+
+Now you know what to fix first. Often the biggest group isn't a prompt problem at all: "used an old refund policy" is a [retrieval](../rag/rag-failures.mdx) problem.
+
+### Start small
+
+Twenty good cases on the first day beat 500 cases "someday". Aim for 50 to 100 soon after, and keep adding. [Building an Eval Set](./eval-sets.mdx) shows how.
+
+## What evals cost
+
+Evals aren't free. Each run calls the model for every case, several times, and an LLM judge doubles that:
+
+> 100 cases × 5 runs × 2 calls (the answer + the judge) = **1,000 model calls** per eval run.
+
+With a small, cheap model that's usually a small bill, and it's far cheaper than a wrong answer reaching thousands of customers. To keep it manageable:
+
+- Run a small **smoke set**, the 20 most important cases, on every commit.
+- Run the **full set** on every prompt, model or retrieval change, and before each release.
+- Cache the answers of a version you've already scored, so you only pay for what changed.
+
+## In the interview
+
+"How do you know your AI feature works?" is the question behind every AI interview question. Answer with evals: an eval set of real cases, automatic scoring with code checks and a judge, pass rates over several runs, and a run on every change. See [How do you evaluate LLM responses?](../../ai-interviews/questions/evals.mdx#how-do-you-evaluate-llm-responses), [How do you test outputs that change every run?](../../ai-interviews/questions/evals.mdx#how-do-you-test-outputs-that-change-every-run) and [Common Interview Questions #11](../../ai-interviews/common-questions.mdx#q11).
+
+<Callout title="Remember this" type="success">
+  - An **eval** = a set of inputs + a way to score each output + a number at the end. It's the test suite for the model's output.
+  - **Vibe checks don't scale:** you test what you remember, once, judged loosely. Real users ask hundreds of kinds of questions.
+  - **One prompt controls every answer**, so a fix for one case can silently break others. Measure every change on **every** case.
+  - Outputs change every run, so check **properties**, grade meaning with a **rubric**, and track **pass rates** over about 5 runs.
+  - Kinds: graded by **code, an LLM judge or people**; **offline** (before shipping) and **online** (real traffic); **capability** (can it do this yet?) and **regression** (does it still work?).
+  - **Eval-driven development:** define good → write cases → measure → change one thing → measure again. Read the failures, and turn every new one into a case.
+</Callout>

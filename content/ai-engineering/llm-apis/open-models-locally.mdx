@@ -2,9 +2,243 @@
 title: "Running Models on Your Own Machine"
 description: "Run an open model on your laptop."
 icon: Laptop
-planned: true
 ---
 
-- Ollama in five minutes
-- Quantization in one paragraph
-- When running locally makes sense
+An open-weight model is just a file of numbers, as the [What Is an LLM?](../how-llms-work/what-is-an-llm.mdx#open-weight-and-closed-models) lesson showed. So you can download one and run it yourself. With a free tool, a normal laptop can run a small model in a few minutes: no API key, no bill per token, and nothing you type leaves your machine. This lesson gets one running, points the same OpenAI SDK code from the earlier lessons at it, explains **quantization** (the trick that makes models small enough to fit), shows what hardware runs what, and helps you decide when running locally is a good idea, and when it isn't.
+
+## Why run a model locally?
+
+| Reason | What it gives you |
+| --- | --- |
+| **Privacy** | Your data never leaves your machine or your servers. Some companies and laws require this |
+| **Offline** | It works on a plane, or on a factory floor with no internet |
+| **Cost at volume** | You pay for hardware, not per token. At very high volume, that can be cheaper |
+| **Learning and experiments** | Try dozens of models and prompts without a bill, and break things freely |
+| **Control** | The model never changes or gets retired under you, and you can fine-tune it |
+
+The catch, in one line: local models are usually **smaller and less capable** than the best API models, and running them well is **your job**. The last section weighs this properly.
+
+## Ollama in five minutes
+
+**Ollama** is a free app that downloads open models and runs them. It also starts a small **local server** that speaks the OpenAI API format, so your code can talk to it the same way it talks to OpenAI.
+
+1. Install it from [ollama.com](https://ollama.com). There are versions for macOS, Windows and Linux.
+2. Download a model and try it in the terminal:
+
+```bash
+ollama pull llama3.2      # download a small model: about 3 billion parameters, about 2 GB
+ollama run llama3.2 "Explain what a token is in one sentence."
+ollama list               # the models you have downloaded, and their sizes
+ollama ps                 # the models loaded right now, and how much memory they use
+```
+
+`llama3.2` is just one small, popular choice. Any model from the Ollama library works the same way: swap in its name.
+
+The server listens at `http://localhost:11434` while Ollama is running. **localhost** means "this computer", and 11434 is the port Ollama uses.
+
+## Use it from your code with the OpenAI SDK
+
+Ollama offers an **OpenAI-compatible** endpoint at `http://localhost:11434/v1`. It supports the Responses API, from Ollama version 0.13.3 onwards. So the code from [Your First API Call](./first-api-call.mdx) works unchanged. You only point it somewhere else, with three environment variables:
+
+```bash tab="macOS / Linux" tab-group="shell"
+export OPENAI_BASE_URL="http://localhost:11434/v1"
+export OPENAI_API_KEY="ollama"   # the SDK needs a key, but Ollama ignores it
+export OPENAI_MODEL="llama3.2"
+```
+
+```powershell tab="Windows" tab-group="shell"
+$env:OPENAI_BASE_URL = "http://localhost:11434/v1"
+$env:OPENAI_API_KEY = "ollama"   # the SDK needs a key, but Ollama ignores it
+$env:OPENAI_MODEL = "llama3.2"
+```
+
+Then run the usual code:
+
+```js tab="JavaScript" tab-group="lang" noRun
+import OpenAI from "openai";
+
+const client = new OpenAI(); // OPENAI_BASE_URL now points at Ollama on your machine
+
+const response = await client.responses.create({
+    model: process.env.OPENAI_MODEL,
+    input: "Explain what a token is in one sentence.",
+});
+console.log(response.output_text);
+// Example output (yours will differ):
+// A token is a small chunk of text, like a word or part of a word, that a language model reads and writes.
+```
+
+```python tab="Python" tab-group="lang"
+import os
+from openai import OpenAI
+
+client = OpenAI()  # OPENAI_BASE_URL now points at Ollama on your machine
+
+response = client.responses.create(
+    model=os.environ["OPENAI_MODEL"],
+    input="Explain what a token is in one sentence.",
+)
+print(response.output_text)
+# Example output (yours will differ):
+# A token is a small chunk of text, like a word or part of a word, that a language model reads and writes.
+```
+
+```mermaid
+flowchart LR
+  App["Your code"]:::client --> SDK["OpenAI SDK"]:::service
+  SDK -->|"OPENAI_BASE_URL not set"| Cloud["OpenAI's servers"]:::external
+  SDK -->|"OPENAI_BASE_URL = localhost:11434/v1"| Local["Ollama on<br/>your machine"]:::service
+```
+
+This is why the lessons read the model name and the address from the environment. The same program can run against a cloud model in production and a local model on your laptop, with no code change.
+
+If you'd rather keep both clients in one program, set the address in code instead:
+
+```js tab="JavaScript" tab-group="lang" noRun
+import OpenAI from "openai";
+
+const local = new OpenAI({
+    baseURL: "http://localhost:11434/v1",
+    apiKey: "ollama", // the SDK needs a key, but Ollama ignores it
+});
+```
+
+```python tab="Python" tab-group="lang"
+from openai import OpenAI
+
+local = OpenAI(
+    base_url="http://localhost:11434/v1",
+    api_key="ollama",  # the SDK needs a key, but Ollama ignores it
+)
+```
+
+Three things to know about Ollama's endpoint:
+
+- **It doesn't remember conversations.** OpenAI's servers can store a conversation for you. Ollama's endpoint doesn't, so your code sends the whole history each time. That's good practice anyway: see [Conversations and Memory](./conversations.mdx).
+- **The context window starts small.** To save memory, Ollama uses a short context window by default on typical machines, about 4,000 tokens, far less than many models support. Long documents get cut off quietly. Raise it with the `OLLAMA_CONTEXT_LENGTH` environment variable, and remember that a longer window uses more memory.
+- **Older versions only speak Chat Completions**, the older OpenAI format shown in [Your First API Call](./first-api-call.mdx). If the Responses example fails, update Ollama.
+
+## Quantization in one paragraph
+
+A model's numbers are normally stored in 16 bits, which is 2 bytes each. That's where the pilot lesson's rule came from: **size ≈ parameters × 2 bytes**. **Quantization** stores each number in fewer bits, like 8 or 4, by rounding it to a coarser scale. It's like saving a photo as a smaller JPEG: the file shrinks a lot, and you lose a little detail. At 8 bits, models are very close to the original. At 4 bits, the usual choice for running locally, they lose a little quality, more on tricky maths and code, and more for very small models. Most downloads in Ollama are already 4-bit.
+
+The size math is simple: **parameters × bits ÷ 8 = bytes**.
+
+| Model size | 16-bit | 8-bit | 4-bit |
+| --- | --- | --- | --- |
+| 3 billion parameters | 6 GB | 3 GB | 1.5 GB |
+| 8 billion | 16 GB | 8 GB | 4 GB |
+| 70 billion | 140 GB | 70 GB | 35 GB |
+
+Real 4-bit files are a bit bigger than the table, because some parts of the model are kept at higher precision. An 8-billion-parameter model at 4-bit is about 5 GB on disk. You'll see names like `Q4_K_M` and `Q8_0` on model files. The number after the Q is roughly the bits per number. Files in the **GGUF** format are what Ollama and similar tools load.
+
+## What hardware runs which size
+
+To run, the whole model has to fit in memory, plus room for the [KV cache](../how-llms-work/attention-and-transformers.mdx#why-the-cost-grows-with-the-square-of-the-length) of your context and for the app itself. A rough rule: **the file size plus 1 to 2 GB**, and more for long contexts.
+
+| Your machine | Comfortable model sizes, at 4-bit |
+| --- | --- |
+| Laptop with 8 GB of memory | About 1 to 3 billion parameters |
+| Laptop with 16 GB, including Apple Silicon Macs | Up to about 8 billion |
+| A GPU with 24 GB of memory, or a Mac with 32 to 64 GB | Up to about 30 billion |
+| Several data-center GPUs, or a Mac with 128 GB | About 70 billion |
+
+Where the model runs matters as much as whether it fits:
+
+- **GPU memory**, or the shared memory of an Apple Silicon Mac, gives comfortable speed: words appear about as fast as you read.
+- **CPU only** works for small models, but slowly.
+- If a model **doesn't quite fit** in GPU memory, part of it runs on the CPU, and it slows down a lot. A smaller model or a smaller quantization is usually better.
+
+## LM Studio and vLLM
+
+Ollama isn't the only option. Two others you'll hear about:
+
+| Tool | Best for | OpenAI-compatible address |
+| --- | --- | --- |
+| **Ollama** | A simple command-line tool and background server for your own machine | `http://localhost:11434/v1` |
+| **LM Studio** | A desktop app with a window to browse, download and chat with models, plus a local server | `http://localhost:1234/v1` |
+| **vLLM** | Serving models from GPU servers to many users at once, in production | `http://localhost:8000/v1` by default |
+
+All three accept the Responses API format, though each one's support has its own limits, so check the docs for the features you need. **vLLM** is the one built for scale. It packs many users' requests together on the GPU, called **batching**, so one GPU serves far more requests per second than a desktop tool would.
+
+## When running locally makes sense
+
+The cost question is a trade between **paying per token** and **paying for hardware whether it's busy or not**. This toy compares the two with made-up prices:
+
+```js tab="JavaScript" tab-group="lang"
+// Made-up prices, to show the shape of the trade-off.
+const API_PRICE_PER_MILLION = 0.5; // dollars per million tokens, paid to an API provider
+const SERVER_PER_MONTH = 600;      // dollars a month for a GPU server you run yourself
+const TOKENS_PER_REQUEST = 1500;   // prompt + answer
+
+const money = (n) => "$" + n.toLocaleString("en-US", { minimumFractionDigits: 2, maximumFractionDigits: 2 });
+
+for (const perDay of [1000, 10000, 100000, 1000000]) {
+    const tokensPerMonth = perDay * 30 * TOKENS_PER_REQUEST;
+    const api = (tokensPerMonth / 1000000) * API_PRICE_PER_MILLION;
+    const cheaper = api < SERVER_PER_MONTH ? "API" : "own server";
+    console.log(`${perDay.toLocaleString("en-US")} a day: API ${money(api)} vs server ${money(SERVER_PER_MONTH)} a month -> ${cheaper}`);
+}
+
+// What one request a day, every day for a month, costs through the API:
+const oneDailyRequest = ((30 * TOKENS_PER_REQUEST) / 1000000) * API_PRICE_PER_MILLION;
+const breakEven = Math.round(SERVER_PER_MONTH / oneDailyRequest);
+console.log(`Break-even: about ${breakEven.toLocaleString("en-US")} requests a day`);
+// 1,000 a day: API $22.50 vs server $600.00 a month -> API
+// 10,000 a day: API $225.00 vs server $600.00 a month -> API
+// 100,000 a day: API $2,250.00 vs server $600.00 a month -> own server
+// 1,000,000 a day: API $22,500.00 vs server $600.00 a month -> own server
+// Break-even: about 26,667 requests a day
+```
+
+```python tab="Python" tab-group="lang"
+# Made-up prices, to show the shape of the trade-off.
+API_PRICE_PER_MILLION = 0.5  # dollars per million tokens, paid to an API provider
+SERVER_PER_MONTH = 600       # dollars a month for a GPU server you run yourself
+TOKENS_PER_REQUEST = 1500    # prompt + answer
+
+for per_day in [1000, 10000, 100000, 1000000]:
+    tokens_per_month = per_day * 30 * TOKENS_PER_REQUEST
+    api = tokens_per_month / 1000000 * API_PRICE_PER_MILLION
+    cheaper = "API" if api < SERVER_PER_MONTH else "own server"
+    print(f"{per_day:,} a day: API ${api:,.2f} vs server ${SERVER_PER_MONTH:,.2f} a month -> {cheaper}")
+
+# What one request a day, every day for a month, costs through the API:
+one_daily_request = 30 * TOKENS_PER_REQUEST / 1000000 * API_PRICE_PER_MILLION
+break_even = round(SERVER_PER_MONTH / one_daily_request)
+print(f"Break-even: about {break_even:,} requests a day")
+# 1,000 a day: API $22.50 vs server $600.00 a month -> API
+# 10,000 a day: API $225.00 vs server $600.00 a month -> API
+# 100,000 a day: API $2,250.00 vs server $600.00 a month -> own server
+# 1,000,000 a day: API $22,500.00 vs server $600.00 a month -> own server
+# Break-even: about 26,667 requests a day
+```
+
+At low volume, the API wins easily: the server would sit idle most of the time, and you'd still pay for it. At high volume, your own hardware can win. But the toy leaves out real costs that push the break-even point much higher:
+
+- **Capacity.** One server only handles so many requests per second. A million a day may need several, plus spares for when one fails.
+- **People.** Someone has to set up, monitor, upgrade and fix it, at night too.
+- **Quality.** If the open model you can afford is weaker than the API model, you may need more retries, more checks, or a bigger model, so the comparison isn't like for like.
+
+| Running locally makes sense | It usually doesn't |
+| --- | --- |
+| Data must not leave your machine or company | You need the strongest models available |
+| Offline or air-gapped environments | Low or unpredictable traffic |
+| Very high, steady volume of a narrow task | A small team with no one to run GPU servers |
+| Learning, prototyping and trying many models | Long documents on modest hardware |
+| A fine-tuned open model is the product | You need to launch fast and scale up quickly |
+
+There's often a middle path: an open-weight model hosted by a provider, or a private deployment inside your own cloud account. You keep most of the control without running the hardware.
+
+## In the interview
+
+"Would you use an API or run the model yourself?" comes up in system design, usually when privacy or cost is the constraint. A crisp answer: "Start with an API. It's faster to launch and has the strongest models. Move to a self-hosted open-weight model when the data must stay inside the company, or when a narrow task runs at such high, steady volume that hardware beats per-token prices, and run the evals on both first." You'll find it in the follow-ups of [Design a Coding Assistant](../../ai-interviews/system-design/coding-assistant.mdx#follow-up-questions) and [Design a Document Q&A App](../../ai-interviews/system-design/rag-chatbot.mdx#follow-up-questions).
+
+<Callout title="Remember this" type="success">
+  - Open-weight models are files you can run yourself. **Ollama** downloads and runs them, and serves an **OpenAI-compatible** API at `http://localhost:11434/v1`.
+  - Point the same OpenAI SDK code at it with `OPENAI_BASE_URL`. The SDK needs some API key, but Ollama ignores it. Ollama doesn't store conversations, so send the history yourself.
+  - **Quantization** stores each number in fewer bits. Size ≈ **parameters × bits ÷ 8**: an 8-billion-parameter model is about 16 GB at 16-bit, and about 5 GB as a real 4-bit file.
+  - It must fit in memory, plus room for the context. GPU or Apple Silicon memory is fast, and CPU-only is slow.
+  - **LM Studio** is a desktop app for exploring. **vLLM** serves many users from GPU servers.
+  - Local makes sense for **privacy, offline use, experiments, and very high steady volume**. Otherwise an API is usually cheaper and better.
+</Callout>

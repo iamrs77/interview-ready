@@ -2,10 +2,254 @@
 title: "Accuracy, Precision, Recall and F1"
 description: "How to measure a model, and why accuracy can lie."
 icon: Gauge
-planned: true
 ---
 
-- The confusion matrix
-- Why accuracy lies when the thing is rare
-- Precision vs recall
-- F1, and picking the right metric
+"How good is it?" sounds like it has one answer, a single score. It doesn't. A fraud model can be 99% accurate and catch zero fraud. A search can find the right document every time and still bury it under ten useless ones. As an AI engineer, you'll measure classifiers, retrieval, LLM judges and moderation systems, and they all use the same four numbers. This lesson builds them from scratch, and shows how to choose between them.
+
+## The confusion matrix
+
+Take a model that flags card payments as fraud. Each payment has a **real** answer (fraud or not) and the model's **prediction** (flagged or not). That gives four possible outcomes:
+
+| | Really fraud | Not fraud |
+| --- | --- | --- |
+| **Model says fraud** | **True positive (TP)**: caught it | **False positive (FP)**: false alarm |
+| **Model says OK** | **False negative (FN)**: missed it | **True negative (TN)**: correctly left alone |
+
+This table is called the **confusion matrix**, because it shows exactly where the model gets confused.
+
+The naming trick: **positive** means "the thing we're looking for", here fraud. "True" or "false" says whether the model was **right**. So a **false positive** is the model saying "fraud" and being wrong: a false alarm. A **false negative** is the model saying "fine" and being wrong: a miss.
+
+Now real numbers. 1,000 payments, 10 of them really fraud. The model flags 20 payments, and 8 of those are really fraud:
+
+| | Really fraud | Not fraud | Total |
+| --- | --- | --- | --- |
+| **Model says fraud** | 8 (TP) | 12 (FP) | 20 flagged |
+| **Model says OK** | 2 (FN) | 978 (TN) | 980 passed |
+| **Total** | 10 fraud | 990 fine | 1,000 |
+
+Every metric below is just a different way of reading this table.
+
+## Accuracy, and why it lies when the thing is rare
+
+**Accuracy** is the share of all predictions that were right:
+
+accuracy = (TP + TN) ÷ everything = (8 + 978) ÷ 1,000 = **98.6%**
+
+Sounds great. Now compare a "model" that is just one line of code: **say "not fraud" every time.**
+
+```js tab="JavaScript" tab-group="lang"
+// A percentage with one decimal, or "n/a" when we'd divide by zero.
+function pct(a, b) {
+    return b === 0 ? "n/a" : Math.round((a / b) * 1000) / 10 + "%";
+}
+
+function report(name, tp, fp, fn, tn) {
+    const accuracy = pct(tp + tn, tp + fp + fn + tn);
+    const precision = pct(tp, tp + fp);
+    const recall = pct(tp, tp + fn);
+    console.log(`${name}: accuracy ${accuracy}, precision ${precision}, recall ${recall}`);
+}
+
+// 1,000 payments, 10 of them fraud.
+report("fraud model  ", 8, 12, 2, 978);
+report("'never fraud'", 0, 0, 10, 990);
+// fraud model  : accuracy 98.6%, precision 40%, recall 80%
+// 'never fraud': accuracy 99%, precision n/a, recall 0%
+```
+
+```python tab="Python" tab-group="lang"
+# A percentage with one decimal, or "n/a" when we'd divide by zero.
+def pct(a, b):
+    return "n/a" if b == 0 else f"{round(a / b * 1000) / 10:g}%"
+
+
+def report(name, tp, fp, fn, tn):
+    accuracy = pct(tp + tn, tp + fp + fn + tn)
+    precision = pct(tp, tp + fp)
+    recall = pct(tp, tp + fn)
+    print(f"{name}: accuracy {accuracy}, precision {precision}, recall {recall}")
+
+
+# 1,000 payments, 10 of them fraud.
+report("fraud model  ", 8, 12, 2, 978)
+report("'never fraud'", 0, 0, 10, 990)
+# fraud model  : accuracy 98.6%, precision 40%, recall 80%
+# 'never fraud': accuracy 99%, precision n/a, recall 0%
+```
+
+The do-nothing model scores **99% accuracy**, higher than the real model, and catches **no fraud at all**.
+
+That's the problem with accuracy. When the thing you're looking for is **rare**, the easy answer "it's never there" is almost always right, so accuracy is high even for a useless model. Fraud, spam, toxic posts, security alerts, the one relevant document among thousands: in almost everything an AI engineer measures, the interesting class is rare. That's why we need two better questions.
+
+## Precision and recall
+
+**Precision** asks: **when the model says yes, how often is it right?**
+
+precision = TP ÷ (TP + FP) = 8 ÷ 20 = **40%**
+
+Of the 20 payments it flagged, only 8 were fraud. Most of its alarms are false alarms.
+
+**Recall** asks: **of all the real cases, how many did the model find?**
+
+recall = TP ÷ (TP + FN) = 8 ÷ 10 = **80%**
+
+Of the 10 real frauds, it caught 8 and missed 2.
+
+A way to keep them apart:
+
+- **Precision** is about the model's **flags**. Are its "yes" answers trustworthy?
+- **Recall** is about the **real cases**. Did it find them all?
+
+A fishing analogy: you cast a net. Precision is how much of your catch is the fish you wanted, rather than old boots. Recall is how many of the fish in the lake ended up in your net.
+
+The do-nothing model has recall 0%, which shows the problem at once. Its precision is "n/a": it never says yes, so there's nothing to be right about.
+
+## The trade-off: moving the threshold
+
+Most classifiers don't output a plain yes or no. They output a **score**, like "fraud probability 0.72", and **you** choose a **threshold**: flag everything above it.
+
+That threshold is a dial between precision and recall:
+
+- **Raise it** and the model only flags cases it's very sure of. Fewer false alarms (precision goes **up**), but more real cases slip through (recall goes **down**).
+- **Lower it** and the model flags more. It catches more real cases (recall **up**), along with more false alarms (precision **down**).
+
+Here are 20 payments with the model's scores, and the result at five thresholds:
+
+```js tab="JavaScript" tab-group="lang"
+// 20 payments: the model's fraud score, and whether it really was fraud.
+const payments = [
+    [0.95, true], [0.88, true], [0.85, false], [0.75, false], [0.72, true],
+    [0.65, true], [0.58, false], [0.52, false], [0.45, false], [0.41, true],
+    [0.38, false], [0.33, false], [0.28, false], [0.22, true], [0.19, false],
+    [0.15, false], [0.12, false], [0.08, false], [0.05, false], [0.02, false],
+];
+
+for (const threshold of [0.9, 0.7, 0.5, 0.3, 0.1]) {
+    let tp = 0, fp = 0, fn = 0;
+    for (const [score, isFraud] of payments) {
+        const flagged = score >= threshold;
+        if (flagged && isFraud) tp++;
+        if (flagged && !isFraud) fp++;
+        if (!flagged && isFraud) fn++;
+    }
+    const precision = tp / (tp + fp);
+    const recall = tp / (tp + fn);
+    const f1 = (2 * precision * recall) / (precision + recall);
+    console.log(
+        `threshold ${threshold.toFixed(1)}: flagged ${String(tp + fp).padStart(2)}, ` +
+        `precision ${Math.round(precision * 100)}%, recall ${Math.round(recall * 100)}%, F1 ${f1.toFixed(2)}`
+    );
+}
+// threshold 0.9: flagged  1, precision 100%, recall 17%, F1 0.29
+// threshold 0.7: flagged  5, precision 60%, recall 50%, F1 0.55
+// threshold 0.5: flagged  8, precision 50%, recall 67%, F1 0.57
+// threshold 0.3: flagged 12, precision 42%, recall 83%, F1 0.56
+// threshold 0.1: flagged 17, precision 35%, recall 100%, F1 0.52
+```
+
+```python tab="Python" tab-group="lang"
+# 20 payments: the model's fraud score, and whether it really was fraud.
+payments = [
+    (0.95, True), (0.88, True), (0.85, False), (0.75, False), (0.72, True),
+    (0.65, True), (0.58, False), (0.52, False), (0.45, False), (0.41, True),
+    (0.38, False), (0.33, False), (0.28, False), (0.22, True), (0.19, False),
+    (0.15, False), (0.12, False), (0.08, False), (0.05, False), (0.02, False),
+]
+
+for threshold in [0.9, 0.7, 0.5, 0.3, 0.1]:
+    tp = fp = fn = 0
+    for score, is_fraud in payments:
+        flagged = score >= threshold
+        if flagged and is_fraud:
+            tp += 1
+        if flagged and not is_fraud:
+            fp += 1
+        if not flagged and is_fraud:
+            fn += 1
+    precision = tp / (tp + fp)
+    recall = tp / (tp + fn)
+    f1 = 2 * precision * recall / (precision + recall)
+    print(
+        f"threshold {threshold:.1f}: flagged {tp + fp:>2}, "
+        f"precision {round(precision * 100)}%, recall {round(recall * 100)}%, F1 {f1:.2f}"
+    )
+# threshold 0.9: flagged  1, precision 100%, recall 17%, F1 0.29
+# threshold 0.7: flagged  5, precision 60%, recall 50%, F1 0.55
+# threshold 0.5: flagged  8, precision 50%, recall 67%, F1 0.57
+# threshold 0.3: flagged 12, precision 42%, recall 83%, F1 0.56
+# threshold 0.1: flagged 17, precision 35%, recall 100%, F1 0.52
+```
+
+Read it from top to bottom. As the threshold drops, recall climbs from 17% to 100%, and precision falls from 100% to 35%. You can't have both at their best with this model. You can only choose where to sit. To get **both** higher, you need a better model, or better features.
+
+## F1: one number for both
+
+Sometimes you want a single score, to compare two models or two prompts. **F1** combines precision and recall:
+
+F1 = 2 × precision × recall ÷ (precision + recall)
+
+This is the **harmonic mean**, a kind of average that's dragged down by whichever of the two is **lower**. Compare the first row of the sweep:
+
+| | Precision | Recall | Normal average | F1 |
+| --- | --- | --- | --- | --- |
+| Threshold 0.9 | 100% | 17% | 58% | **0.29** |
+| Threshold 0.5 | 50% | 67% | 58% | **0.57** |
+
+A normal average rates both the same. F1 rightly says the first one is poor: it barely catches anything. A model only gets a high F1 if precision **and** recall are both good.
+
+F1 treats the two kinds of mistakes as equally bad. Often they aren't, and that's when you should look past it.
+
+## Picking the right metric
+
+Choose by asking: **which mistake costs more, a false alarm or a miss?**
+
+| Situation | Worse mistake | Favor | Why |
+| --- | --- | --- | --- |
+| Cancer screening | A miss | **Recall** | A missed case can cost a life. A false alarm costs one more test |
+| Fraud alerts sent to a review team | A miss | **Recall** | People check the flags anyway, so some false alarms are fine |
+| Spam filter | A false alarm | **Precision** | A real email lost in spam is worse than one spam getting through |
+| Automatically banning users | A false alarm | **Precision** | Banning an innocent user is very costly |
+| Retrieval for RAG | A miss | **Recall** | The model can't use a chunk that was never found |
+
+A common practical setup uses **two thresholds**. Above a high threshold, act automatically: high precision, few mistakes. Between the two thresholds, send the case to a person for review. Below the low threshold, let it through. The automatic part stays safe, and the review queue keeps recall up. You'll see this pattern in [content moderation](../../ai-interviews/system-design/content-moderation.mdx) and [guardrails](../production/guardrails.mdx).
+
+Another common rule: "find the threshold that keeps precision at least 90%, then get as much recall as possible". It turns a business requirement into a number you can tune to.
+
+## Where you'll meet these as an AI engineer
+
+The same four numbers come back again and again in AI work.
+
+### Retrieval: precision@k and recall@k
+
+When a RAG search returns its top `k` chunks:
+
+- **Precision@k** = how many of the `k` returned chunks are relevant. Low precision means noise in the prompt, wasted tokens, and a model that can get distracted.
+- **Recall@k** = of all the relevant chunks, how many made it into the top `k`. Low recall means the answer may simply be missing.
+
+Return the top 5, 3 of them relevant, out of 4 relevant chunks in total: precision@5 = 3 ÷ 5 = 0.6, and recall@5 = 3 ÷ 4 = 0.75. Raising `k` usually raises recall and lowers precision: the same trade-off as moving the threshold. See [Evaluating RAG and Agents](../evals/rag-agent-evals.mdx).
+
+### LLM judges
+
+When an LLM grades answers as pass or fail, it's a classifier too, and you check it against human grades the same way. Treat the human grade as the truth and the judge's "fail" as the positive:
+
+- **Precision** of the judge's fails: when it says "fail", is the answer really bad? Low precision means it complains about good answers.
+- **Recall** of the judge's fails: of the really bad answers, how many did it catch? Low recall means bad answers slip through your evals.
+
+A judge can "agree with humans 95% of the time" and still miss most of the bad answers, if bad answers are rare. That's accuracy lying again. See [Grading: Code, People and LLM Judges](../evals/grading.mdx).
+
+### Moderation and classifiers
+
+A moderation system or an LLM ticket router has many categories. Measure precision and recall **per category**, not one overall number: a router that's great at "billing" and terrible at "security incident" can still have a high overall accuracy. For the most harmful categories, tune for recall and send borderline cases to people.
+
+## In the interview
+
+"Precision vs recall?" and "Why not just use accuracy?" are classics. Use a concrete example with numbers, like the fraud table above. See [ML Basics](../../ai-interviews/questions/ml-basics.mdx#precision-vs-recall), and the retrieval version in [LLM Evaluation and Testing](../../ai-interviews/questions/evals.mdx#what-are-precision-and-recall-in-retrieval).
+
+<Callout title="Remember this" type="success">
+  - The **confusion matrix**: true positives (caught), false positives (false alarms), false negatives (misses), true negatives. Every metric reads this table.
+  - **Accuracy** lies when the thing is rare: "never fraud" scores 99% and catches nothing.
+  - **Precision** = when it says yes, is it right? TP ÷ (TP + FP). **Recall** = of the real cases, how many did it find? TP ÷ (TP + FN).
+  - The **threshold** trades them: higher means more precision and less recall. To improve both, you need a better model.
+  - **F1** = the harmonic mean: high only when both are high. Pick the metric by **which mistake costs more**.
+  - In AI work: **precision@k and recall@k** for retrieval, precision and recall for **LLM judges** against human grades, and **per-category** numbers for moderation.
+</Callout>

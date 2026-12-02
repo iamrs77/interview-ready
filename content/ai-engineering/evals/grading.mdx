@@ -2,9 +2,446 @@
 title: "Grading: Code, People and LLM Judges"
 description: "Three ways to score an answer, and when to use each."
 icon: Scale
-planned: true
 ---
 
-- Checks in code
-- Human review
-- An LLM as the judge, and its biases
+You have an [eval set](./eval-sets.mdx). Now every answer needs a score, and someone, or something, has to give it. There are three kinds of graders: **code**, **people**, and **another model acting as a judge**. Each one is good at different things, and each one can be wrong in its own way. The rule of thumb: **use the cheapest grader that's reliable for what you're checking**, and check the graders themselves. This lesson covers all three, the biases of LLM judges, and how to measure whether a judge can be trusted.
+
+## Three graders at a glance
+
+| Grader | Good for | Speed and cost | Weak spot |
+| --- | --- | --- | --- |
+| **Code checks** | Format, exact answers, required facts, length, banned words | Instant and free | Can't judge meaning |
+| **An LLM judge** | Correctness, relevance, tone and faithfulness, for thousands of answers | Seconds per answer, cheap | Has biases, so it must be checked |
+| **People** | The real truth, new or high-stakes areas, and checking the judge | Slow and expensive | Can't keep up with every change |
+
+Pick per check, not per eval. One case can have a code check for format, a judge for correctness, and a person reviewing a sample. Here's how to choose:
+
+```mermaid
+flowchart TD
+  Q["What do you need to check?"]:::client --> Code{"Can code check it?<br/>A format, a fact, a number"}
+  Code -->|"yes"| C["Code check"]:::service
+  Code -->|"no"| Stakes{"New, or high-stakes?<br/>Money, health, legal"}
+  Stakes -->|"yes"| H["People<br/>(and use their grades to check a judge)"]:::service
+  Stakes -->|"no"| J["LLM judge,<br/>checked against people"]:::service
+```
+
+## Checks in code
+
+Code checks are the backbone of an eval: fast, free, and the same every time. Most "is this right?" questions have a part that code can check:
+
+| Check | Use it for | Example |
+| --- | --- | --- |
+| **Exact match** | Classification, yes/no, short extraction | The category is `"billing"` |
+| **Contains / doesn't contain** | Required facts, banned phrases | Includes "5-7 business days", never "guaranteed" |
+| **Regular expression** | IDs, dates, formats | An order ID like `A-1042` |
+| **Valid JSON with the right fields** | Structured output | Has `category` and `priority`. See [Structured Output](../llm-apis/structured-output.mdx) |
+| **A number within a tolerance** | Calculations, extracted amounts | The total is 42.50, give or take 0.01 |
+| **Length limits** | Answers shown in a small window | At most 80 words |
+| **The right tool was called** | Agents | Called `get_order` with `"A-1042"` |
+| **The code runs, the tests pass** | Code generation | The generated function passes 5 unit tests |
+
+Here's a small library of checks you can combine:
+
+```js tab="JavaScript" tab-group="lang"
+// Small checks you can combine. Each one takes an answer and returns true (pass) or false (fail).
+const normalize = (text) => text.trim().toLowerCase().replace(/[.!]+$/, "");
+
+const exact = (expected) => (answer) => normalize(answer) === normalize(expected);
+
+const containsAll = (parts) => (answer) =>
+    parts.every((part) => answer.toLowerCase().includes(part.toLowerCase()));
+
+const matches = (pattern) => (answer) => pattern.test(answer);
+
+const jsonWithKeys = (keys) => (answer) => {
+    try {
+        const data = JSON.parse(answer);
+        return typeof data === "object" && data !== null && keys.every((key) => key in data);
+    } catch {
+        return false; // not JSON at all
+    }
+};
+
+const closeTo = (expected, tolerance) => (answer) => {
+    const found = answer.match(/-?\d+(\.\d+)?/); // the first number in the answer
+    return found !== null && Math.abs(Number(found[0]) - expected) <= tolerance;
+};
+
+const tests = [
+    ["exact", exact("billing"), "Billing."],
+    ["containsAll", containsAll(["5-7", "business days"]), "Refunds take 5-7 days."],
+    ["matches", matches(/\bA-\d{4}\b/), "Your order A-1042 has shipped."],
+    ["jsonWithKeys", jsonWithKeys(["category", "priority"]), '{"category": "billing"}'],
+    ["closeTo", closeTo(42.5, 0.01), "The total is $42.50."],
+];
+
+for (const [name, check, answer] of tests) {
+    console.log(`${name.padEnd(13)} ${check(answer) ? "pass" : "fail"}  ${answer}`);
+}
+// exact         pass  Billing.
+// containsAll   fail  Refunds take 5-7 days.
+// matches       pass  Your order A-1042 has shipped.
+// jsonWithKeys  fail  {"category": "billing"}
+// closeTo       pass  The total is $42.50.
+```
+
+```python tab="Python" tab-group="lang"
+import json
+import re
+
+
+# Small checks you can combine. Each one takes an answer and returns True (pass) or False (fail).
+def normalize(text):
+    return re.sub(r"[.!]+$", "", text.strip().lower())
+
+
+def exact(expected):
+    return lambda answer: normalize(answer) == normalize(expected)
+
+
+def contains_all(parts):
+    return lambda answer: all(part.lower() in answer.lower() for part in parts)
+
+
+def matches(pattern):
+    return lambda answer: re.search(pattern, answer) is not None
+
+
+def json_with_keys(keys):
+    def check(answer):
+        try:
+            data = json.loads(answer)
+        except json.JSONDecodeError:
+            return False  # not JSON at all
+        return isinstance(data, dict) and all(key in data for key in keys)
+    return check
+
+
+def close_to(expected, tolerance):
+    def check(answer):
+        found = re.search(r"-?\d+(\.\d+)?", answer)  # the first number in the answer
+        return found is not None and abs(float(found.group()) - expected) <= tolerance
+    return check
+
+
+tests = [
+    ("exact", exact("billing"), "Billing."),
+    ("containsAll", contains_all(["5-7", "business days"]), "Refunds take 5-7 days."),
+    ("matches", matches(r"\bA-\d{4}\b"), "Your order A-1042 has shipped."),
+    ("jsonWithKeys", json_with_keys(["category", "priority"]), '{"category": "billing"}'),
+    ("closeTo", close_to(42.5, 0.01), "The total is $42.50."),
+]
+
+for name, check, answer in tests:
+    print(f"{name.ljust(13)} {'pass' if check(answer) else 'fail'}  {answer}")
+# exact         pass  Billing.
+# containsAll   fail  Refunds take 5-7 days.
+# matches       pass  Your order A-1042 has shipped.
+# jsonWithKeys  fail  {"category": "billing"}
+# closeTo       pass  The total is $42.50.
+```
+
+Look closely at the `containsAll` line. "Refunds take 5-7 days." fails because it doesn't say "business days". Is that a real failure? Maybe: calendar days and business days aren't the same. But maybe your policy just says "5-7 days", and the check is too strict. Code checks are only as good as what you tell them, so:
+
+- **Normalize** before comparing: case, spaces, trailing punctuation.
+- **Allow alternatives** where several phrasings are correct: "5-7 days" or "5 to 7 days".
+- **Read the failures**, not just the count. A check that fails correct answers trains you to ignore it.
+
+## Human review
+
+People are the final word on "is this good?". You need them in four places:
+
+1. **Writing the expected answers** in your eval set, especially for expert topics.
+2. **New or high-stakes areas**, like medical, legal or money questions, at least until you have a judge you trust.
+3. **Checking the LLM judge**, by grading a sample it also graded. See [below](#checking-the-judge-against-people).
+4. **Reviewing a sample of production conversations**, say every week, to find failures nobody thought to test.
+
+Human grades are only as good as the instructions. Write a short **labeling guide**:
+
+- What **pass** and **fail** mean, in plain words, with 2 or 3 examples of each.
+- What to do with borderline cases. Write each new one into the guide.
+- Ask for **pass or fail plus a one-line reason**, not a score from 1 to 10. People disagree a lot about whether something is a 6 or a 7, and much less about pass or fail. The reasons are gold: they tell you what to fix.
+
+Then have **two people** grade the same 30 to 50 answers, and compare. Where they disagree, the guide is unclear. Fix it before you trust anyone's grades, including a judge's. If two careful people only agree 80% of the time, you can't expect a judge to do better than that.
+
+## An LLM as the judge
+
+**LLM-as-a-judge** means using a second model call to grade an answer. It's how evals scale: a judge can grade thousands of answers in minutes, for meaning, not just matching words. You give it:
+
+- the **question**
+- the **answer** to grade
+- a **reference** to compare with: the golden answer, or the retrieved sources
+- a **rubric**: what counts as pass and what counts as fail
+
+A good judge prompt follows the same rules as any [good prompt](../prompting/good-prompts.mdx), plus a few of its own:
+
+- **One question per judge.** "Is it correct?" and "Is the tone right?" are two judges. A judge asked to weigh five things at once gets vague.
+- **Pass or fail**, or a small scale where every level is described. A bare "rate it 1 to 10" gives noisy numbers.
+- **The reason before the verdict.** Writing the reason first makes the judge work it out before deciding, the same idea as [letting the model think](../prompting/letting-the-model-think.mdx).
+- **A reference whenever you have one.** Judging "is this correct?" with nothing to compare against asks the judge to rely on its own memory, which can be wrong.
+- **Examples** of a pass and a fail, especially borderline ones.
+
+Here's a judge built with the Responses API. [Structured output](../llm-apis/structured-output.mdx) forces the verdict into a fixed shape, so your code can count it:
+
+```js tab="JavaScript" tab-group="lang" noRun
+import OpenAI from "openai";
+
+const client = new OpenAI(); // reads OPENAI_API_KEY
+
+const JUDGE_INSTRUCTIONS = `You grade answers from a support bot.
+Compare the bot's answer with the reference answer.
+Pass only if the answer is correct and complete. Extra polite words are fine.
+Fail if it says anything the reference doesn't support.
+Write your reason first, then the verdict.`;
+
+// The verdict must come back in exactly this shape.
+const verdictFormat = {
+    type: "json_schema",
+    name: "verdict",
+    strict: true,
+    schema: {
+        type: "object",
+        properties: {
+            reason: { type: "string" },
+            verdict: { type: "string", enum: ["pass", "fail"] },
+        },
+        required: ["reason", "verdict"],
+        additionalProperties: false,
+    },
+};
+
+async function judge({ question, reference, answer }) {
+    const response = await client.responses.create({
+        model: process.env.OPENAI_MODEL,
+        instructions: JUDGE_INSTRUCTIONS,
+        input: `<question>${question}</question>\n<reference>${reference}</reference>\n<answer>${answer}</answer>`,
+        text: { format: verdictFormat },
+    });
+    return JSON.parse(response.output_text);
+}
+
+const result = await judge({
+    question: "How long do refunds take?",
+    reference: "Refunds take 5 to 7 business days after we receive the item.",
+    answer: "Refunds usually arrive within 2 days!",
+});
+console.log(result.verdict, "-", result.reason);
+// Example output (yours will differ):
+// fail - The answer says 2 days, but the reference says 5 to 7 business days.
+```
+
+```python tab="Python" tab-group="lang"
+import json
+import os
+
+from openai import OpenAI
+
+client = OpenAI()  # reads OPENAI_API_KEY
+
+JUDGE_INSTRUCTIONS = """You grade answers from a support bot.
+Compare the bot's answer with the reference answer.
+Pass only if the answer is correct and complete. Extra polite words are fine.
+Fail if it says anything the reference doesn't support.
+Write your reason first, then the verdict."""
+
+# The verdict must come back in exactly this shape.
+verdict_format = {
+    "type": "json_schema",
+    "name": "verdict",
+    "strict": True,
+    "schema": {
+        "type": "object",
+        "properties": {
+            "reason": {"type": "string"},
+            "verdict": {"type": "string", "enum": ["pass", "fail"]},
+        },
+        "required": ["reason", "verdict"],
+        "additionalProperties": False,
+    },
+}
+
+
+def judge(question, reference, answer):
+    response = client.responses.create(
+        model=os.environ["OPENAI_MODEL"],
+        instructions=JUDGE_INSTRUCTIONS,
+        input=f"<question>{question}</question>\n<reference>{reference}</reference>\n<answer>{answer}</answer>",
+        text={"format": verdict_format},
+    )
+    return json.loads(response.output_text)
+
+
+result = judge(
+    question="How long do refunds take?",
+    reference="Refunds take 5 to 7 business days after we receive the item.",
+    answer="Refunds usually arrive within 2 days!",
+)
+print(result["verdict"], "-", result["reason"])
+# Example output (yours will differ):
+# fail - The answer says 2 days, but the reference says 5 to 7 business days.
+```
+
+A few practical habits:
+
+- **`reason` comes before `verdict`** in the schema, so the model writes it first.
+- **Save the reasons** with the verdicts. When the pass rate drops, the reasons tell you why without rereading every answer.
+- **Version the judge prompt** like any other prompt. If you change it, old and new scores aren't comparable anymore.
+- **Use a strong model for the judge**, ideally from a different family than the model being graded. If your model accepts a temperature setting, keep it low.
+- **Count the cost.** Every judged case is one more model call, per run. 100 cases × 5 runs = 500 judge calls.
+
+## The judge's biases
+
+LLM judges make mistakes in predictable directions. Research keeps confirming these, so plan for them:
+
+| Bias | What happens | What to do |
+| --- | --- | --- |
+| **Length** | Prefers longer answers, even when the extra text adds nothing | Say in the rubric that length doesn't matter. Keep short, correct answers in your calibration set |
+| **Position** | When comparing two answers, prefers the first, or the second, regardless of quality | Run every comparison twice, with the order swapped |
+| **Self-preference** | Rates answers written by its own model family higher | Use a judge from a different model family than the one being graded |
+| **Fooled by style** | A confident, well-formatted answer gets a wrong fact past it | Give it a reference or the sources. Check facts in code where you can |
+| **Leniency** | Passes vague answers that a person would fail | Write specific fail conditions. Add borderline fail examples to the prompt |
+
+### Comparing two versions, with the order swapped
+
+Often you don't need a score at all, just "is version B better than version A?". That's a **pairwise** comparison: show the judge both answers to the same question and ask which is better. Because of position bias, ask **twice**, with the order swapped, and only count a win when both orders agree:
+
+| First run (A shown first) | Second run (B shown first) | Result |
+| --- | --- | --- |
+| A is better | A is better | **A wins** |
+| B is better | B is better | **B wins** |
+| A is better | B is better | **Tie**: the judge just picked whichever came first |
+
+Across the whole eval set, the **win rate** (B's wins ÷ all comparisons) tells you whether the change helped. A high share of ties means the two versions are close, or the judge can't tell them apart.
+
+## Checking the judge against people
+
+A judge is a classifier, so you measure it like one, against human grades. That's called **calibration**:
+
+1. People grade a sample, say 100 answers, as pass or fail, using the labeling guide.
+2. The judge grades the same 100.
+3. Compare them, treating the human grade as the truth.
+
+**Percent agreement** alone can mislead. If bad answers are rare, a judge that passes everything still "agrees" most of the time, and catches nothing. That's the same trap as accuracy on rare events in [the metrics lesson](../ml-basics/metrics.mdx#llm-judges). So look at the judge's "fail" verdicts the way you'd look at a fraud detector:
+
+- **Precision** of "fail": when the judge says fail, is the answer really bad?
+- **Recall** of "fail": of the really bad answers, how many did the judge catch?
+- **Cohen's kappa**: agreement after taking away the agreement you'd get by pure luck. 1 means perfect agreement, 0 means no better than luck. A common rough guide: above 0.6 is good, above 0.8 is very good.
+
+Here's the math for 20 answers graded by a person and by a judge:
+
+```js tab="JavaScript" tab-group="lang"
+// 20 answers, graded pass (P) or fail (F) by a person and by the LLM judge.
+const human = "PPFPPPPFPPPPPFPPPPFP";
+const judge = "PPFPPPPPPPFPPFPPPPPP";
+
+// Treat the human grade as the truth, and "fail" as the thing we're trying to catch.
+let caught = 0;      // both say fail
+let missed = 0;      // human says fail, judge says pass
+let falseAlarm = 0;  // human says pass, judge says fail
+let bothPass = 0;
+for (let i = 0; i < human.length; i++) {
+    if (human[i] === "F" && judge[i] === "F") caught++;
+    else if (human[i] === "F") missed++;
+    else if (judge[i] === "F") falseAlarm++;
+    else bothPass++;
+}
+
+const n = human.length;
+const agreement = (caught + bothPass) / n;
+const precision = caught / (caught + falseAlarm);
+const recall = caught / (caught + missed);
+
+// Cohen's kappa: agreement after taking away the agreement you'd get by luck.
+const humanFail = (caught + missed) / n;
+const judgeFail = (caught + falseAlarm) / n;
+const byLuck = humanFail * judgeFail + (1 - humanFail) * (1 - judgeFail);
+const kappa = (agreement - byLuck) / (1 - byLuck);
+
+console.log(`Caught ${caught}, missed ${missed}, false alarms ${falseAlarm}, both pass ${bothPass}`);
+console.log(`Agreement: ${Math.round(agreement * 100)}%`);
+console.log(`Precision of "fail": ${Math.round(precision * 100)}%`);
+console.log(`Recall of "fail": ${Math.round(recall * 100)}%`);
+console.log(`Cohen's kappa: ${kappa.toFixed(2)}`);
+// Caught 2, missed 2, false alarms 1, both pass 15
+// Agreement: 85%
+// Precision of "fail": 67%
+// Recall of "fail": 50%
+// Cohen's kappa: 0.48
+```
+
+```python tab="Python" tab-group="lang"
+# 20 answers, graded pass (P) or fail (F) by a person and by the LLM judge.
+human = "PPFPPPPFPPPPPFPPPPFP"
+judge = "PPFPPPPPPPFPPFPPPPPP"
+
+# Treat the human grade as the truth, and "fail" as the thing we're trying to catch.
+caught = missed = false_alarm = both_pass = 0
+for h, j in zip(human, judge):
+    if h == "F" and j == "F":
+        caught += 1          # both say fail
+    elif h == "F":
+        missed += 1          # human says fail, judge says pass
+    elif j == "F":
+        false_alarm += 1     # human says pass, judge says fail
+    else:
+        both_pass += 1
+
+n = len(human)
+agreement = (caught + both_pass) / n
+precision = caught / (caught + false_alarm)
+recall = caught / (caught + missed)
+
+# Cohen's kappa: agreement after taking away the agreement you'd get by luck.
+human_fail = (caught + missed) / n
+judge_fail = (caught + false_alarm) / n
+by_luck = human_fail * judge_fail + (1 - human_fail) * (1 - judge_fail)
+kappa = (agreement - by_luck) / (1 - by_luck)
+
+print(f"Caught {caught}, missed {missed}, false alarms {false_alarm}, both pass {both_pass}")
+print(f"Agreement: {round(agreement * 100)}%")
+print(f'Precision of "fail": {round(precision * 100)}%')
+print(f'Recall of "fail": {round(recall * 100)}%')
+print(f"Cohen's kappa: {kappa:.2f}")
+# Caught 2, missed 2, false alarms 1, both pass 15
+# Agreement: 85%
+# Precision of "fail": 67%
+# Recall of "fail": 50%
+# Cohen's kappa: 0.48
+```
+
+85% agreement sounds fine. But the judge caught only **half** the bad answers, and the kappa of 0.48 says it's only moderately better than luck. Used as-is, this judge would let half your failures through every eval.
+
+How to fix a weak judge:
+
+1. **Read every disagreement.** They usually share a cause: the rubric is vague about something, or the judge misses one kind of mistake.
+2. **Sharpen the rubric**, and add examples of the cases it got wrong.
+3. **Split it** into narrower judges, one per criterion.
+4. **Try a stronger model** for the judge.
+5. **Measure again** on the same sample. Repeat until it's close to how well two people agree.
+
+Re-check the judge whenever you change its prompt or its model. A new judge means new scores.
+
+## Putting the graders together
+
+A real eval usually stacks all three, cheapest first:
+
+| Layer | Runs on | Example for a support bot |
+| --- | --- | --- |
+| **Code checks** | Every case, every run | Valid JSON, the order ID included, under 80 words, no "guaranteed" |
+| **LLM judges** | Every case that passed the code checks | Correct vs the reference, faithful to the sources, polite |
+| **People** | A sample, plus every case where judges disagree or are unsure | A support lead reviews 30 answers a week |
+
+Code catches the obvious failures for free, judges cover meaning at scale, and people keep the judges honest.
+
+## In the interview
+
+"What is LLM-as-a-judge, and what are its problems?" comes up often. Say: a second model grades answers against a rubric and a reference; it's fast and cheap but biased toward long answers, toward a position, and toward its own model's style; so you swap orders, use a different model family, and check it against human grades with precision and recall, not just agreement. See [What is LLM-as-a-judge?](../../ai-interviews/questions/evals.mdx#what-is-llm-as-a-judge), [How do you evaluate LLM responses?](../../ai-interviews/questions/evals.mdx#how-do-you-evaluate-llm-responses) and [Common Interview Questions #11](../../ai-interviews/common-questions.mdx#q11).
+
+<Callout title="Remember this" type="success">
+  - Three graders: **code** (instant, free, can't judge meaning), **LLM judges** (meaning at scale, biased), **people** (the truth, slow). Use the cheapest one that's reliable for each check.
+  - **Code checks**: exact match, contains, regex, JSON fields, number tolerance, length, the right tool called. Normalize, allow alternatives, and read the failures.
+  - **People**: a labeling guide, **pass or fail plus a reason**, and two people on the same sample to find unclear rules.
+  - **LLM judge**: one question per judge, pass or fail, the **reason before the verdict**, a reference, examples, and structured output. Version its prompt.
+  - Biases: **length, position, self-preference, style**. Swap the order in pairwise comparisons, and use a judge from a different model family.
+  - **Calibrate** against human grades: agreement can lie, so check the judge's **precision and recall of "fail"** and **Cohen's kappa**.
+</Callout>

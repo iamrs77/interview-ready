@@ -2,10 +2,259 @@
 title: "Neural Networks in One Page"
 description: "Neurons, weights and layers, without the maths."
 icon: Network
-planned: true
 ---
 
-- A neuron: a weighted sum and a switch
-- Layers, and why depth helps
-- Backpropagation: the blame flows backwards
-- Why GPUs
+Every LLM is a neural network. So are embedding models, rerankers, speech models and image generators. You don't need the maths to work with them, but you do need the picture: what a neuron is, why networks have layers, and how they learn. With that picture, words like "parameters", "layers", "activations" and "GPUs" stop being jargon, and the [transformer](../how-llms-work/attention-and-transformers.mdx) becomes a small step instead of a leap.
+
+## A neuron: a weighted sum and a switch
+
+A **neuron** is a tiny calculation with three steps:
+
+1. Take some input numbers.
+2. Multiply each one by a **weight**, add them up, and add one more number, the **bias**.
+3. Pass the total through a **switch**, called the **activation function**.
+
+Say a neuron decides "Should I go to the park?":
+
+| Input | Value | Weight | Input × weight |
+| --- | --- | --- | --- |
+| Is it sunny? | 1 (yes) | 3 | 3 |
+| Is it warm? | 0 (no) | 2 | 0 |
+| Do I have homework? | 1 (yes) | -4 | -4 |
+| **Bias** | | | 1 |
+| **Total** | | | **0** |
+
+The **weights** say how much each input matters, and in which direction: homework counts **against** the park. The **bias** is a starting lean, here a slight preference for going. The weights and biases are the neuron's **parameters**, the numbers that training adjusts. When a model has "8 billion parameters", it has 8 billion of these numbers.
+
+### The switch: activation functions
+
+Then the total goes through the activation function. Two common ones:
+
+| Activation | What it does | Total -4 | Total 0 | Total 3 |
+| --- | --- | --- | --- | --- |
+| **ReLU** | Negative becomes 0. Positive passes through | 0 | 0 | 3 |
+| **Sigmoid** | Squashes any number into 0 to 1, like a probability | 0.02 | 0.5 | 0.95 |
+
+ReLU, short for "rectified linear unit", is the usual choice inside networks because it's simple and fast. Sigmoid is handy when you want a number between 0 and 1. LLMs use smoother relatives of ReLU, but the idea is the same.
+
+Why have a switch at all? Without it, a neuron only adds and multiplies. Stack as many of those as you like, and the whole network still collapses into **one** big weighted sum, which can only draw straight lines through the data. The switch is what lets a network bend, and learn complicated patterns.
+
+## Why one neuron isn't enough: XOR
+
+Here's a classic task that one neuron can't do. **XOR**, "exclusive or", outputs 1 when **exactly one** input is on:
+
+| Input 1 | Input 2 | XOR |
+| --- | --- | --- |
+| 0 | 0 | 0 |
+| 0 | 1 | 1 |
+| 1 | 0 | 1 |
+| 1 | 1 | 0 |
+
+A single neuron can only split its inputs with **one straight line**: "on one side say 1, on the other say 0". Plot the four inputs as corners of a square, and you'll find that no single straight line puts (0,1) and (1,0) on one side and (0,0) and (1,1) on the other. You need two lines.
+
+## Layers
+
+So we use more neurons, arranged in **layers**. Each layer's outputs become the next layer's inputs.
+
+```mermaid
+flowchart LR
+  X1["Input 1"]:::client --> H1["Neuron h1<br/>at least one is on"]:::service
+  X2["Input 2"]:::client --> H1
+  X1 --> H2["Neuron h2<br/>both are on"]:::service
+  X2 --> H2
+  H1 -->|"weight 1"| O["Output neuron<br/>h1 − 2 × h2"]:::service
+  H2 -->|"weight −2"| O
+```
+
+The middle layer is called a **hidden layer**, because you never see its values directly. Here, its two neurons answer simple questions, and the output neuron combines the answers: "at least one is on, but not both". That's XOR. These weights are set by hand, so you can see how it works:
+
+```js tab="JavaScript" tab-group="lang"
+const relu = (z) => Math.max(0, z); // the switch: negative -> 0
+
+// A 2-layer network with weights set by hand.
+function network(x1, x2) {
+    // Layer 1: two neurons, each a weighted sum plus a switch.
+    const h1 = relu(1 * x1 + 1 * x2 + 0);  // "at least one input is on"
+    const h2 = relu(1 * x1 + 1 * x2 - 1);  // "both inputs are on"
+    // Layer 2: one output neuron that combines them.
+    return 1 * h1 - 2 * h2;
+}
+
+for (const [x1, x2] of [[0, 0], [0, 1], [1, 0], [1, 1]]) {
+    console.log(`XOR(${x1}, ${x2}) = ${network(x1, x2)}`);
+}
+// XOR(0, 0) = 0
+// XOR(0, 1) = 1
+// XOR(1, 0) = 1
+// XOR(1, 1) = 0
+```
+
+```python tab="Python" tab-group="lang"
+def relu(z):
+    return max(0, z)  # the switch: negative -> 0
+
+
+# A 2-layer network with weights set by hand.
+def network(x1, x2):
+    # Layer 1: two neurons, each a weighted sum plus a switch.
+    h1 = relu(1 * x1 + 1 * x2 + 0)  # "at least one input is on"
+    h2 = relu(1 * x1 + 1 * x2 - 1)  # "both inputs are on"
+    # Layer 2: one output neuron that combines them.
+    return 1 * h1 - 2 * h2
+
+
+for x1, x2 in [(0, 0), (0, 1), (1, 0), (1, 1)]:
+    print(f"XOR({x1}, {x2}) = {network(x1, x2)}")
+# XOR(0, 0) = 0
+# XOR(0, 1) = 1
+# XOR(1, 0) = 1
+# XOR(1, 1) = 0
+```
+
+Trace (1, 1): `h1` = ReLU(2) = 2, `h2` = ReLU(1) = 1, output = 2 − 2 × 1 = 0. The hidden neuron `h2` spots the "both on" case and cancels it out.
+
+### Why depth helps
+
+That's the idea behind **deep learning**: many layers, where each one builds on the patterns found by the layer before.
+
+- In an image network, early layers spot edges, middle layers combine edges into shapes like eyes and wheels, and later layers combine shapes into "face" or "car".
+- In a language model, early layers work on words and their neighbors, and later layers work on meaning: who did what, what the question is asking, what should come next.
+
+No one designs these steps. With enough layers and enough data, training finds them. Each layer only does something simple, but stacked dozens deep, the network can represent very complicated patterns.
+
+## Learning the weights: backpropagation
+
+Setting weights by hand works for XOR. A real network has millions or billions of weights, so it has to **learn** them. It starts with random weights and uses [gradient descent](./training-and-loss.mdx): measure the loss, work out which way each weight should move, and take a small step.
+
+The hard part is working out the direction for **every** weight in **every** layer. That's what **backpropagation** does. The idea: **the blame flows backwards.**
+
+Think of a restaurant kitchen. A dish comes back: too salty. The head chef doesn't just say "do better". The blame is passed back along the line: the sauce cook added most of the salt, so they adjust a lot. The prep cook seasoned the vegetables a little, so they adjust a little. Each person is blamed in proportion to how much they contributed to the mistake.
+
+Backpropagation does the same, layer by layer:
+
+1. **Forward pass:** run the input through the network and get the output.
+2. **Loss:** compare the output with the right answer.
+3. **Backward pass:** starting at the output, work out how much each weight contributed to the error, passing the blame back through each layer.
+4. **Update:** move every weight a small step to reduce its share of the blame.
+
+Here is one complete step on a single neuron with a sigmoid switch. It should output 1, but starts out unsure:
+
+```js tab="JavaScript" tab-group="lang"
+const sigmoid = (z) => 1 / (1 + Math.exp(-z)); // squashes any number into 0..1
+
+const x = [1, 2];     // the inputs
+let w = [0.5, -0.3];  // the weights, a starting guess
+let b = 0;            // the bias
+const target = 1;     // the right answer
+const learningRate = 0.5;
+
+// Forward pass: weighted sum, then the switch.
+function forward() {
+    const z = w[0] * x[0] + w[1] * x[1] + b;
+    const out = sigmoid(z);
+    return { z, out, loss: (out - target) ** 2 };
+}
+
+const before = forward();
+console.log(`before: output ${before.out.toFixed(3)}, loss ${before.loss.toFixed(3)}`);
+
+// Backward pass: pass the blame from the loss back to each weight.
+const blameOut = 2 * (before.out - target);        // how the loss changes with the output
+const blameZ = blameOut * before.out * (1 - before.out); // ...through the sigmoid
+const gradW = [blameZ * x[0], blameZ * x[1]];      // ...to each weight (scaled by its input)
+const gradB = blameZ;
+console.log(`blame:  w1 ${gradW[0].toFixed(3)}, w2 ${gradW[1].toFixed(3)}, bias ${gradB.toFixed(3)}`);
+
+// Update: step every weight against its blame.
+w = [w[0] - learningRate * gradW[0], w[1] - learningRate * gradW[1]];
+b = b - learningRate * gradB;
+
+const after = forward();
+console.log(`after:  output ${after.out.toFixed(3)}, loss ${after.loss.toFixed(3)}`);
+// before: output 0.475, loss 0.276
+// blame:  w1 -0.262, w2 -0.524, bias -0.262
+// after:  output 0.665, loss 0.112
+```
+
+```python tab="Python" tab-group="lang"
+import math
+
+
+def sigmoid(z):
+    return 1 / (1 + math.exp(-z))  # squashes any number into 0..1
+
+
+x = [1, 2]      # the inputs
+w = [0.5, -0.3] # the weights, a starting guess
+b = 0.0         # the bias
+target = 1      # the right answer
+learning_rate = 0.5
+
+
+# Forward pass: weighted sum, then the switch.
+def forward():
+    z = w[0] * x[0] + w[1] * x[1] + b
+    out = sigmoid(z)
+    return out, (out - target) ** 2
+
+
+out, loss = forward()
+print(f"before: output {out:.3f}, loss {loss:.3f}")
+
+# Backward pass: pass the blame from the loss back to each weight.
+blame_out = 2 * (out - target)             # how the loss changes with the output
+blame_z = blame_out * out * (1 - out)      # ...through the sigmoid
+grad_w = [blame_z * x[0], blame_z * x[1]]  # ...to each weight (scaled by its input)
+grad_b = blame_z
+print(f"blame:  w1 {grad_w[0]:.3f}, w2 {grad_w[1]:.3f}, bias {grad_b:.3f}")
+
+# Update: step every weight against its blame.
+w = [w[0] - learning_rate * grad_w[0], w[1] - learning_rate * grad_w[1]]
+b = b - learning_rate * grad_b
+
+out, loss = forward()
+print(f"after:  output {out:.3f}, loss {loss:.3f}")
+# before: output 0.475, loss 0.276
+# blame:  w1 -0.262, w2 -0.524, bias -0.262
+# after:  output 0.665, loss 0.112
+```
+
+After one step, the output moved from 0.475 toward the target of 1, and the loss more than halved. Notice that `w2` got **twice the blame** of `w1`, because its input was twice as big: it had more influence on the mistake, so it changes more. The blame is negative, so subtracting it **raises** both weights, which raises the output.
+
+In a deep network, the backward pass continues through every layer: the blame on a neuron's output is split among the weights and inputs that fed it, and passed on to the layer before. This "multiply the blame step by step along the path" is the **chain rule** from calculus. Libraries like PyTorch do it automatically, so you never write it by hand in practice.
+
+## Why GPUs
+
+Look at a layer again: every neuron computes a weighted sum of the **same** inputs, and none of them depends on the others. A layer of 4,096 neurons does 4,096 weighted sums that can all happen **at the same time**. Written in maths, a whole layer is one **matrix multiplication**.
+
+| | CPU | GPU |
+| --- | --- | --- |
+| Cores | A few to a few dozen, each very capable | Thousands, each simple |
+| Good at | Complicated steps, one after another | The same simple sum done many times at once |
+| For neural networks | Slow | Fast: built for matrix multiplication |
+
+A useful rule of thumb: running a model costs roughly **2 calculations per parameter for every token**, a multiply and an add. An 8-billion-parameter model needs about 16 billion calculations to produce **one** token. Training costs several times more, because of the backward pass. That's why AI runs on GPUs, and why bigger models are slower and more expensive.
+
+## From here to transformers
+
+An LLM is this same machinery, scaled up and arranged cleverly:
+
+- The input text is turned into tokens, and each token into a vector of numbers, its **embedding**.
+- The vectors pass through dozens of **layers**. Each layer has an **attention** part, which lets each token gather information from the other tokens, and a **feed-forward** part, which is exactly the neurons from this lesson: weighted sums and switches, applied to each token.
+- The last layer gives a score for every token in the vocabulary, turned into probabilities for the next token.
+- All the weights are learned with backpropagation and gradient descent, using the cross-entropy loss from [Training, Loss and Gradient Descent](./training-and-loss.mdx).
+
+The one new ingredient is attention, and it gets its own lesson: [Attention and Transformers](../how-llms-work/attention-and-transformers.mdx).
+
+## In the interview
+
+A common follow-up to "what is gradient descent?" is "how does a neural network learn?". Answer with the forward pass, the loss, backpropagation passing the blame backwards, and the gradient descent step. See [ML Basics](../../ai-interviews/questions/ml-basics.mdx#what-is-gradient-descent), and [How do transformers work?](../../ai-interviews/questions/llm-fundamentals.mdx#how-do-transformers-work) for how it connects to LLMs.
+
+<Callout title="Remember this" type="success">
+  - A **neuron** = inputs × **weights**, plus a **bias**, through a **switch** (activation, like ReLU or sigmoid). Weights and biases are the **parameters**.
+  - Without the switch, any number of layers collapses into one straight-line model. The switch lets networks learn curved, complex patterns.
+  - One neuron draws one straight line, so it can't do **XOR**. Two **layers** can. Deeper layers build on simpler patterns from earlier layers.
+  - **Backpropagation**: forward pass, loss, then pass the **blame backwards**, so each weight learns its share of the mistake. Then a gradient descent step.
+  - A layer is a **matrix multiplication**: thousands of independent sums, perfect for **GPUs**. Running costs about **2 calculations per parameter per token**.
+  - A transformer = embeddings → layers of **attention + feed-forward neurons** → next-token probabilities, trained the same way.
+</Callout>

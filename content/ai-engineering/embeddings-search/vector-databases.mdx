@@ -2,11 +2,325 @@
 title: "Vector Databases"
 description: "Where embeddings live, and how you search them."
 icon: Database
-planned: true
 ---
 
-- What a vector database stores
-- pgvector vs a dedicated vector database
-- Filtering by metadata
-- Vector database vs relational database
-- Updating and deleting embeddings
+Once you have embeddings, you need somewhere to keep them: a place that stores millions of vectors, finds the closest ones to a query in milliseconds, respects filters like "only this team's documents", and stays correct as documents change and get deleted. That's a **vector database**. This lesson covers what it stores, how to choose one, how to use one with real SQL in Postgres, the filtering trap that catches almost everyone, and how to keep the vectors in sync with your documents.
+
+## What a vector database stores
+
+Each row, often called a **record** or **point**, holds four things:
+
+| Field | Example | Why it's there |
+| --- | --- | --- |
+| **id** | `doc-42#3` | A **stable** id, so you can update or delete this exact chunk later |
+| **vector** | 1,536 numbers | What the search compares |
+| **metadata** | `{ team: "support", lang: "en", updated: "2026-11-02" }` | For **filters**, and for showing where a result came from |
+| **text** | "Refunds take 5 to 7 days..." | The chunk itself, to put in the prompt. Some systems store only a pointer to it |
+
+And it does four jobs:
+
+1. **Upsert**: insert a record, or replace the one with the same id.
+2. **Delete**: by id, or by a filter like "everything from document 42".
+3. **Search**: the top k records closest to a query vector, optionally **filtered** by metadata.
+4. **Index**: keep a structure that makes search fast without comparing against every vector. That's an **ANN index**, covered in [How Vector Search Stays Fast](./ann-indexes.mdx).
+
+In an AI app, it sits in two flows: indexing, when documents change, and searching, for every question:
+
+```mermaid
+flowchart LR
+  subgraph Write ["Indexing: when documents change"]
+    Doc["Document"]:::storage --> Chunk["Chunk + hash"]:::service --> Emb1["Embedding model"]:::external --> Up["Upsert by chunk id"]:::service
+  end
+  subgraph Read ["Searching: for each question"]
+    Q["Question"]:::client --> Emb2["Embedding model"]:::external --> S["Top-k search<br/>with a metadata filter"]:::service
+  end
+  Up --> VDB[("Vector database<br/>id, vector, metadata, text")]:::db
+  S --> VDB
+```
+
+## pgvector or a dedicated vector database?
+
+You have two broad choices:
+
+- **Vector search inside a database you already run.** The best known is **pgvector**, an extension that adds a vector column and vector indexes to Postgres. Other databases and search engines have added similar features.
+- **A dedicated vector database**: a system built only for this, either a hosted service or open-source software you run yourself.
+
+| | pgvector (in Postgres) | A dedicated vector database |
+| --- | --- | --- |
+| Setup | An extension on the database you have | A new system to run, or a new service to pay for |
+| Your other data | Same database: **join** with users, permissions and documents, in **one transaction** | Kept in sync separately |
+| Comfortable size | Up to several million vectors on one server, more with tuning | Hundreds of millions to billions, spread across machines |
+| Filtering and hybrid search | Possible, with care (see below) | Usually built in and tuned |
+| Best when | You already run Postgres, and want one less system | Huge scale, very high query rates, heavy filtering, or a team that wants it managed |
+
+**The usual advice: start with what you already run.** If you have Postgres, start with pgvector, and move when you can name the limit you hit. The System Design track compares the main products: [Vector Databases](../../system-design/advanced-components/vector-databases.mdx).
+
+## pgvector, step by step
+
+A table for RAG chunks, ready for updates and filters:
+
+```sql
+CREATE EXTENSION IF NOT EXISTS vector;
+
+CREATE TABLE chunks (
+    id           text PRIMARY KEY,          -- stable: document id + chunk number, like 'doc-42#3'
+    document_id  text NOT NULL,
+    team         text NOT NULL,             -- metadata to filter on
+    content      text NOT NULL,             -- the chunk's text, for the prompt
+    content_hash text NOT NULL,             -- to skip re-embedding text that didn't change
+    model        text NOT NULL,             -- which embedding model made the vector
+    embedding    vector(1536) NOT NULL,     -- the size must match the embedding model
+    updated_at   timestamptz NOT NULL DEFAULT now()
+);
+
+-- An HNSW index that compares by cosine distance.
+CREATE INDEX ON chunks USING hnsw (embedding vector_cosine_ops);
+
+-- Normal indexes for the columns you filter and delete by.
+CREATE INDEX ON chunks (team);
+CREATE INDEX ON chunks (document_id);
+```
+
+**Upsert** a chunk: insert it, or update it if the id already exists. The app passes the values as parameters (`$1`, `$2`...). The vector goes in as text like `'[0.012,-0.034,...]'`, or through a small pgvector helper library for your language:
+
+```sql
+INSERT INTO chunks (id, document_id, team, content, content_hash, model, embedding)
+VALUES ($1, $2, $3, $4, $5, $6, $7)
+ON CONFLICT (id) DO UPDATE SET
+    content      = EXCLUDED.content,
+    content_hash = EXCLUDED.content_hash,
+    model        = EXCLUDED.model,
+    embedding    = EXCLUDED.embedding,
+    updated_at   = now();
+```
+
+**Search**: the 5 closest chunks for one team. `<=>` is cosine **distance**, so smaller is closer, and 1 minus it is the cosine similarity:
+
+```sql
+SELECT id, content, 1 - (embedding <=> $1) AS similarity
+FROM chunks
+WHERE team = $2
+ORDER BY embedding <=> $1
+LIMIT 5;
+```
+
+**Delete**: a whole document, or just the chunks a document no longer has after it was re-chunked:
+
+```sql
+-- The document was deleted.
+DELETE FROM chunks WHERE document_id = $1;
+
+-- The document was edited and re-chunked. $2 is the list of chunk ids it has now.
+DELETE FROM chunks WHERE document_id = $1 AND NOT (id = ANY($2));
+```
+
+The operators and index types fit together like this. **The index must be built for the same measure you search with**, or Postgres can't use it:
+
+| Measure | Operator | Index operator class |
+| --- | --- | --- |
+| Cosine distance | `<=>` | `vector_cosine_ops` |
+| Euclidean distance | `<->` | `vector_l2_ops` |
+| Negative dot product | `<#>` | `vector_ip_ops` |
+
+Two size limits to know: pgvector's indexes take vectors of **up to 2,000 dimensions**. For bigger vectors, either ask the model for fewer dimensions (see [Embeddings in Depth](./embeddings.mdx#shortening-vectors)), or store them as `halfvec`, pgvector's 2-byte number type, which can be indexed up to 4,000 dimensions and halves the storage.
+
+## Filtering: during the search, not after it
+
+This is the trap almost everyone hits once. You want "the 5 closest chunks **that this user's team may see**". There are two ways to combine the filter with the search:
+
+- **Filter during the search**: only matching records are considered, and you get the 5 best of **those**.
+- **Search, then filter**: find the 5 closest overall, then drop the ones that don't match. If the closest results all belong to other teams, you're left with fewer than 5, or **nothing**, even though good matches exist.
+
+Here's a tiny in-memory vector store that does both, plus upserts and deletes:
+
+```js tab="JavaScript" tab-group="lang"
+const dot = (a, b) => a.reduce((sum, x, i) => sum + x * b[i], 0);
+const normalize = (a) => {
+    const length = Math.sqrt(dot(a, a));
+    return a.map((x) => x / length);
+};
+
+// A tiny in-memory vector store: id -> { vector, metadata, text }.
+class TinyVectorStore {
+    constructor() {
+        this.rows = new Map();
+    }
+
+    // Insert, or replace the row with the same id.
+    upsert(id, vector, metadata, text) {
+        this.rows.set(id, { vector: normalize(vector), metadata, text });
+    }
+
+    delete(id) {
+        this.rows.delete(id);
+    }
+
+    // The right way: filter DURING the search, then take the top k.
+    search(query, k, where = () => true) {
+        const q = normalize(query);
+        return [...this.rows]
+            .filter(([, row]) => where(row.metadata))
+            .map(([id, row]) => ({ id, score: dot(q, row.vector) }))
+            .sort((a, b) => b.score - a.score)
+            .slice(0, k);
+    }
+
+    // The trap: take the top k first, THEN filter. Matching rows can be lost.
+    searchThenFilter(query, k, where) {
+        return this.search(query, k).filter(({ id }) => where(this.rows.get(id).metadata));
+    }
+}
+
+const show = (label, results) =>
+    console.log(label, results.map((r) => `${r.id} ${r.score.toFixed(2)}`).join(", ") || "(nothing)");
+
+// Made-up vectors: [refunds, shipping, pricing].
+const store = new TinyVectorStore();
+store.upsert("support/refunds#1", [0.9, 0.1, 0.1], { team: "support" }, "Refunds take 5 to 7 days.");
+store.upsert("support/refunds#2", [0.8, 0.2, 0.2], { team: "support" }, "Refunds go back to the original card.");
+store.upsert("support/shipping#1", [0.1, 0.9, 0.1], { team: "support" }, "Orders ship within 2 days.");
+store.upsert("sales/pricing#1", [0.6, 0.0, 0.7], { team: "sales" }, "Yearly plans get a refund if canceled early.");
+store.upsert("sales/pricing#2", [0.4, 0.1, 0.9], { team: "sales" }, "Enterprise pricing is on request.");
+
+const query = [1.0, 0.0, 0.3]; // "Can I get my money back?", asked by someone on the sales team
+const salesOnly = (metadata) => metadata.team === "sales";
+
+show("filter during search:", store.search(query, 2, salesOnly));
+show("search, then filter: ", store.searchThenFilter(query, 2, salesOnly));
+
+// A document changed: same id, new text and vector. Another one was deleted.
+store.upsert("sales/pricing#1", [0.2, 0.0, 0.9], { team: "sales" }, "Yearly plans can't be refunded.");
+store.delete("sales/pricing#2");
+show("after upsert + delete:", store.search(query, 2, salesOnly));
+// filter during search: sales/pricing#1 0.84, sales/pricing#2 0.65
+// search, then filter:  (nothing)
+// after upsert + delete: sales/pricing#1 0.49
+```
+
+```python tab="Python" tab-group="lang"
+import math
+
+
+def dot(a, b):
+    return sum(x * y for x, y in zip(a, b))
+
+
+def normalize(a):
+    length = math.sqrt(dot(a, a))
+    return [x / length for x in a]
+
+
+# A tiny in-memory vector store: id -> { vector, metadata, text }.
+class TinyVectorStore:
+    def __init__(self):
+        self.rows = {}
+
+    # Insert, or replace the row with the same id.
+    def upsert(self, row_id, vector, metadata, text):
+        self.rows[row_id] = {"vector": normalize(vector), "metadata": metadata, "text": text}
+
+    def delete(self, row_id):
+        self.rows.pop(row_id, None)
+
+    # The right way: filter DURING the search, then take the top k.
+    def search(self, query, k, where=lambda metadata: True):
+        q = normalize(query)
+        scored = [{"id": row_id, "score": dot(q, row["vector"])}
+                  for row_id, row in self.rows.items() if where(row["metadata"])]
+        scored.sort(key=lambda r: r["score"], reverse=True)
+        return scored[:k]
+
+    # The trap: take the top k first, THEN filter. Matching rows can be lost.
+    def search_then_filter(self, query, k, where):
+        return [r for r in self.search(query, k) if where(self.rows[r["id"]]["metadata"])]
+
+
+def show(label, results):
+    print(label, ", ".join(f"{r['id']} {r['score']:.2f}" for r in results) or "(nothing)")
+
+
+# Made-up vectors: [refunds, shipping, pricing].
+store = TinyVectorStore()
+store.upsert("support/refunds#1", [0.9, 0.1, 0.1], {"team": "support"}, "Refunds take 5 to 7 days.")
+store.upsert("support/refunds#2", [0.8, 0.2, 0.2], {"team": "support"}, "Refunds go back to the original card.")
+store.upsert("support/shipping#1", [0.1, 0.9, 0.1], {"team": "support"}, "Orders ship within 2 days.")
+store.upsert("sales/pricing#1", [0.6, 0.0, 0.7], {"team": "sales"}, "Yearly plans get a refund if canceled early.")
+store.upsert("sales/pricing#2", [0.4, 0.1, 0.9], {"team": "sales"}, "Enterprise pricing is on request.")
+
+query = [1.0, 0.0, 0.3]  # "Can I get my money back?", asked by someone on the sales team
+sales_only = lambda metadata: metadata["team"] == "sales"
+
+show("filter during search:", store.search(query, 2, sales_only))
+show("search, then filter: ", store.search_then_filter(query, 2, sales_only))
+
+# A document changed: same id, new text and vector. Another one was deleted.
+store.upsert("sales/pricing#1", [0.2, 0.0, 0.9], {"team": "sales"}, "Yearly plans can't be refunded.")
+store.delete("sales/pricing#2")
+show("after upsert + delete:", store.search(query, 2, sales_only))
+# filter during search: sales/pricing#1 0.84, sales/pricing#2 0.65
+# search, then filter:  (nothing)
+# after upsert + delete: sales/pricing#1 0.49
+```
+
+The two support refund chunks are the closest overall, so "search, then filter" finds them, throws them away, and returns **nothing**. Filtering during the search returns the two sales chunks. When the filter is about **permissions**, getting this wrong also means a user sees fewer results than they should, or, if someone "fixes" it by dropping the filter, results they **shouldn't** see.
+
+### How pgvector handles filters
+
+pgvector's approximate indexes find a set of nearest candidates first, and Postgres applies the `WHERE` filter to those candidates. By default, the index only looks at a limited number of candidates (40, set by `hnsw.ef_search`). So with a filter that matches 10% of rows, you'd get about 4 results, not 5. That's the "search, then filter" trap, inside the database. The fixes:
+
+```sql
+-- pgvector 0.8 and later: keep scanning the index until enough rows pass the filter.
+SET hnsw.iterative_scan = strict_order;  -- 'relaxed_order' is faster, but results can be slightly out of order
+
+-- Or look at more candidates per search: better results, a bit slower.
+SET hnsw.ef_search = 200;
+```
+
+- **Iterative index scans** (pgvector 0.8 and later) are the main fix. They're **off** by default, so turn them on. A limit (`hnsw.max_scan_tuples`) stops a very rare filter from scanning forever.
+- **Very selective filters** (one customer's 300 chunks): an ordinary index on the filter column lets Postgres find those rows and compare all of them exactly, which is fast and perfectly accurate.
+- **A few big, fixed groups** (a handful of tenants): a separate index per group, using a partial index or table partitioning.
+
+Dedicated vector databases usually filter **inside** the index search, which is one reason teams with heavy filtering move to one.
+
+## Keeping vectors in sync with documents
+
+Your documents change. The vectors are a **copy** made from them, so they go stale unless you update them. The pieces that make it work:
+
+- **Stable chunk ids.** Use the document id plus the chunk's position, like `doc-42#3`. Random ids make it impossible to replace "the same chunk" later.
+- **Hashes to skip work.** Store a hash of each chunk's text. When a document changes, re-chunk it, compare the hashes, and **re-embed only the chunks that changed**. A typo fix in one paragraph then costs one embedding, not a hundred.
+- **Upsert, then clean up.** Upsert the new and changed chunks, then delete the document's chunks that no longer exist (the `NOT (id = ANY($2))` query above).
+- **Delete quickly.** When a document is deleted, delete all its chunks **by document id**, right away. A deleted document that's still searchable is a privacy bug, and it can leak into answers.
+- **Change events, or a sync job.** Either the source system sends "document changed" events, or a scheduled job compares what's in the vector store with what's in the source.
+
+### Soft deletes and compaction
+
+Most vector indexes don't really remove a deleted vector at once. They mark it as deleted, a **tombstone**, and skip it during search, then clean up later. After many updates and deletes, search can get slower or slightly less accurate, until the index is **compacted** or rebuilt. In Postgres that's `VACUUM` (and occasionally `REINDEX` for an index that has seen a lot of churn). Dedicated databases do it in the background, or with an "optimize" command.
+
+Some apps also add their own **soft delete**: a `deleted_at` column that searches filter out, so a mistake can be undone. That's fine for a short grace period, but it's still searchable data. For privacy, deleted content must really be deleted, from the table and, after compaction, from the index.
+
+## A vector database vs a relational one
+
+They answer different questions:
+
+| | Relational database | Vector database |
+| --- | --- | --- |
+| The question | "Which rows **exactly** match?" `WHERE customer_id = 42` | "Which records are **most similar** to this?" |
+| Index | B-tree, for exact matches and ranges | HNSW or IVF, for nearest neighbors |
+| Answers | Exact | Usually **approximate**: almost always the true nearest, not guaranteed |
+| Strengths | Joins, transactions, constraints, consistency | Fast similarity search at huge scale, filters, often hybrid search |
+
+They aren't either-or. pgvector puts both in one database. And even with a dedicated vector database, your users, permissions and source documents usually still live in a relational one: the vector database holds a searchable **copy**.
+
+## In the interview
+
+"Vector database vs relational database?" and "How do you update and delete embeddings?" both come up. The crisp answers are in [Embeddings and Vector Databases](../../ai-interviews/questions/embeddings-and-vector-databases.mdx#vector-database-vs-relational-database), including [updates and deletes](../../ai-interviews/questions/embeddings-and-vector-databases.mdx#how-do-you-update-and-delete-embeddings). How the index makes search fast is [What is a vector index?](../../ai-interviews/questions/embeddings-and-vector-databases.mdx#what-is-a-vector-index).
+
+<Callout title="Remember this" type="success">
+  - A record = **stable id + vector + metadata + text**. The jobs: upsert, delete, filtered top-k search, and an ANN index.
+  - **Start with what you run.** Postgres → **pgvector**, with joins and transactions next to your data. Move to a dedicated vector database for huge scale, high query rates or heavy filtering.
+  - pgvector: `vector(n)` column, HNSW index with the **same measure** you query with (`<=>` cosine distance, `<->` Euclidean, `<#>` negative dot product). Indexes take up to 2,000 dimensions, or 4,000 as `halfvec`.
+  - **Filter during the search, not after.** In pgvector, turn on **iterative index scans** (0.8+), or raise `ef_search`.
+  - Sync: stable chunk ids, **hashes** to skip unchanged text, upsert, delete chunks that disappeared, and delete whole documents **fast**.
+  - Deletes leave **tombstones** until compaction (`VACUUM` in Postgres). Privacy needs real deletes.
+  - Relational = exact matches and joins. Vector = "most similar", usually approximate. pgvector gives you both.
+</Callout>

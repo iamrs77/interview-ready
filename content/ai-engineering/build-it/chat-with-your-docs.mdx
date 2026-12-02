@@ -2,10 +2,815 @@
 title: "Chat with Your Docs"
 description: "A complete RAG app, built step by step."
 icon: FileSearch
-planned: true
 ---
 
-- Load and chunk the documents
-- Embed and store them
-- Answer questions with citations
-- Test it with a small eval set
+This project puts the whole RAG section together into one small, finished app. It's a help assistant for **Nimbus**, a made-up note-taking app. Ask it a question, and it answers from Nimbus's help docs, cites the sections it used, and says "I couldn't find this" when the docs don't cover the question. It also comes with an **eval set**, so you can prove it works and notice when a change breaks it. [A Basic RAG Pipeline](../rag/basic-pipeline.mdx) showed the seven steps with four short articles. This project adds what a real app needs: Markdown docs with headings, chunks with a size limit, an index saved to disk, citation checks and an eval. It's also the project [Talking About Your Projects](../../ai-interviews/your-projects.mdx#no-ai-project-yet) suggests building if you don't have one yet.
+
+## What you'll build
+
+> "Build an assistant that answers questions about our product from our help docs, and shows where each answer came from."
+
+- **Indexing:** read every Markdown file in a `docs/` folder, cut it into chunks along its headings, embed the chunks in batches, and save everything to `index.json`. Embed again only when the docs or settings change.
+- **Answering:** `node app.js "your question"` prints an answer with citations like `[1]`, and a list of the sections it used, with links.
+- **Grounded:** the model may only use the docs. If nothing relevant is found, the app says "I couldn't find this in the Nimbus docs." without calling the model at all.
+- **Checked:** citations that point to a source the model was never given are removed. An answer with no valid citation is not shown.
+- **Measured:** `eval.js` runs 7 questions and reports how often retrieval found the right section, and how many answers passed.
+
+You need Node.js 22 or later, or Python 3.10 or later, and three environment variables, as in [Your First API Call](../llm-apis/first-api-call.mdx): `OPENAI_API_KEY`, `OPENAI_MODEL` and `OPENAI_EMBEDDING_MODEL` (for example `text-embedding-3-small`). Install the SDK with `npm install openai` or `pip install openai`. In JavaScript, also run `npm pkg set type=module`, so Node reads the files as ES modules. The project has four parts:
+
+```text
+nimbus-help/
+  docs/          the help articles: billing.md, sync.md, security.md
+  app.js         indexing and answering (app.py in Python)
+  eval.js        the eval set and its scores (eval.py)
+  index.json     written by app.js: every chunk with its vector
+```
+
+## Plan
+
+```mermaid
+flowchart LR
+  subgraph Indexing["Indexing: when the docs change"]
+    Docs["docs/*.md"]:::storage --> Chunk["Chunk by heading,<br/>max 40 words"]:::service --> Embed["Embed in batches"]:::service --> Index["index.json"]:::db
+  end
+  subgraph Answering["Answering: every question"]
+    Q["Question"]:::client --> Retrieve["Embed it,<br/>top 3 chunks"]:::service --> Model["LLM with<br/>numbered sources"]:::service --> Check["Check citations"]:::service --> A["Answer + links"]:::client
+  end
+  Index --> Retrieve
+```
+
+The choices, and why:
+
+| Decision | Our choice | Why |
+| --- | --- | --- |
+| Chunking | By heading, then by paragraph and sentence, up to 40 words | Each help section is about one thing. 40 words is tiny because our docs are tiny. For real docs, start around 300 to 800 tokens ([Chunking](../rag/chunking.mdx)) |
+| What gets embedded | The section's title plus its text | "Plans and billing > Refunds: Monthly plans are not refunded" carries more meaning than the bare sentence |
+| Store | A list in memory, saved as JSON | A few thousand chunks are searched in milliseconds. The table in step 3 says when to move to a vector database |
+| Retrieval | Top 3, minimum score 0.3 | Enough to cover a two-part question. The minimum depends on the embedding model: tune it with the eval |
+| Grounding | Numbered sources, "cite like [1]", an exact "I couldn't find this" sentence | The model has a way out, and code can check what it cites ([Citations and Grounding](../rag/citations.mdx)) |
+
+## Steps 1 and 2: the docs, cut into chunks
+
+Here are the three help articles. In the app they are files in `docs/`: `billing.md`, `sync.md` and `security.md`, and the file name becomes the document's id. On this page they are inline, so you can run the chunker right here.
+
+The chunker is the structure-aware splitter from [Chunking](../rag/chunking.mdx#splitting-along-structure), made a little smaller. It cuts at the `##` headings first. A section that's still over the limit is cut into paragraphs, and a paragraph that's still too long is cut into sentences. Then it packs small neighboring pieces back together, up to the limit. Every chunk gets a **stable id** like `billing#2`, a title that says where it sits, and a link straight to its heading:
+
+```js tab="JavaScript" tab-group="lang"
+const docs = [
+    {
+        id: "billing",
+        markdown: `# Plans and billing
+## Plans
+Nimbus has three plans. Free includes 3 notebooks and 100 MB of storage. Pro costs $8 a month or $80 a year, with unlimited notebooks and 20 GB of storage.
+
+Team costs $12 per member per month. It adds shared notebooks, admin controls and priority support.
+## Refunds
+You can cancel any time in Settings > Billing. Yearly plans cancelled within 14 days of payment get a full refund. Monthly plans are not refunded, but Pro features stay on until the end of the month you paid for.`,
+    },
+    {
+        id: "sync",
+        markdown: `# Sync and offline
+## How sync works
+Your notes sync within a few seconds whenever you are online. If you edit the same note on two devices while offline, Nimbus keeps both versions and marks the note as Conflict, so you can choose which one to keep.
+## Offline mode
+The desktop and mobile apps work offline. The web app needs an internet connection. Changes made offline sync automatically when you reconnect.`,
+    },
+    {
+        id: "security",
+        markdown: `# Security
+## Encryption
+All notes are encrypted in transit and at rest. On Pro and Team plans, you can turn on end-to-end encryption for chosen notebooks.
+
+If you lose your recovery key, end-to-end encrypted notes cannot be recovered, not even by Nimbus support.
+## Two-factor sign-in
+Turn on two-factor sign-in in Settings > Security. Nimbus supports authenticator apps and hardware security keys.`,
+    },
+];
+
+const MAX_WORDS = 40; // tiny docs, tiny chunks. For real docs, start around 300 to 800 tokens.
+
+const countWords = (text) => text.split(/\s+/).filter(Boolean).length;
+const slugify = (heading) => heading.toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-|-$/g, "");
+
+// Cut a Markdown document at its ## headings. Keep the # title for every section.
+function splitSections(markdown) {
+    let title = "";
+    const sections = [];
+    for (const line of markdown.split("\n")) {
+        if (line.startsWith("# ")) title = line.slice(2);
+        else if (line.startsWith("## ")) sections.push({ heading: line.slice(3), lines: [] });
+        else if (sections.length > 0) sections[sections.length - 1].lines.push(line);
+    }
+    return { title, sections: sections.map((s) => ({ heading: s.heading, text: s.lines.join("\n").trim() })) };
+}
+
+// A section over the limit: cut it into paragraphs, and long paragraphs into sentences.
+// Then pack small neighbors back together, up to maxWords.
+function splitText(text, maxWords) {
+    if (countWords(text) <= maxWords) return [text];
+    const pieces = text.split(/\n\n+/).flatMap((paragraph) =>
+        countWords(paragraph) <= maxWords ? [paragraph] : paragraph.split(/(?<=[.!?])\s+/),
+    );
+    const packed = [];
+    for (const piece of pieces) {
+        const last = packed[packed.length - 1];
+        if (last !== undefined && countWords(last) + countWords(piece) <= maxWords) {
+            packed[packed.length - 1] = `${last} ${piece}`;
+        } else {
+            packed.push(piece);
+        }
+    }
+    return packed;
+}
+
+function chunkDocument(doc) {
+    const { title, sections } = splitSections(doc.markdown);
+    const chunks = [];
+    for (const section of sections) {
+        for (const text of splitText(section.text, MAX_WORDS)) {
+            chunks.push({
+                id: `${doc.id}#${chunks.length}`,
+                title: `${title} > ${section.heading}`,
+                url: `/docs/${doc.id}#${slugify(section.heading)}`,
+                text,
+            });
+        }
+    }
+    return chunks;
+}
+
+const chunks = docs.flatMap(chunkDocument);
+for (const chunk of chunks) {
+    console.log(`${chunk.id.padEnd(11)} ${String(countWords(chunk.text)).padStart(2)} words  ${chunk.title}  ${chunk.url}`);
+}
+// billing#0   30 words  Plans and billing > Plans  /docs/billing#plans
+// billing#1   16 words  Plans and billing > Plans  /docs/billing#plans
+// billing#2   40 words  Plans and billing > Refunds  /docs/billing#refunds
+// sync#0      40 words  Sync and offline > How sync works  /docs/sync#how-sync-works
+// sync#1      22 words  Sync and offline > Offline mode  /docs/sync#offline-mode
+// security#0  40 words  Security > Encryption  /docs/security#encryption
+// security#1  16 words  Security > Two-factor sign-in  /docs/security#two-factor-sign-in
+```
+
+```python tab="Python" tab-group="lang"
+import re
+
+docs = [
+    {
+        "id": "billing",
+        "markdown": """# Plans and billing
+## Plans
+Nimbus has three plans. Free includes 3 notebooks and 100 MB of storage. Pro costs $8 a month or $80 a year, with unlimited notebooks and 20 GB of storage.
+
+Team costs $12 per member per month. It adds shared notebooks, admin controls and priority support.
+## Refunds
+You can cancel any time in Settings > Billing. Yearly plans cancelled within 14 days of payment get a full refund. Monthly plans are not refunded, but Pro features stay on until the end of the month you paid for.""",
+    },
+    {
+        "id": "sync",
+        "markdown": """# Sync and offline
+## How sync works
+Your notes sync within a few seconds whenever you are online. If you edit the same note on two devices while offline, Nimbus keeps both versions and marks the note as Conflict, so you can choose which one to keep.
+## Offline mode
+The desktop and mobile apps work offline. The web app needs an internet connection. Changes made offline sync automatically when you reconnect.""",
+    },
+    {
+        "id": "security",
+        "markdown": """# Security
+## Encryption
+All notes are encrypted in transit and at rest. On Pro and Team plans, you can turn on end-to-end encryption for chosen notebooks.
+
+If you lose your recovery key, end-to-end encrypted notes cannot be recovered, not even by Nimbus support.
+## Two-factor sign-in
+Turn on two-factor sign-in in Settings > Security. Nimbus supports authenticator apps and hardware security keys.""",
+    },
+]
+
+MAX_WORDS = 40  # tiny docs, tiny chunks. For real docs, start around 300 to 800 tokens.
+
+
+def count_words(text):
+    return len(text.split())
+
+
+def slugify(heading):
+    return re.sub(r"[^a-z0-9]+", "-", heading.lower()).strip("-")
+
+
+# Cut a Markdown document at its ## headings. Keep the # title for every section.
+def split_sections(markdown):
+    title, sections = "", []
+    for line in markdown.split("\n"):
+        if line.startswith("# "):
+            title = line[2:]
+        elif line.startswith("## "):
+            sections.append({"heading": line[3:], "lines": []})
+        elif sections:
+            sections[-1]["lines"].append(line)
+    return title, [{"heading": s["heading"], "text": "\n".join(s["lines"]).strip()} for s in sections]
+
+
+# A section over the limit: cut it into paragraphs, and long paragraphs into sentences.
+# Then pack small neighbors back together, up to max_words.
+def split_text(text, max_words):
+    if count_words(text) <= max_words:
+        return [text]
+    pieces = []
+    for paragraph in re.split(r"\n\n+", text):
+        if count_words(paragraph) <= max_words:
+            pieces.append(paragraph)
+        else:
+            pieces.extend(re.split(r"(?<=[.!?])\s+", paragraph))
+    packed = []
+    for piece in pieces:
+        if packed and count_words(packed[-1]) + count_words(piece) <= max_words:
+            packed[-1] = f"{packed[-1]} {piece}"
+        else:
+            packed.append(piece)
+    return packed
+
+
+def chunk_document(doc):
+    title, sections = split_sections(doc["markdown"])
+    chunks = []
+    for section in sections:
+        for text in split_text(section["text"], MAX_WORDS):
+            chunks.append({
+                "id": f"{doc['id']}#{len(chunks)}",
+                "title": f"{title} > {section['heading']}",
+                "url": f"/docs/{doc['id']}#{slugify(section['heading'])}",
+                "text": text,
+            })
+    return chunks
+
+
+chunks = [chunk for doc in docs for chunk in chunk_document(doc)]
+for chunk in chunks:
+    print(f"{chunk['id']:<11} {count_words(chunk['text']):>2} words  {chunk['title']}  {chunk['url']}")
+# billing#0   30 words  Plans and billing > Plans  /docs/billing#plans
+# billing#1   16 words  Plans and billing > Plans  /docs/billing#plans
+# billing#2   40 words  Plans and billing > Refunds  /docs/billing#refunds
+# sync#0      40 words  Sync and offline > How sync works  /docs/sync#how-sync-works
+# sync#1      22 words  Sync and offline > Offline mode  /docs/sync#offline-mode
+# security#0  40 words  Security > Encryption  /docs/security#encryption
+# security#1  16 words  Security > Two-factor sign-in  /docs/security#two-factor-sign-in
+```
+
+Seven chunks. Only the Plans section was over 40 words, so it was cut at its paragraph break into `billing#0` and `billing#1`. Both keep the title "Plans and billing > Plans" and the same link, so an answer from either one points the user to the right heading. Every other section fits in one chunk, so each answer stays together with its heading. Change `MAX_WORDS` to 20 and run it again to see sentences being split and packed. One sentence in `sync#1` stays longer than 20 words: this smaller splitter never cuts inside a sentence, while the one in Chunking falls back to cutting words.
+
+## Step 3: embed and save the index
+
+Embedding is where the app starts calling the API, so from here on the code lives in `app.js`. You'll see it in full in step 6. These are the decisions it makes:
+
+- **Embed the title with the text.** Each chunk is sent as `"Plans and billing > Refunds: You can cancel..."`. A short chunk on its own often doesn't say what it's about.
+- **Batch the requests.** `embedAll` sends 100 chunks per request, as in [Embeddings in Depth](../embeddings-search/embeddings.mdx#embedding-many-texts-batching). OpenAI's embeddings endpoint accepts up to 2,048 inputs and 300,000 tokens per request, and each input can be up to 8,192 tokens, so 100 short chunks is far from every limit. A big job will still hit **rate limits**, so keep the SDK's automatic retries on ([Rate Limits, Errors and Retries](../llm-apis/errors-and-retries.mdx#the-sdk-already-retries-for-you)).
+- **Embed once, not on every run.** `loadIndex` saves the chunks and vectors to `index.json`, with a **fingerprint**: a hash of the embedding model, the chunk size and the text of every document. On the next run, if the fingerprint matches, it loads the file and makes no embedding calls. If anything changed, it rebuilds. Changing the embedding model must rebuild everything, because vectors from two models can't be compared ([Changing the model means re-embedding everything](../embeddings-search/embeddings.mdx#changing-the-model-means-re-embedding-everything)).
+
+Rebuilding the whole index on any change is fine for a few hundred chunks. For more, store a hash per chunk and re-embed only the chunks whose text changed, as [Vector Databases](../embeddings-search/vector-databases.mdx#keeping-vectors-in-sync-with-documents) shows.
+
+### When to swap the list for a vector database
+
+The list in `index.json` is a real, working store. Searching it means comparing the question with every chunk, which is fast for small collections. Move to a vector database, or to pgvector in the Postgres you already run, when you hit one of these:
+
+| Keep the list when... | Move to a vector database when... |
+| --- | --- |
+| You have up to a few tens of thousands of chunks | You have hundreds of thousands or more, and need an [approximate index](../embeddings-search/ann-indexes.mdx) to stay fast |
+| One process answers questions | Several servers must share one index |
+| The docs change rarely, and a full rebuild is cheap | Documents change all day, and you need to update and delete single chunks |
+| Every user may see every document | Users may only see some documents, so you must [filter during the search](../embeddings-search/vector-databases.mdx#filtering-during-the-search-not-after-it) |
+
+Only `loadIndex` and `retrieve` would change. The chunking, the prompt and the citation check stay the same.
+
+## Step 4: retrieve and answer
+
+To answer, `retrieve` embeds the question with the **same** model, scores every chunk with the dot product (the vectors have length 1, so that's the cosine similarity), drops chunks below 0.3, and keeps the top 3. If nothing is left, `answer` returns "I couldn't find this in the Nimbus docs." straight away. That's cheaper, and the model gets no chance to guess.
+
+Otherwise it calls the model with these instructions:
+
+```text
+You answer questions about Nimbus, a note-taking app, for its users.
+Use only the sources below. After each sentence, cite the sources it comes from, like [1] or [1][2].
+If the sources don't answer the question, reply exactly: "I couldn't find this in the Nimbus docs."
+```
+
+and this input, with the sources numbered, in tags, and the question last:
+
+```text
+<sources>
+[1] Plans and billing > Refunds: You can cancel any time in Settings > Billing. Yearly plans cancelled within 14 days of payment get a full refund. Monthly plans are not refunded, but Pro features stay on until the end of the month you paid for.
+[2] Plans and billing > Plans: Team costs $12 per member per month. It adds shared notebooks, admin controls and priority support.
+</sources>
+
+Question: Can I get a refund on a yearly plan?
+```
+
+Each part has a job, as [A Basic RAG Pipeline](../rag/basic-pipeline.mdx#step-6-build-the-prompt) explains: "only the sources" keeps the model on the docs, the citation rule lets code check the answer, and the exact sentence gives the model an honest way out that code can recognize.
+
+## Step 5: check the citations
+
+The model writes `[1]` and `[2]`, and your code turns those numbers back into sections and links. That's `checkCitations` in step 6. Two things can go wrong, and both are easy to catch in code:
+
+- **A citation that points nowhere.** The model cites `[4]` when it was given three sources. Remove the marker, and keep the rest.
+- **No valid citation at all.** The answer may come from the model's memory, not the docs. A docs bot shouldn't show it, so the app replaces it with "I couldn't find this" and logs a warning, so you can look at the case later.
+
+Here's what the check does with four replies you'll meet, for a question where three sources were sent:
+
+| The model's reply | What the check does |
+| --- | --- |
+| "Yearly plans cancelled within 14 days of payment get a full refund [1]." | Shows it, with source 1 and its link |
+| "Pro costs $80 a year [2][4]. Refunds are only for yearly plans [1]." | Removes `[4]`, because there is no source 4, and shows the rest with sources 1 and 2 |
+| "Yes, you can export any note to PDF from the File menu." | Hides it: no citation. Nimbus's docs never mention PDF export, so the model guessed from what note apps usually do |
+| "I couldn't find this in the Nimbus docs." | Shows it as it is. It's the honest way out, so it needs no citation |
+
+A valid number isn't proof, though: the model can cite `[1]` for a sentence that source 1 doesn't say. Checking that needs quotes or a judge, as [Citations and Grounding](../rag/citations.mdx#check-the-citations-in-code) shows.
+
+## Step 6: the whole app in one file
+
+Here is everything together. Save the three articles from the chunking demo as `docs/billing.md`, `docs/sync.md` and `docs/security.md`, then save this as `app.js` (or `app.py`):
+
+```js tab="JavaScript" tab-group="lang" noRun
+import { createHash } from "node:crypto";
+import { existsSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
+import OpenAI from "openai";
+
+const client = new OpenAI(); // reads OPENAI_API_KEY, and OPENAI_BASE_URL if it's set
+const MODEL = process.env.OPENAI_MODEL;
+const EMBEDDING_MODEL = process.env.OPENAI_EMBEDDING_MODEL; // for example "text-embedding-3-small"
+const MAX_WORDS = 40; // tiny docs, tiny chunks. For real docs, start around 300 to 800 tokens.
+export const NOT_FOUND = "I couldn't find this in the Nimbus docs.";
+const INSTRUCTIONS = [
+    "You answer questions about Nimbus, a note-taking app, for its users.",
+    "Use only the sources below. After each sentence, cite the sources it comes from, like [1] or [1][2].",
+    `If the sources don't answer the question, reply exactly: "${NOT_FOUND}"`,
+].join("\n");
+
+// Step 1: load every Markdown file in docs/. The file name is the document's id.
+function loadDocs(folder = "docs") {
+    return readdirSync(folder)
+        .filter((name) => name.endsWith(".md"))
+        .sort()
+        .map((name) => ({ id: name.slice(0, -3), markdown: readFileSync(`${folder}/${name}`, "utf8") }));
+}
+
+// Step 2: chunk, along the headings, up to MAX_WORDS.
+const countWords = (text) => text.split(/\s+/).filter(Boolean).length;
+const slugify = (heading) => heading.toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-|-$/g, "");
+
+function splitSections(markdown) {
+    let title = "";
+    const sections = [];
+    for (const line of markdown.split("\n")) {
+        if (line.startsWith("# ")) title = line.slice(2);
+        else if (line.startsWith("## ")) sections.push({ heading: line.slice(3), lines: [] });
+        else if (sections.length > 0) sections[sections.length - 1].lines.push(line);
+    }
+    return { title, sections: sections.map((s) => ({ heading: s.heading, text: s.lines.join("\n").trim() })) };
+}
+
+function splitText(text, maxWords) {
+    if (countWords(text) <= maxWords) return [text];
+    const pieces = text.split(/\n\n+/).flatMap((paragraph) =>
+        countWords(paragraph) <= maxWords ? [paragraph] : paragraph.split(/(?<=[.!?])\s+/),
+    );
+    const packed = [];
+    for (const piece of pieces) {
+        const last = packed[packed.length - 1];
+        if (last !== undefined && countWords(last) + countWords(piece) <= maxWords) {
+            packed[packed.length - 1] = `${last} ${piece}`;
+        } else {
+            packed.push(piece);
+        }
+    }
+    return packed;
+}
+
+function chunkDocument(doc) {
+    const { title, sections } = splitSections(doc.markdown);
+    const chunks = [];
+    for (const section of sections) {
+        for (const text of splitText(section.text, MAX_WORDS)) {
+            chunks.push({
+                id: `${doc.id}#${chunks.length}`,
+                title: `${title} > ${section.heading}`,
+                url: `/docs/${doc.id}#${slugify(section.heading)}`,
+                text,
+            });
+        }
+    }
+    return chunks;
+}
+
+// Step 3: embed in batches, and save the index with a fingerprint.
+async function embedAll(texts, batchSize = 100) {
+    const vectors = [];
+    for (let start = 0; start < texts.length; start += batchSize) {
+        const batch = texts.slice(start, start + batchSize);
+        const response = await client.embeddings.create({ model: EMBEDDING_MODEL, input: batch });
+        const items = [...response.data].sort((a, b) => a.index - b.index);
+        vectors.push(...items.map((item) => item.embedding));
+    }
+    return vectors;
+}
+
+export async function loadIndex(file = "index.json") {
+    const docs = loadDocs();
+    const fingerprint = createHash("sha256").update(JSON.stringify({ EMBEDDING_MODEL, MAX_WORDS, docs })).digest("hex");
+    if (existsSync(file)) {
+        const saved = JSON.parse(readFileSync(file, "utf8"));
+        if (saved.fingerprint === fingerprint) return saved.chunks; // nothing changed: no API calls
+    }
+    const chunks = docs.flatMap(chunkDocument);
+    const vectors = await embedAll(chunks.map((chunk) => `${chunk.title}: ${chunk.text}`));
+    const index = chunks.map((chunk, i) => ({ ...chunk, vector: vectors[i] }));
+    writeFileSync(file, JSON.stringify({ fingerprint, chunks: index }));
+    console.log(`Indexed ${index.length} chunks from ${docs.length} documents`);
+    return index;
+}
+
+// Step 4: retrieve and answer. The vectors have length 1, so the dot product is the cosine similarity.
+const dot = (a, b) => a.reduce((sum, x, i) => sum + x * b[i], 0);
+
+async function retrieve(index, question, k = 3, minScore = 0.3) {
+    const [queryVector] = await embedAll([question]);
+    return index
+        .map((chunk) => ({ ...chunk, score: dot(queryVector, chunk.vector) }))
+        .filter((chunk) => chunk.score >= minScore)
+        .sort((a, b) => b.score - a.score)
+        .slice(0, k);
+}
+
+// Step 5: keep only citations that point to a source the model was given.
+function checkCitations(text, hits) {
+    const warnings = [];
+    const used = new Set();
+    const cleaned = text.replace(/\s*\[(\d+)\]/g, (marker, number) => {
+        if (!hits[number - 1]) {
+            warnings.push(`removed [${number}]: there is no source ${number}`);
+            return "";
+        }
+        used.add(Number(number));
+        return marker;
+    });
+    const sources = [...used].sort((a, b) => a - b).map((n) => {
+        const { id, title, url } = hits[n - 1];
+        return { n, id, title, url };
+    });
+    const grounded = sources.length > 0 || text.trim() === NOT_FOUND;
+    if (!grounded) warnings.push("no valid citation, so the answer may not come from the docs");
+    return { text: cleaned, sources, grounded, warnings };
+}
+
+export async function answer(index, question) {
+    const hits = await retrieve(index, question);
+    if (hits.length === 0) return { text: NOT_FOUND, sources: [], hits, warnings: [] }; // no model call
+    const sources = hits.map((hit, i) => `[${i + 1}] ${hit.title}: ${hit.text}`).join("\n");
+    const response = await client.responses.create({
+        model: MODEL,
+        instructions: INSTRUCTIONS,
+        input: `<sources>\n${sources}\n</sources>\n\nQuestion: ${question}`,
+    });
+    const checked = checkCitations(response.output_text, hits);
+    if (!checked.grounded) return { text: NOT_FOUND, sources: [], hits, warnings: checked.warnings };
+    return { ...checked, hits };
+}
+
+// Run it: node app.js "your question". Importing this file (as eval.js does) skips this part.
+if (process.argv[1] === import.meta.filename) {
+    const index = await loadIndex();
+    const result = await answer(index, process.argv[2]);
+    console.log(result.text);
+    for (const s of result.sources) console.log(`[${s.n}] ${s.title} (${s.url})`);
+    for (const w of result.warnings) console.log(`warning: ${w}`);
+}
+```
+
+```python tab="Python" tab-group="lang"
+import hashlib
+import json
+import os
+import re
+import sys
+from pathlib import Path
+
+from openai import OpenAI
+
+client = OpenAI()  # reads OPENAI_API_KEY, and OPENAI_BASE_URL if it's set
+MODEL = os.environ["OPENAI_MODEL"]
+EMBEDDING_MODEL = os.environ["OPENAI_EMBEDDING_MODEL"]  # for example "text-embedding-3-small"
+MAX_WORDS = 40  # tiny docs, tiny chunks. For real docs, start around 300 to 800 tokens.
+NOT_FOUND = "I couldn't find this in the Nimbus docs."
+INSTRUCTIONS = "\n".join([
+    "You answer questions about Nimbus, a note-taking app, for its users.",
+    "Use only the sources below. After each sentence, cite the sources it comes from, like [1] or [1][2].",
+    f'If the sources don\'t answer the question, reply exactly: "{NOT_FOUND}"',
+])
+
+
+# Step 1: load every Markdown file in docs/. The file name is the document's id.
+def load_docs(folder="docs"):
+    return [{"id": path.stem, "markdown": path.read_text(encoding="utf-8")} for path in sorted(Path(folder).glob("*.md"))]
+
+
+# Step 2: chunk, along the headings, up to MAX_WORDS.
+def count_words(text):
+    return len(text.split())
+
+
+def slugify(heading):
+    return re.sub(r"[^a-z0-9]+", "-", heading.lower()).strip("-")
+
+
+def split_sections(markdown):
+    title, sections = "", []
+    for line in markdown.split("\n"):
+        if line.startswith("# "):
+            title = line[2:]
+        elif line.startswith("## "):
+            sections.append({"heading": line[3:], "lines": []})
+        elif sections:
+            sections[-1]["lines"].append(line)
+    return title, [{"heading": s["heading"], "text": "\n".join(s["lines"]).strip()} for s in sections]
+
+
+def split_text(text, max_words):
+    if count_words(text) <= max_words:
+        return [text]
+    pieces = []
+    for paragraph in re.split(r"\n\n+", text):
+        if count_words(paragraph) <= max_words:
+            pieces.append(paragraph)
+        else:
+            pieces.extend(re.split(r"(?<=[.!?])\s+", paragraph))
+    packed = []
+    for piece in pieces:
+        if packed and count_words(packed[-1]) + count_words(piece) <= max_words:
+            packed[-1] = f"{packed[-1]} {piece}"
+        else:
+            packed.append(piece)
+    return packed
+
+
+def chunk_document(doc):
+    title, sections = split_sections(doc["markdown"])
+    chunks = []
+    for section in sections:
+        for text in split_text(section["text"], MAX_WORDS):
+            chunks.append({
+                "id": f"{doc['id']}#{len(chunks)}",
+                "title": f"{title} > {section['heading']}",
+                "url": f"/docs/{doc['id']}#{slugify(section['heading'])}",
+                "text": text,
+            })
+    return chunks
+
+
+# Step 3: embed in batches, and save the index with a fingerprint.
+def embed_all(texts, batch_size=100):
+    vectors = []
+    for start in range(0, len(texts), batch_size):
+        response = client.embeddings.create(model=EMBEDDING_MODEL, input=texts[start:start + batch_size])
+        vectors.extend(item.embedding for item in sorted(response.data, key=lambda item: item.index))
+    return vectors
+
+
+def load_index(file="index.json"):
+    docs = load_docs()
+    settings = json.dumps({"model": EMBEDDING_MODEL, "max_words": MAX_WORDS, "docs": docs})
+    fingerprint = hashlib.sha256(settings.encode()).hexdigest()
+    if Path(file).exists():
+        saved = json.loads(Path(file).read_text(encoding="utf-8"))
+        if saved["fingerprint"] == fingerprint:
+            return saved["chunks"]  # nothing changed: no API calls
+    chunks = [chunk for doc in docs for chunk in chunk_document(doc)]
+    vectors = embed_all([f"{chunk['title']}: {chunk['text']}" for chunk in chunks])
+    index = [{**chunk, "vector": vector} for chunk, vector in zip(chunks, vectors)]
+    Path(file).write_text(json.dumps({"fingerprint": fingerprint, "chunks": index}), encoding="utf-8")
+    print(f"Indexed {len(index)} chunks from {len(docs)} documents")
+    return index
+
+
+# Step 4: retrieve and answer. The vectors have length 1, so the dot product is the cosine similarity.
+def dot(a, b):
+    return sum(x * y for x, y in zip(a, b))
+
+
+def retrieve(index, question, k=3, min_score=0.3):
+    [query_vector] = embed_all([question])
+    scored = [{**chunk, "score": dot(query_vector, chunk["vector"])} for chunk in index]
+    scored = [chunk for chunk in scored if chunk["score"] >= min_score]
+    scored.sort(key=lambda chunk: chunk["score"], reverse=True)
+    return scored[:k]
+
+
+# Step 5: keep only citations that point to a source the model was given.
+def check_citations(text, hits):
+    warnings, used = [], set()
+
+    def keep_or_remove(match):
+        number = int(match.group(1))
+        if not 1 <= number <= len(hits):
+            warnings.append(f"removed [{number}]: there is no source {number}")
+            return ""
+        used.add(number)
+        return match.group(0)
+
+    cleaned = re.sub(r"\s*\[(\d+)\]", keep_or_remove, text)
+    sources = [{"n": n, **{key: hits[n - 1][key] for key in ("id", "title", "url")}} for n in sorted(used)]
+    grounded = bool(sources) or text.strip() == NOT_FOUND
+    if not grounded:
+        warnings.append("no valid citation, so the answer may not come from the docs")
+    return {"text": cleaned, "sources": sources, "grounded": grounded, "warnings": warnings}
+
+
+def answer(index, question):
+    hits = retrieve(index, question)
+    if not hits:
+        return {"text": NOT_FOUND, "sources": [], "hits": hits, "warnings": []}  # no model call
+    sources = "\n".join(f"[{i + 1}] {hit['title']}: {hit['text']}" for i, hit in enumerate(hits))
+    response = client.responses.create(
+        model=MODEL,
+        instructions=INSTRUCTIONS,
+        input=f"<sources>\n{sources}\n</sources>\n\nQuestion: {question}",
+    )
+    checked = check_citations(response.output_text, hits)
+    if not checked["grounded"]:
+        return {"text": NOT_FOUND, "sources": [], "hits": hits, "warnings": checked["warnings"]}
+    return {**checked, "hits": hits}
+
+
+# Run it: python app.py "your question". Importing this file (as eval.py does) skips this part.
+if __name__ == "__main__":
+    result = answer(load_index(), sys.argv[1])
+    print(result["text"])
+    for s in result["sources"]:
+        print(f"[{s['n']}] {s['title']} ({s['url']})")
+    for w in result["warnings"]:
+        print(f"warning: {w}")
+```
+
+Run it with a question:
+
+```bash
+node app.js "Can I get a refund on a yearly plan?"
+# or: python app.py "Can I get a refund on a yearly plan?"
+```
+
+```text
+Indexed 7 chunks from 3 documents
+Yes. If you cancel a yearly plan within 14 days of payment, you get a full refund [1]. Monthly plans are not refunded [1].
+[1] Plans and billing > Refunds (/docs/billing#refunds)
+```
+
+*(Example output: yours will differ.)* The first run prints "Indexed 7 chunks". The second run finds `index.json` with a matching fingerprint, so it makes no embedding calls for the docs, only one for the question.
+
+## Step 7: test it with an eval set
+
+"I tried three questions and it looked fine" isn't testing. An **eval set** is a list of questions with what a good result looks like, run the same way every time ([Building an Eval Set](../evals/eval-sets.mdx)). For RAG, score the two halves separately, as [Evaluating RAG and Agents](../evals/rag-agent-evals.mdx#score-the-two-halves-of-rag-separately) explains:
+
+- **Retrieval hit rate:** for each question, did one of the chunks that answers it land in the top 3? This is recall@3 when one chunk holds the answer. It needs no model to grade, so it's free and runs the same every time.
+- **Answer check:** does the answer contain a phrase any correct answer must contain, and does it cite the right chunk? For questions the docs don't cover, the answer must be the "I couldn't find this" sentence.
+
+Seven cases is small, but it covers each section, and one question the docs can't answer. Save this as `eval.js` next to `app.js`:
+
+```js tab="JavaScript" tab-group="lang" noRun
+import { NOT_FOUND, answer, loadIndex } from "./app.js";
+
+// Each case: a question, the chunks that answer it, and a phrase every correct answer contains.
+const cases = [
+    { question: "How much does Pro cost per year?", expected: ["billing#0"], mustSay: "$80" },
+    { question: "Can I get my money back on a yearly plan?", expected: ["billing#2"], mustSay: "14 days" },
+    { question: "Does the web app work offline?", expected: ["sync#1"], mustSay: "connection" },
+    { question: "What happens if I edit a note on two devices while offline?", expected: ["sync#0"], mustSay: "Conflict" },
+    { question: "Can support recover my notes if I lose my recovery key?", expected: ["security#0"], mustSay: "cannot" },
+    { question: "Which kinds of two-factor sign-in are supported?", expected: ["security#1"], mustSay: "security keys" },
+    { question: "Can I export my notes to PDF?", expected: [], mustSay: NOT_FOUND }, // not in the docs
+];
+
+const index = await loadIndex();
+let found = 0, answerable = 0, passed = 0;
+for (const c of cases) {
+    const result = await answer(index, c.question);
+    const retrieved = result.hits.map((hit) => hit.id);
+    const cited = result.sources.map((source) => source.id);
+    const hit = c.expected.length === 0 || c.expected.some((id) => retrieved.includes(id));
+    const citesRight = c.expected.length === 0 || c.expected.some((id) => cited.includes(id));
+    const saysIt = result.text.toLowerCase().includes(c.mustSay.toLowerCase());
+    if (c.expected.length > 0) {
+        answerable++;
+        if (hit) found++;
+    }
+    const pass = hit && citesRight && saysIt;
+    if (pass) passed++;
+    console.log(`${pass ? "PASS" : "FAIL"}  ${c.question}`);
+    if (!pass) {
+        console.log(`      retrieved: ${retrieved.join(", ") || "nothing"} | cited: ${cited.join(", ") || "nothing"}`);
+        console.log(`      answer: ${result.text}`);
+    }
+}
+console.log(`Retrieval hit rate: ${found}/${answerable} | Answers passed: ${passed}/${cases.length}`);
+if (passed < cases.length) process.exitCode = 1; // a failing eval fails the CI job
+```
+
+```python tab="Python" tab-group="lang"
+import sys
+
+from app import NOT_FOUND, answer, load_index
+
+# Each case: a question, the chunks that answer it, and a phrase every correct answer contains.
+cases = [
+    {"question": "How much does Pro cost per year?", "expected": ["billing#0"], "must_say": "$80"},
+    {"question": "Can I get my money back on a yearly plan?", "expected": ["billing#2"], "must_say": "14 days"},
+    {"question": "Does the web app work offline?", "expected": ["sync#1"], "must_say": "connection"},
+    {"question": "What happens if I edit a note on two devices while offline?", "expected": ["sync#0"], "must_say": "Conflict"},
+    {"question": "Can support recover my notes if I lose my recovery key?", "expected": ["security#0"], "must_say": "cannot"},
+    {"question": "Which kinds of two-factor sign-in are supported?", "expected": ["security#1"], "must_say": "security keys"},
+    {"question": "Can I export my notes to PDF?", "expected": [], "must_say": NOT_FOUND},  # not in the docs
+]
+
+index = load_index()
+found = answerable = passed = 0
+for case in cases:
+    result = answer(index, case["question"])
+    retrieved = [hit["id"] for hit in result["hits"]]
+    cited = [source["id"] for source in result["sources"]]
+    expected = case["expected"]
+    hit = not expected or any(chunk_id in retrieved for chunk_id in expected)
+    cites_right = not expected or any(chunk_id in cited for chunk_id in expected)
+    says_it = case["must_say"].lower() in result["text"].lower()
+    if expected:
+        answerable += 1
+        found += hit
+    ok = hit and cites_right and says_it
+    passed += ok
+    print(f"{'PASS' if ok else 'FAIL'}  {case['question']}")
+    if not ok:
+        print(f"      retrieved: {', '.join(retrieved) or 'nothing'} | cited: {', '.join(cited) or 'nothing'}")
+        print(f"      answer: {result['text']}")
+print(f"Retrieval hit rate: {found}/{answerable} | Answers passed: {passed}/{len(cases)}")
+if passed < len(cases):
+    sys.exit(1)  # a failing eval fails the CI job
+```
+
+Run it with `node eval.js` (or `python eval.py`):
+
+```text
+PASS  How much does Pro cost per year?
+PASS  Can I get my money back on a yearly plan?
+PASS  Does the web app work offline?
+PASS  What happens if I edit a note on two devices while offline?
+PASS  Can support recover my notes if I lose my recovery key?
+FAIL  Which kinds of two-factor sign-in are supported?
+      retrieved: security#1, security#0 | cited: security#1
+      answer: You can use an authenticator app or a hardware key [1].
+PASS  Can I export my notes to PDF?
+Retrieval hit rate: 6/6 | Answers passed: 6/7
+```
+
+*(Example output: yours will differ.)* Read every failure before you change anything. Here, retrieval found the right section and the answer is **correct**: "hardware key" is right, it just doesn't contain the phrase "security keys". The **check** is wrong, not the app. Phrase checks are cheap but brittle, so keep each phrase as short as the fact allows ("hardware"), or grade with an LLM judge instead ([Grading](../evals/grading.mdx#an-llm-as-the-judge)).
+
+When a failure is real, the two scores tell you where to look:
+
+| Retrieval hit? | Answer passed? | Where the problem is | What to try |
+| --- | --- | --- | --- |
+| No | No | **Retrieval**: the model never saw the answer | Chunk size, the minimum score, k, [hybrid search](../embeddings-search/hybrid-search.mdx) |
+| Yes | No | **Generation**: the model had the answer and missed it | The instructions, the order of sources, a stronger model |
+| Yes | Yes | Nothing, for this case | Add harder cases |
+
+That's the same "retrieval or generation?" split as [Why RAG Fails](../rag/rag-failures.mdx#two-halves-three-places-to-break). Grow the set as you go: every bad answer a real user gets becomes a new case. Then run it on every change to the docs, the prompt, the chunk size or the models, as [Evals in CI and Production](../evals/evals-in-ci.mdx) shows. The last line of `eval.js` makes a failing run fail the CI job.
+
+## Make it better
+
+The app works. Each of these makes it better, and each has its own lesson:
+
+| Next step | What it fixes | Where |
+| --- | --- | --- |
+| Hybrid search | Embeddings miss exact terms like error codes and plan names | [Keyword, Semantic and Hybrid Search](../embeddings-search/hybrid-search.mdx) |
+| A reranker, and rewriting the question | The best chunk isn't always ranked first. Follow-up questions like "and on Team?" need the chat history | [Better Retrieval](../rag/better-retrieval.mdx) |
+| Claims with quotes | `[1]` shows a source, but not that the source says what the sentence says | [Citations and Grounding](../rag/citations.mdx#structured-citations-claims-sources-and-quotes) |
+| Streaming | The answer appears word by word instead of after a pause | [A Streaming Chat UI in React](./chat-ui.mdx) |
+| Permissions | Each user only retrieves documents they're allowed to see | [Why RAG Fails](../rag/rag-failures.mdx#a-special-case-permission-leaks) |
+
+## Other providers
+
+The app only depends on two things: an embedding model and a model that follows instructions. Both can come from elsewhere:
+
+| Provider | Embeddings | Answering |
+| --- | --- | --- |
+| **Anthropic** (Claude) | No embedding model of its own. Its docs recommend Voyage AI's models | The Messages API. It also has a built-in **citations** feature: send the sources as documents, and each claim comes back with the exact passage that supports it |
+| **Google** (Gemini) | Gemini embedding models, with separate task types for questions and documents | The Gemini API, or its OpenAI-compatible endpoint |
+| **Ollama** (models on your machine) | Local embedding models such as `nomic-embed-text`, also served on its OpenAI-compatible `/v1/embeddings` | Set `OPENAI_BASE_URL` to `http://localhost:11434/v1`, and the same code runs locally |
+
+Whatever you switch, **re-embed the whole index** when the embedding model changes, and **rerun the eval**: the right minimum score is different for every embedding model.
+
+## In the interview
+
+This project is your answer to "Tell me about something you built with LLMs." Tell it as [the two-minute story](../../ai-interviews/your-projects.mdx#a-simple-story): the problem, your chunking and retrieval choices and why, how the eval measured it, and what failed. Expect the follow-ups in [The follow-ups, and how to answer](../../ai-interviews/your-projects.mdx#the-follow-ups-and-how-to-answer). The pipeline itself is [How does an end-to-end RAG pipeline work?](../../ai-interviews/questions/rag.mdx#how-does-an-end-to-end-rag-pipeline-work) and [Common Interview Questions #4](../../ai-interviews/common-questions.mdx#q4). Debugging it is [Your RAG gives wrong answers. How do you debug it?](../../ai-interviews/questions/rag.mdx#your-rag-gives-wrong-answers-how-do-you-debug-it)
+
+<Callout title="Remember this" type="success">
+  - Two halves: **indexing** (load, chunk, embed, save) runs when the docs change; **answering** (retrieve, prompt, generate, check) runs per question.
+  - Chunk **along the headings**, with a size limit. Give each chunk a **stable id**, a title and a link, and **embed the title with the text**.
+  - **Embed once.** Save the index with a **fingerprint** of the model, settings and docs, and rebuild only when it changes.
+  - The prompt: **only these sources**, **cite like [1]**, an **exact "I couldn't find this" sentence**, and the question last. Nothing retrieved means **no model call**.
+  - **Check citations in code:** remove numbers that point nowhere, and don't show an answer with no valid citation.
+  - An **eval set** scores **retrieval** (hit rate) and **answers** separately. Read each failure: sometimes the check is wrong, not the app.
+</Callout>

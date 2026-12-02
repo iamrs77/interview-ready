@@ -2,11 +2,447 @@
 title: "Workflows vs Agents"
 description: "Fixed steps or free choice: the patterns, and how to pick."
 icon: GitFork
-planned: true
 ---
 
-- Prompt chaining and routing
-- Running calls in parallel
-- Orchestrator and workers
-- Evaluator and optimizer
-- Start with the simplest thing that works
+The [agent loop](./agent-loop.mdx) is powerful: the model decides every step. That's also its weakness. It's harder to predict, slower, more expensive and harder to test than code that follows a fixed plan. Most AI features in production aren't free-running agents. They're **workflows**: a few model calls wired together by ordinary code. Anthropic's guide "Building effective agents" gave the common patterns names, and they've become the shared vocabulary for AI design. This lesson walks through each pattern with a diagram and a tiny runnable version, and ends with the rule that matters most: **start with the simplest thing that works**.
+
+## Workflows and agents
+
+Both use models and tools. The difference is **who decides the next step**:
+
+- In a **workflow**, **your code** decides. The steps are written in advance: classify the message, then look up the order, then write the reply. The model fills in each step.
+- In an **agent**, **the model** decides. It picks the next tool after reading each result, and it decides when it's done.
+
+Think of a recipe and a chef. A recipe is a workflow: the steps are fixed, and anyone following it gets much the same dish every time. A chef improvising with what's in the fridge is an agent: more flexible, sometimes brilliant, and harder to predict.
+
+| | Workflow | Agent |
+| --- | --- | --- |
+| Who picks the steps | Your code | The model |
+| Predictability | High: same path every time | Lower: the path changes with each run |
+| Cost and speed | Known number of calls | Varies, up to the step limit |
+| Testing and debugging | Like normal code: test each step | Harder: test the whole run, and judge the path |
+| Best for | Tasks whose steps you know in advance | Open-ended tasks whose steps you can't know in advance |
+
+Both start from the same building block: **one model call with the right context and tools**. Every pattern below is a different way of wiring those calls together.
+
+In the runnable toys below, the "model calls" are plain functions with scripted answers, so they run here without a key. In a real app, each one is an API call with its own prompt.
+
+## Prompt chaining
+
+**Split a task into fixed steps**, each its own model call, where each step works on the output of the one before. Between steps, plain code can check the output. Those checks are called **gates**. If a step's output fails the check, the chain stops early instead of building on a bad result.
+
+```mermaid
+flowchart LR
+  In["Input"]:::client --> S1["Call 1:<br/>write an outline"]:::service --> Gate{"Gate:<br/>outline OK?"}
+  Gate -->|"yes"| S2["Call 2:<br/>write the draft"]:::service --> Out["Output"]:::client
+  Gate -->|"no"| Stop["Stop early"]:::client
+```
+
+Use it when a task splits cleanly into steps, like outline → draft → translate, or extract → check → summarize. Each call has an easier job, so each one is more accurate. You trade some speed for that accuracy.
+
+```js tab="JavaScript" tab-group="lang"
+// Two fake model calls, each with one fixed job. In a real app, each is an LLM call with its own prompt.
+const writeOutline = (topic) => [`What ${topic} is`, `Why ${topic} matters`, `How to start with ${topic}`];
+const writeDraft = (outline) => outline.map((point, i) => `${i + 1}. ${point}.`).join(" ");
+
+// The gate: plain code that checks step 1's output before step 2 runs.
+const outlineIsGood = (outline) => outline.length === 3 && outline.every((point) => point.length <= 40);
+
+function chain(topic) {
+    const outline = writeOutline(topic); // step 1
+    if (!outlineIsGood(outline)) {
+        return `Stopped at the gate: the outline for "${topic}" has points that are too long.`;
+    }
+    return writeDraft(outline); // step 2
+}
+
+console.log(chain("RAG"));
+console.log(chain("retrieval-augmented generation for search"));
+// 1. What RAG is. 2. Why RAG matters. 3. How to start with RAG.
+// Stopped at the gate: the outline for "retrieval-augmented generation for search" has points that are too long.
+```
+
+```python tab="Python" tab-group="lang"
+# Two fake model calls, each with one fixed job. In a real app, each is an LLM call with its own prompt.
+def write_outline(topic):
+    return [f"What {topic} is", f"Why {topic} matters", f"How to start with {topic}"]
+
+
+def write_draft(outline):
+    return " ".join(f"{i}. {point}." for i, point in enumerate(outline, start=1))
+
+
+# The gate: plain code that checks step 1's output before step 2 runs.
+def outline_is_good(outline):
+    return len(outline) == 3 and all(len(point) <= 40 for point in outline)
+
+
+def chain(topic):
+    outline = write_outline(topic)  # step 1
+    if not outline_is_good(outline):
+        return f'Stopped at the gate: the outline for "{topic}" has points that are too long.'
+    return write_draft(outline)  # step 2
+
+
+print(chain("RAG"))
+print(chain("retrieval-augmented generation for search"))
+# 1. What RAG is. 2. Why RAG matters. 3. How to start with RAG.
+# Stopped at the gate: the outline for "retrieval-augmented generation for search" has points that are too long.
+```
+
+## Routing
+
+**Classify the input first, then send it down the right path.** Each path has its own prompt, tools or even model. The classifier is usually a small, cheap, fast model, or even ordinary code.
+
+```mermaid
+flowchart LR
+  In["Customer message"]:::client --> Router{"Router:<br/>a small model"}
+  Router -->|"refund"| A["Refund flow:<br/>order tools + policy"]:::service
+  Router -->|"tech"| B["Tech flow:<br/>search the help docs"]:::service
+  Router -->|"general"| C["General flow:<br/>a small, cheap model"]:::service
+```
+
+Use it when inputs come in clearly different kinds that need different handling. A single prompt that tries to handle refunds, error codes and small talk all at once does each of them worse. Routing also saves money: easy questions go to a small model, and only hard ones reach the big one. It's the heart of the [customer support design](../../ai-interviews/common-questions.mdx#q15).
+
+```js tab="JavaScript" tab-group="lang"
+// Step 1: a cheap classifier picks the route. In a real app, a small, fast model does this.
+function classify(message) {
+    const text = message.toLowerCase();
+    if (text.includes("refund") || text.includes("money back")) return "refund";
+    if (text.includes("error") || text.includes("crash")) return "tech";
+    return "general";
+}
+
+// Step 2: each route has its own prompt, tools or model.
+const handlers = {
+    refund: () => "refund flow: look up the order, then check the refund policy",
+    tech: () => "tech flow: search the help docs for the error",
+    general: () => "general flow: answer with a small, cheap model",
+};
+
+for (const message of ["I want my money back", "The app shows error 42", "Do you ship to Spain?"]) {
+    const route = classify(message);
+    console.log(`"${message}" -> ${handlers[route]()}`);
+}
+// "I want my money back" -> refund flow: look up the order, then check the refund policy
+// "The app shows error 42" -> tech flow: search the help docs for the error
+// "Do you ship to Spain?" -> general flow: answer with a small, cheap model
+```
+
+```python tab="Python" tab-group="lang"
+# Step 1: a cheap classifier picks the route. In a real app, a small, fast model does this.
+def classify(message):
+    text = message.lower()
+    if "refund" in text or "money back" in text:
+        return "refund"
+    if "error" in text or "crash" in text:
+        return "tech"
+    return "general"
+
+
+# Step 2: each route has its own prompt, tools or model.
+handlers = {
+    "refund": lambda: "refund flow: look up the order, then check the refund policy",
+    "tech": lambda: "tech flow: search the help docs for the error",
+    "general": lambda: "general flow: answer with a small, cheap model",
+}
+
+for message in ["I want my money back", "The app shows error 42", "Do you ship to Spain?"]:
+    route = classify(message)
+    print(f'"{message}" -> {handlers[route]()}')
+# "I want my money back" -> refund flow: look up the order, then check the refund policy
+# "The app shows error 42" -> tech flow: search the help docs for the error
+# "Do you ship to Spain?" -> general flow: answer with a small, cheap model
+```
+
+The weak spot is the router itself: a message sent down the wrong path gets a confident, wrong answer. Measure the router's accuracy on its own, and give it an "unsure" route that goes to a person or a general path.
+
+## Parallelization
+
+**Run several model calls at the same time**, then combine the results in code. It comes in two flavors:
+
+- **Sectioning:** split the work into **different**, independent jobs. One call writes the answer while another checks it for safety, and a third checks the tone.
+- **Voting:** run the **same** job several times and combine the answers. Take the majority label, or flag the item if any run says it's harmful.
+
+```mermaid
+flowchart LR
+  In["Input"]:::client --> A["Call A"]:::service
+  In --> B["Call B"]:::service
+  In --> C["Call C"]:::service
+  A --> Join["Combine in code:<br/>merge, or majority vote"]:::service
+  B --> Join
+  C --> Join
+  Join --> Out["Output"]:::client
+```
+
+Sectioning makes things **faster**: three calls at once take as long as the slowest one, not all three added together. Voting makes things **more reliable**: one run can be unlucky, but three runs rarely agree on the same mistake. Both cost more tokens.
+
+```js tab="JavaScript" tab-group="lang"
+// A fake model call that takes some time, like a real API call.
+async function fakeModel(job, ms, answer) {
+    await new Promise((resolve) => setTimeout(resolve, ms));
+    return `${job}: ${answer}`;
+}
+
+// Sectioning: different jobs for the same message, all at once.
+const sections = await Promise.all([
+    fakeModel("answer", 30, "Refunds take 5-7 days."),
+    fakeModel("safety check", 20, "safe"),
+    fakeModel("tone check", 10, "friendly"),
+]);
+console.log(sections.join(" | "));
+
+// Voting: the same job three times, and the majority wins.
+const votes = await Promise.all([
+    fakeModel("vote", 10, "spam"),
+    fakeModel("vote", 20, "not spam"),
+    fakeModel("vote", 30, "spam"),
+]);
+const labels = votes.map((vote) => vote.replace("vote: ", ""));
+const spamVotes = labels.filter((label) => label === "spam").length;
+console.log(labels.join(", "), "->", spamVotes >= 2 ? "spam" : "not spam");
+// answer: Refunds take 5-7 days. | safety check: safe | tone check: friendly
+// spam, not spam, spam -> spam
+```
+
+```python tab="Python" tab-group="lang"
+import asyncio
+
+
+# A fake model call that takes some time, like a real API call.
+async def fake_model(job, ms, answer):
+    await asyncio.sleep(ms / 1000)
+    return f"{job}: {answer}"
+
+
+async def main():
+    # Sectioning: different jobs for the same message, all at once.
+    sections = await asyncio.gather(
+        fake_model("answer", 30, "Refunds take 5-7 days."),
+        fake_model("safety check", 20, "safe"),
+        fake_model("tone check", 10, "friendly"),
+    )
+    print(" | ".join(sections))
+
+    # Voting: the same job three times, and the majority wins.
+    votes = await asyncio.gather(
+        fake_model("vote", 10, "spam"),
+        fake_model("vote", 20, "not spam"),
+        fake_model("vote", 30, "spam"),
+    )
+    labels = [vote.replace("vote: ", "") for vote in votes]
+    spam_votes = labels.count("spam")
+    print(", ".join(labels), "->", "spam" if spam_votes >= 2 else "not spam")
+
+
+asyncio.run(main())
+# answer: Refunds take 5-7 days. | safety check: safe | tone check: friendly
+# spam, not spam, spam -> spam
+```
+
+The three section calls take 30, 20 and 10 ms, so together they finish in about 30 ms, not 60. `Promise.all` and `asyncio.gather` keep the results in the order you listed the calls, whatever order they finish in. For voting to help, the runs must be able to differ, so use a temperature above zero, or different prompts.
+
+## Orchestrator and workers
+
+**A central model plans the work, hands the pieces to workers, then combines their results.** It looks like parallelization, with one big difference: the subtasks **aren't known in advance**. The orchestrator decides them for each input. "Update the docs for this code change" might mean editing two files one time and nine the next.
+
+```mermaid
+flowchart LR
+  In["Request"]:::client --> O["Orchestrator:<br/>plan the subtasks"]:::service
+  O --> W1["Worker 1"]:::service
+  O --> W2["Worker 2"]:::service
+  O --> W3["Worker ...n"]:::service
+  W1 --> Comb["Orchestrator:<br/>combine the results"]:::service
+  W2 --> Comb
+  W3 --> Comb
+  Comb --> Out["Answer"]:::client
+```
+
+Use it for tasks that break into a **variable** number of similar parts: compare N products, research N sources, change N files. Each worker gets a small, focused context, which keeps it accurate, and workers can run in parallel.
+
+```js tab="JavaScript" tab-group="lang"
+// The orchestrator (an LLM in a real app) decides the subtasks for THIS request.
+// Here it finds the plan names, single capital letters, in the request.
+function plan(request) {
+    const plans = request.match(/\b[A-Z]\b/g) ?? [];
+    return plans.map((name) => `plan ${name}`);
+}
+
+// A worker (another LLM call) handles one subtask.
+const worker = (subtask) => `${subtask}: summarized`;
+
+// The orchestrator combines the workers' results into one answer.
+const combine = (results) => results.join(" | ");
+
+for (const request of ["Compare plans A and B", "Compare plans A, B and C"]) {
+    const subtasks = plan(request);
+    const results = subtasks.map(worker); // in a real app, run these in parallel
+    console.log(`${request}: ${subtasks.length} workers -> ${combine(results)}`);
+}
+// Compare plans A and B: 2 workers -> plan A: summarized | plan B: summarized
+// Compare plans A, B and C: 3 workers -> plan A: summarized | plan B: summarized | plan C: summarized
+```
+
+```python tab="Python" tab-group="lang"
+import re
+
+
+# The orchestrator (an LLM in a real app) decides the subtasks for THIS request.
+# Here it finds the plan names, single capital letters, in the request.
+def plan(request):
+    return [f"plan {name}" for name in re.findall(r"\b[A-Z]\b", request)]
+
+
+# A worker (another LLM call) handles one subtask.
+def worker(subtask):
+    return f"{subtask}: summarized"
+
+
+# The orchestrator combines the workers' results into one answer.
+def combine(results):
+    return " | ".join(results)
+
+
+for request in ["Compare plans A and B", "Compare plans A, B and C"]:
+    subtasks = plan(request)
+    results = [worker(subtask) for subtask in subtasks]  # in a real app, run these in parallel
+    print(f"{request}: {len(subtasks)} workers -> {combine(results)}")
+# Compare plans A and B: 2 workers -> plan A: summarized | plan B: summarized
+# Compare plans A, B and C: 3 workers -> plan A: summarized | plan B: summarized | plan C: summarized
+```
+
+The same code handled two plans and three plans, because the plan came from the input. When the workers are themselves agents with their own tools, this becomes a **multi-agent system**, covered in [Multi-Agent Systems](./multi-agent.mdx).
+
+## Evaluator and optimizer
+
+**One call writes, another call judges it, and the writer tries again with the feedback**, until the judge is satisfied or a round limit is hit. It's how a writer works with an editor.
+
+```mermaid
+flowchart LR
+  In["Task"]:::client --> Gen["Generator:<br/>write a draft"]:::service --> Eval{"Evaluator:<br/>meets the criteria?"}
+  Eval -->|"no, with feedback"| Gen
+  Eval -->|"yes"| Out["Final draft"]:::client
+```
+
+Use it when you have **clear criteria** a judge can check, and when feedback really improves the result: translation with nuance, code that must pass tests, copy that must follow brand rules. The evaluator can be a model with a rubric, or plain code, which is better whenever the check can be written as code, like "do the tests pass?".
+
+```js tab="JavaScript" tab-group="lang"
+// The generator (an LLM) writes a draft, doing better each time it gets feedback.
+function generate(feedback) {
+    const drafts = [
+        "Our app is great.",
+        "Our app saves you 2 hours a week.",
+        "Our app saves you 2 hours a week. Try it free for 30 days.",
+    ];
+    return drafts[Math.min(feedback.length, drafts.length - 1)];
+}
+
+// The evaluator (another LLM, or plain code) checks the draft against clear criteria.
+function evaluate(draft) {
+    const problems = [];
+    if (!/\d/.test(draft)) problems.push("add a concrete number");
+    if (!draft.includes("free")) problems.push("add a call to action");
+    return problems;
+}
+
+const feedback = [];
+for (let round = 1; round <= 5; round++) {
+    const draft = generate(feedback);
+    const problems = evaluate(draft);
+    console.log(`Round ${round}: "${draft}" -> ${problems.length === 0 ? "pass" : problems.join(", ")}`);
+    if (problems.length === 0) break;
+    feedback.push(problems);
+}
+// Round 1: "Our app is great." -> add a concrete number, add a call to action
+// Round 2: "Our app saves you 2 hours a week." -> add a call to action
+// Round 3: "Our app saves you 2 hours a week. Try it free for 30 days." -> pass
+```
+
+```python tab="Python" tab-group="lang"
+import re
+
+
+# The generator (an LLM) writes a draft, doing better each time it gets feedback.
+def generate(feedback):
+    drafts = [
+        "Our app is great.",
+        "Our app saves you 2 hours a week.",
+        "Our app saves you 2 hours a week. Try it free for 30 days.",
+    ]
+    return drafts[min(len(feedback), len(drafts) - 1)]
+
+
+# The evaluator (another LLM, or plain code) checks the draft against clear criteria.
+def evaluate(draft):
+    problems = []
+    if not re.search(r"\d", draft):
+        problems.append("add a concrete number")
+    if "free" not in draft:
+        problems.append("add a call to action")
+    return problems
+
+
+feedback = []
+for round_number in range(1, 6):
+    draft = generate(feedback)
+    problems = evaluate(draft)
+    verdict = "pass" if not problems else ", ".join(problems)
+    print(f'Round {round_number}: "{draft}" -> {verdict}')
+    if not problems:
+        break
+    feedback.append(problems)
+# Round 1: "Our app is great." -> add a concrete number, add a call to action
+# Round 2: "Our app saves you 2 hours a week." -> add a call to action
+# Round 3: "Our app saves you 2 hours a week. Try it free for 30 days." -> pass
+```
+
+Always keep the **round limit**. A picky evaluator and a stubborn generator can loop forever, just like an agent.
+
+## Start with the simplest thing that works
+
+Every step up this ladder adds cost, latency and new ways to fail. Climb only when the step below isn't good enough, and you can show it with [evals](../evals/why-evals.mdx):
+
+1. **One model call**, with a good prompt and the right context (often [RAG](../rag/what-is-rag.mdx)). This is enough far more often than people expect.
+2. **A workflow**: chain, route or parallelize, when the task has steps or kinds you know in advance.
+3. **Orchestrator and workers, or evaluator and optimizer**, when the subtasks depend on the input, or quality needs a feedback loop.
+4. **An agent**, when the steps truly can't be known in advance, and you can accept the cost, the latency and the risk, with limits in code.
+
+```mermaid
+flowchart TB
+  Q1{"Does one good call,<br/>with the right context, do it?"} -->|"yes"| One["One call"]:::service
+  Q1 -->|"no"| Q2{"Do you know the steps<br/>or the kinds of input in advance?"}
+  Q2 -->|"yes"| WF["A workflow:<br/>chain, route, parallelize"]:::service
+  Q2 -->|"no"| Q3{"Does it split into parts<br/>or need a feedback loop?"}
+  Q3 -->|"yes"| OW["Orchestrator-workers,<br/>or evaluator-optimizer"]:::service
+  Q3 -->|"no"| AG["An agent,<br/>with limits in code"]:::service
+```
+
+You can also mix them. A common production shape is a **router** in front, **fixed workflows** for the common cases, and an **agent** with a step limit only for the long tail of unusual requests.
+
+Do you need a framework for any of this? No. Each pattern above is a few lines of ordinary code around a model call. Frameworks can help with bigger systems, but start without one, so you understand what's happening. See [Agent Frameworks](./agent-frameworks.mdx).
+
+## Cost and latency of each pattern
+
+| Pattern | Model calls per request | Latency | Cost | Predictability |
+| --- | --- | --- | --- | --- |
+| **One call** | 1 | Lowest | Lowest | High |
+| **Prompt chaining** | Fixed, N in a row | The steps added up | N calls | High |
+| **Routing** | 1 small + 1 | A little extra for the router | Can be **lower** overall: easy requests go to small models | High |
+| **Parallelization** | N at once | About the slowest call | N calls | High |
+| **Orchestrator and workers** | 1 plan + K workers + 1 combine, with K decided per input | Planning + the slowest worker + combining | Varies with K | Medium |
+| **Evaluator and optimizer** | 2 per round × rounds | Grows with every round | Grows with every round | Medium |
+| **Agent** | Unknown, up to the step limit | Longest, and hard to predict | Highest, and the most variable | Lowest |
+
+## In the interview
+
+"Workflow or agent: how do you choose?" is a favorite follow-up after "What is an agent?". The crisp answer is in [Workflow or agent: how do you choose?](../../ai-interviews/questions/agents.mdx#workflow-or-agent-how-do-you-choose). In design rounds, saying "I'd start with a single call, and only make it an agent if the task needs it" is exactly what interviewers want to hear. See [How to Answer AI System Design](../../ai-interviews/system-design/framework.mdx).
+
+<Callout title="Remember this" type="success">
+  - **Workflow** = your code picks the steps. **Agent** = the model picks the steps. Workflows are cheaper, faster and easier to test.
+  - **Prompt chaining:** fixed steps in a row, with **gates** in code between them.
+  - **Routing:** classify first, then send each kind of input down its own path. Easy requests go to small models.
+  - **Parallelization:** **sectioning** (different jobs at once, for speed) and **voting** (the same job several times, for reliability).
+  - **Orchestrator and workers:** a model plans a **variable** number of subtasks, workers do them, and the orchestrator combines the results.
+  - **Evaluator and optimizer:** write, judge, rewrite, with clear criteria and a **round limit**.
+  - **Start with the simplest thing that works:** one call → a workflow → orchestration or feedback → an agent, and climb only when evals show you need to.
+</Callout>

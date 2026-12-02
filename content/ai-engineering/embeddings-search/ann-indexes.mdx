@@ -2,10 +2,536 @@
 title: "How Vector Search Stays Fast"
 description: "HNSW and IVF: finding close vectors without checking them all."
 icon: Zap
-planned: true
 ---
 
-- Why checking every vector is slow
-- HNSW: a map with express roads
-- IVF: search only the nearby buckets
-- Speed vs recall
+[Measuring Similarity](./similarity.mdx) showed the simplest way to search: compare the query with **every** stored vector and keep the closest ones. That's always right, and with a few thousand vectors it's instant. With millions, every single search turns into billions of calculations. Vector databases solve this with an **index** that checks only a small, promising part of the data. This lesson builds the two index types you'll meet everywhere, **HNSW** and **IVF**, as small programs you can run. It also covers the trade they both make: a tiny bit of accuracy for a huge gain in speed.
+
+## Why checking every vector is slow
+
+Comparing the query with every vector is called **brute force**, **exact search** or a **flat** search. The work for one query is easy to count. If you store **N** vectors with **d** numbers each, one search does about **N × d** multiply-and-add steps, and reads every one of those numbers from memory.
+
+With a common embedding size of 1,536 numbers, stored at 4 bytes each:
+
+| Vectors stored (N) | Multiply-adds per query | Data read per query |
+| --- | --- | --- |
+| 10,000 | about 15 million | about 60 MB |
+| 1 million | about 1.5 billion | about 6 GB |
+| 100 million | about 150 billion | about 600 GB |
+
+At 10,000 vectors, brute force is fine: a few milliseconds. At a million, every query reads 6 GB of numbers. That's a big fraction of a second even on fast hardware, for **one** user's **one** search. A RAG app serving 100 searches a second can't work that way.
+
+Think of finding the nearest coffee shop by measuring the distance to every coffee shop in the country. You'd get the right answer, but you'd never do it. You'd look in your own neighborhood.
+
+That's what **approximate nearest neighbor** (ANN) search does. It uses an index to look only where the answer probably is. It returns **almost** the same results as brute force, often 95% or more of the true top results, at a tiny fraction of the cost.
+
+There are two main ways to "look only where the answer probably is":
+
+| Index | The idea | Everyday version |
+| --- | --- | --- |
+| **HNSW** | A graph of neighbors that you walk across, from far to near | Driving: highway first, then main roads, then your street |
+| **IVF** | Buckets of nearby vectors; only search the closest buckets | A post office: only check the mail sorted for your area |
+
+## HNSW: a map with express roads
+
+**HNSW** stands for **Hierarchical Navigable Small World**. It's the most common vector index today, and the usual choice in pgvector and many vector databases.
+
+### Step 1: a graph of neighbors
+
+Link every vector to a handful of vectors that are close to it, like friends who live nearby. Now you can **walk** the graph:
+
+1. Start at some point.
+2. Look at its neighbors. Move to whichever one is closest to the query.
+3. Repeat until no neighbor is closer than where you are.
+
+Each step only checks a few neighbors, not the whole dataset. That's a **greedy search**.
+
+Two problems remain. If you start far from the query, you need many small hops to get there. And the walk can get stuck at a point that's closer than all its neighbors, but isn't the closest point overall: a **local minimum**.
+
+### Step 2: layers, the express roads
+
+HNSW fixes the first problem with **layers**:
+
+- The **bottom layer** has every point, linked to its close neighbors: the local streets.
+- Each layer above holds only a random **sample** of the points from the layer below, so its links stretch further: the main roads, then the highways.
+
+A search starts at the top, finds the closest point there with a few long jumps, then **drops down** a layer and continues from that point with shorter jumps. By the bottom layer, it's already near the answer.
+
+```mermaid
+flowchart TB
+  subgraph Top ["Top layer: few points, long links"]
+    T1["Start"]:::client --> T2["Closest point up here"]:::service
+  end
+  subgraph Middle ["Middle layer: more points, shorter links"]
+    M1["Same point, one layer down"]:::service --> M2["A closer point"]:::service
+  end
+  subgraph Bottom ["Bottom layer: every point, short links"]
+    B1["Same point, one layer down"]:::service --> B2["Closer"]:::service --> B3["Nearest neighbor"]:::db
+  end
+  T2 -->|"drop down"| M1
+  M2 -->|"drop down"| B1
+```
+
+### Step 3: keep a short list, not just one point
+
+HNSW fixes the second problem, getting stuck, by not being purely greedy. On the bottom layer, it keeps a list of the best **ef** points found so far, and keeps exploring from the closest unexplored one. A bigger **ef** explores more and gets stuck less, but checks more points. That one number is the main speed-vs-accuracy dial at query time.
+
+### Try it: a tiny HNSW
+
+This toy has 200 points on a 2D map, a bottom layer where each point links to its 4 nearest neighbors, and an express layer of every 10th point. It runs 20 searches at three `ef` settings and counts the distance checks, which are the work. Brute force always needs 200.
+
+```js tab="JavaScript" tab-group="lang"
+// A seeded random generator, so every run makes the same points.
+let seed = 42;
+function random() {
+    seed = (seed * 16807) % 2147483647;
+    return seed / 2147483647;
+}
+const randomPoint = () => [Math.floor(random() * 100), Math.floor(random() * 100)];
+
+// 200 points on a 100 x 100 map, and 20 queries. Real vectors have hundreds of numbers; these have 2.
+const points = Array.from({ length: 200 }, randomPoint);
+const queries = Array.from({ length: 20 }, randomPoint);
+
+// Squared straight-line distance. Smaller means closer.
+const dist = (a, b) => (a[0] - b[0]) ** 2 + (a[1] - b[1]) ** 2;
+
+// Build one layer: link each point to its k nearest points in the layer, both ways.
+function buildLayer(ids, k) {
+    const links = new Map(ids.map((id) => [id, new Set()]));
+    for (const id of ids) {
+        const nearest = ids
+            .filter((other) => other !== id)
+            .sort((a, b) => dist(points[id], points[a]) - dist(points[id], points[b]) || a - b)
+            .slice(0, k);
+        for (const other of nearest) {
+            links.get(id).add(other);
+            links.get(other).add(id);
+        }
+    }
+    for (const [id, set] of links) links.set(id, [...set].sort((a, b) => a - b));
+    return links;
+}
+
+const allIds = points.map((_, i) => i);
+const ground = buildLayer(allIds, 4);                              // every point, short links
+const express = buildLayer(allIds.filter((i) => i % 10 === 0), 3); // every 10th point: express roads
+
+let checks = 0; // distances computed while searching: the work
+
+// Best-first search on one layer. Keep the `ef` closest points found so far,
+// and keep exploring from the closest unexplored one.
+function searchLayer(query, start, ef, links) {
+    const d = new Map([[start, dist(query, points[start])]]);
+    checks++;
+    const byDistance = (a, b) => d.get(a) - d.get(b) || a - b;
+    const toVisit = [start];
+    const best = [start];
+    while (toVisit.length > 0) {
+        toVisit.sort(byDistance);
+        const current = toVisit.shift();
+        if (best.length >= ef && d.get(current) > d.get(best.at(-1))) break; // nothing closer left
+        for (const next of links.get(current)) {
+            if (d.has(next)) continue; // already checked
+            d.set(next, dist(query, points[next]));
+            checks++;
+            if (best.length < ef || d.get(next) < d.get(best.at(-1))) {
+                toVisit.push(next);
+                best.push(next);
+                best.sort(byDistance);
+                if (best.length > ef) best.pop();
+            }
+        }
+    }
+    return best[0];
+}
+
+function graphSearch(query, ef) {
+    const hub = searchLayer(query, 0, 1, express); // 1. express roads: get near the query fast
+    return searchLayer(query, hub, ef, ground);    // 2. local streets: find the closest point
+}
+
+for (const ef of [1, 4, 16]) {
+    checks = 0;
+    let right = 0;
+    for (const q of queries) {
+        const found = graphSearch(q, ef);
+        const exact = Math.min(...points.map((p) => dist(q, p))); // brute force checks all 200
+        if (dist(q, points[found]) === exact) right++;
+    }
+    console.log(`ef=${ef}: right ${right} of 20 times, about ${Math.floor(checks / 20)} checks per query`);
+}
+console.log("brute force: right 20 of 20 times, 200 checks per query");
+// ef=1: right 17 of 20 times, about 21 checks per query
+// ef=4: right 19 of 20 times, about 27 checks per query
+// ef=16: right 20 of 20 times, about 41 checks per query
+// brute force: right 20 of 20 times, 200 checks per query
+```
+
+```python tab="Python" tab-group="lang"
+# A seeded random generator, so every run makes the same points.
+seed = 42
+
+
+def random():
+    global seed
+    seed = (seed * 16807) % 2147483647
+    return seed / 2147483647
+
+
+def random_point():
+    return [int(random() * 100), int(random() * 100)]
+
+
+# 200 points on a 100 x 100 map, and 20 queries. Real vectors have hundreds of numbers; these have 2.
+points = [random_point() for _ in range(200)]
+queries = [random_point() for _ in range(20)]
+
+
+# Squared straight-line distance. Smaller means closer.
+def dist(a, b):
+    return (a[0] - b[0]) ** 2 + (a[1] - b[1]) ** 2
+
+
+# Build one layer: link each point to its k nearest points in the layer, both ways.
+def build_layer(ids, k):
+    links = {i: set() for i in ids}
+    for i in ids:
+        others = [o for o in ids if o != i]
+        nearest = sorted(others, key=lambda o: (dist(points[i], points[o]), o))[:k]
+        for o in nearest:
+            links[i].add(o)
+            links[o].add(i)
+    return {i: sorted(s) for i, s in links.items()}
+
+
+all_ids = list(range(len(points)))
+ground = build_layer(all_ids, 4)                                 # every point, short links
+express = build_layer([i for i in all_ids if i % 10 == 0], 3)    # every 10th point: express roads
+
+checks = 0  # distances computed while searching: the work
+
+
+# Best-first search on one layer. Keep the `ef` closest points found so far,
+# and keep exploring from the closest unexplored one.
+def search_layer(query, start, ef, links):
+    global checks
+    d = {start: dist(query, points[start])}
+    checks += 1
+    by_distance = lambda i: (d[i], i)
+    to_visit = [start]
+    best = [start]
+    while to_visit:
+        to_visit.sort(key=by_distance)
+        current = to_visit.pop(0)
+        if len(best) >= ef and d[current] > d[best[-1]]:
+            break  # nothing closer left
+        for nxt in links[current]:
+            if nxt in d:
+                continue  # already checked
+            d[nxt] = dist(query, points[nxt])
+            checks += 1
+            if len(best) < ef or d[nxt] < d[best[-1]]:
+                to_visit.append(nxt)
+                best.append(nxt)
+                best.sort(key=by_distance)
+                if len(best) > ef:
+                    best.pop()
+    return best[0]
+
+
+def graph_search(query, ef):
+    hub = search_layer(query, 0, 1, express)  # 1. express roads: get near the query fast
+    return search_layer(query, hub, ef, ground)  # 2. local streets: find the closest point
+
+
+for ef in [1, 4, 16]:
+    checks = 0
+    right = 0
+    for q in queries:
+        found = graph_search(q, ef)
+        exact = min(dist(q, p) for p in points)  # brute force checks all 200
+        if dist(q, points[found]) == exact:
+            right += 1
+    print(f"ef={ef}: right {right} of 20 times, about {checks // 20} checks per query")
+print("brute force: right 20 of 20 times, 200 checks per query")
+# ef=1: right 17 of 20 times, about 21 checks per query
+# ef=4: right 19 of 20 times, about 27 checks per query
+# ef=16: right 20 of 20 times, about 41 checks per query
+# brute force: right 20 of 20 times, 200 checks per query
+```
+
+What the output shows:
+
+- With `ef=1`, a pure greedy walk, it's right 17 times out of 20 while checking about a tenth of the points. The 3 misses are walks that got stuck.
+- With `ef=16`, it's right every time, still checking only about a fifth of the points.
+- **More `ef` means more checks and fewer misses.** That's the speed-vs-recall trade-off in one number.
+
+On real data, the gap is far bigger. The work of an HNSW search grows very slowly as the data grows, roughly with the **logarithm** of N. Going from a million vectors to ten million adds a few hops, not ten times the work.
+
+### How the graph gets built
+
+Points are added one at a time. Each new point gets a random top layer, like flipping coins: most points live only on the bottom layer, and a few reach the higher ones. Then the index searches for the new point's nearest neighbors, the same way a query does, and links it to the best few. How hard it searches while inserting is the `ef_construction` setting below.
+
+## IVF: search only the nearby buckets
+
+**IVF** stands for **inverted file index**. Instead of a graph, it splits the vectors into **buckets** of nearby vectors.
+
+**Building the index:**
+
+1. Pick some number of **centers**, called **centroids**, with **k-means clustering**: start with a few points as centers, give every vector to its nearest center, move each center to the average of its group, and repeat a few times.
+2. Put every vector in the **list** of its nearest center.
+
+**Searching:**
+
+1. Compare the query with the centers. There are only a few of them, so this is cheap.
+2. Pick the **nprobe** nearest centers.
+3. Scan only their lists, with brute force inside them.
+
+```mermaid
+flowchart LR
+  Q["Query vector"]:::client --> C["Compare with every center"]:::service
+  C --> P["Pick the nprobe nearest centers"]:::service
+  P --> S["Scan only their lists"]:::service --> R["Top k results"]:::client
+  L[("Lists: every vector, grouped by its nearest center")]:::db -.-> S
+```
+
+The weak spot is the border between buckets. The true nearest neighbor can sit just across the line, in a neighboring bucket you didn't scan. Probing more lists fixes that, at the cost of more work.
+
+### Try it: a tiny IVF
+
+The same 200 points and 20 queries, now split into 16 lists. For each `nprobe`, the code measures **recall@5**: of the true 5 nearest points, found by brute force, how many did the index return?
+
+```js tab="JavaScript" tab-group="lang"
+// The same seeded generator, points and queries as the graph example.
+let seed = 42;
+function random() {
+    seed = (seed * 16807) % 2147483647;
+    return seed / 2147483647;
+}
+const randomPoint = () => [Math.floor(random() * 100), Math.floor(random() * 100)];
+const points = Array.from({ length: 200 }, randomPoint);
+const queries = Array.from({ length: 20 }, randomPoint);
+const dist = (a, b) => (a[0] - b[0]) ** 2 + (a[1] - b[1]) ** 2;
+const nearestCenter = (p, centers) =>
+    centers.reduce((best, c, i) => (dist(p, c) < dist(p, centers[best]) ? i : best), 0);
+
+// Build, step 1: find 16 cluster centers with a few rounds of k-means.
+let centers = points.slice(0, 16);
+for (let round = 0; round < 5; round++) {
+    const groups = centers.map(() => []);
+    for (const p of points) groups[nearestCenter(p, centers)].push(p);
+    centers = groups.map((g, i) =>
+        g.length === 0 ? centers[i] : [0, 1].map((axis) => g.reduce((sum, p) => sum + p[axis], 0) / g.length));
+}
+
+// Build, step 2: put every point in the list of its nearest center.
+const lists = centers.map(() => []);
+points.forEach((p, id) => lists[nearestCenter(p, centers)].push(id));
+
+// Search: rank the centers, then scan only the nearest `nprobe` lists.
+function ivfSearch(query, nprobe, k) {
+    const order = centers.map((_, i) => i).sort((a, b) => dist(query, centers[a]) - dist(query, centers[b]));
+    const scanned = order.slice(0, nprobe).flatMap((i) => lists[i]);
+    const top = scanned.sort((a, b) => dist(query, points[a]) - dist(query, points[b]) || a - b).slice(0, k);
+    return { top, work: centers.length + scanned.length };
+}
+
+// The exact answer, for measuring recall: check every point.
+function exactTop(query, k) {
+    const ids = points.map((_, id) => id);
+    return ids.sort((a, b) => dist(query, points[a]) - dist(query, points[b]) || a - b).slice(0, k);
+}
+
+for (const nprobe of [1, 2, 4, 16]) {
+    let found = 0;
+    let work = 0;
+    for (const q of queries) {
+        const result = ivfSearch(q, nprobe, 5);
+        const truth = exactTop(q, 5);
+        found += result.top.filter((id) => truth.includes(id)).length;
+        work += result.work;
+    }
+    // 20 queries x 5 true neighbors = 100, so `found` is already a percentage.
+    console.log(`nprobe=${nprobe}: recall@5 = ${found}%, about ${Math.floor(work / 20)} checks per query`);
+}
+// nprobe=1: recall@5 = 75%, about 28 checks per query
+// nprobe=2: recall@5 = 95%, about 42 checks per query
+// nprobe=4: recall@5 = 100%, about 68 checks per query
+// nprobe=16: recall@5 = 100%, about 216 checks per query
+```
+
+```python tab="Python" tab-group="lang"
+# The same seeded generator, points and queries as the graph example.
+seed = 42
+
+
+def random():
+    global seed
+    seed = (seed * 16807) % 2147483647
+    return seed / 2147483647
+
+
+def random_point():
+    return [int(random() * 100), int(random() * 100)]
+
+
+points = [random_point() for _ in range(200)]
+queries = [random_point() for _ in range(20)]
+
+
+def dist(a, b):
+    return (a[0] - b[0]) ** 2 + (a[1] - b[1]) ** 2
+
+
+def nearest_center(p, centers):
+    best = 0
+    for i, c in enumerate(centers):
+        if dist(p, c) < dist(p, centers[best]):
+            best = i
+    return best
+
+
+# Build, step 1: find 16 cluster centers with a few rounds of k-means.
+centers = points[:16]
+for _ in range(5):
+    groups = [[] for _ in centers]
+    for p in points:
+        groups[nearest_center(p, centers)].append(p)
+    centers = [
+        centers[i] if not g else [sum(p[axis] for p in g) / len(g) for axis in (0, 1)]
+        for i, g in enumerate(groups)
+    ]
+
+# Build, step 2: put every point in the list of its nearest center.
+lists = [[] for _ in centers]
+for pid, p in enumerate(points):
+    lists[nearest_center(p, centers)].append(pid)
+
+
+# Search: rank the centers, then scan only the nearest `nprobe` lists.
+def ivf_search(query, nprobe, k):
+    order = sorted(range(len(centers)), key=lambda i: dist(query, centers[i]))
+    scanned = [pid for i in order[:nprobe] for pid in lists[i]]
+    top = sorted(scanned, key=lambda pid: (dist(query, points[pid]), pid))[:k]
+    return top, len(centers) + len(scanned)
+
+
+# The exact answer, for measuring recall: check every point.
+def exact_top(query, k):
+    return sorted(range(len(points)), key=lambda pid: (dist(query, points[pid]), pid))[:k]
+
+
+for nprobe in [1, 2, 4, 16]:
+    found = 0
+    work = 0
+    for q in queries:
+        top, cost = ivf_search(q, nprobe, 5)
+        truth = exact_top(q, 5)
+        found += sum(1 for pid in top if pid in truth)
+        work += cost
+    # 20 queries x 5 true neighbors = 100, so `found` is already a percentage.
+    print(f"nprobe={nprobe}: recall@5 = {found}%, about {work // 20} checks per query")
+# nprobe=1: recall@5 = 75%, about 28 checks per query
+# nprobe=2: recall@5 = 95%, about 42 checks per query
+# nprobe=4: recall@5 = 100%, about 68 checks per query
+# nprobe=16: recall@5 = 100%, about 216 checks per query
+```
+
+What the output shows:
+
+- **One list** misses a quarter of the true neighbors: they sat across a border.
+- **Two lists** find 95% while scanning about a fifth of the data. That's the sweet spot here.
+- **All 16 lists** find everything, but do **more** work than brute force (216 vs 200), because they also compare against the 16 centers. An index only pays off when it lets you **skip** most of the data.
+
+IVF learns its centers from the data, so it has to be built **after** the data is loaded. If the data changes a lot later, the lists get lopsided and recall drops until the index is rebuilt.
+
+## Speed vs recall: the knobs
+
+Every ANN index has settings that trade speed for **recall**. These are the names pgvector, the Postgres extension, uses. Other databases have the same ideas under similar names.
+
+| Index | Setting | What it controls | Turn it up, and... |
+| --- | --- | --- | --- |
+| HNSW | `m` (default 16) | How many links each point gets | Better recall, more memory, slower build |
+| HNSW | `ef_construction` (default 64) | How hard the build searches for each new point's neighbors | A better graph and recall, slower build |
+| HNSW | `hnsw.ef_search` (default 40) | The size of the candidate list at query time: our `ef` | Better recall, slower queries |
+| IVF | `lists` | How many buckets | Smaller buckets and faster scans, but more answers just across a border |
+| IVF | `ivfflat.probes` (default 1) | How many buckets each query scans: our `nprobe` | Better recall, slower queries |
+
+pgvector's docs suggest starting IVF with `lists` = rows ÷ 1,000 (for up to a million rows) and `probes` around the square root of `lists`. Tune from there.
+
+Recall climbs fast at first, then flattens. The last few percent cost the most. Typical shape, with made-up numbers:
+
+| `ef_search` | Recall@10 | Time per query |
+| --- | --- | --- |
+| 10 | 85% | 1 ms |
+| 40 | 95% | 2 ms |
+| 200 | 99% | 6 ms |
+
+<Callout title="Filters can shrink your results">
+  `ef_search` also caps how many rows the index hands back. If your query has a filter, like "only this customer's documents", pgvector applies it **after** the index scan. With `ef_search` at 40 and a filter that matches 10% of rows, you get about 4 results instead of 10. Raise `ef_search`, or turn on pgvector's **iterative index scans**, which keep scanning until enough rows pass the filter. [Vector Databases](./vector-databases.mdx) covers filtering.
+</Callout>
+
+### Measuring recall@k
+
+Don't guess the settings. Measure them:
+
+1. Take a sample of real queries, say a few hundred.
+2. Run each one with **exact** search, using brute force in code or with the index turned off, and save the true top k.
+3. Run each one through the index, and count how many of the true top k came back. That's **recall@k**.
+4. Raise `ef_search` or `probes` until recall is good enough, often 95% or more, at a speed you can accept.
+
+One warning: 100% recall only means "the same results as exact search". It doesn't mean the results are **relevant**. Whether the closest vectors actually answer the question depends on your embeddings and chunks. Measure that separately, with an eval set: see [Evaluating RAG and Agents](../evals/rag-agent-evals.mdx).
+
+## Memory and compression
+
+Vectors are big. At 1,536 numbers of 4 bytes each, one vector is about 6 KB, so a million vectors take about **6 GB**. HNSW adds its links on top, and it's fastest when the whole index fits in memory. At large scale, memory becomes the cost to cut. The common ways:
+
+| Option | Each vector stored as | Size of a 1,536-number vector | Smaller by | The catch |
+| --- | --- | --- | --- | --- |
+| Full precision | 4 bytes per number | about 6 KB | 1× | None |
+| **Half precision** (pgvector `halfvec`) | 2 bytes per number | about 3 KB | 2× | A tiny loss, usually unnoticeable |
+| **Binary** (pgvector `bit`) | 1 bit per number: positive or not | 192 bytes | 32× | Rough distances |
+| **Product quantization** (PQ) | A short code for each slice of the vector | around 100 bytes | about 60× | Approximate distances, and it needs training |
+
+**Product quantization** splits each vector into slices, say 96 slices of 16 numbers. For each slice position, it learns 256 typical patterns, and stores only the number of the closest pattern: 1 byte per slice. It's like describing a face by picking the closest nose, eyes and mouth from a catalog, instead of storing a photo.
+
+With the rough options, the usual trick is **rescoring**: search the compressed vectors to get, say, the top 100 candidates, then re-rank only those 100 with their full vectors to get a precise top 10. IVF with product quantization is a classic setup for hundreds of millions of vectors, when memory is the limit.
+
+Some embedding models also let you keep only the first part of each vector with little loss in quality. See [Embeddings in Depth](./embeddings.mdx).
+
+## HNSW or IVF?
+
+| | HNSW | IVF |
+| --- | --- | --- |
+| Speed and recall | Very good | Good. Depends on `probes` |
+| Memory | Higher | Lower |
+| Build time | Slower | Faster |
+| Adding vectors over time | Easy, one at a time | Works, but the lists drift until a rebuild |
+| Needs the data before building | No | Yes |
+| Typical use | The default choice | Very large data, tight memory, often with compression |
+
+The default answer is **HNSW**. Reach for IVF, often with product quantization, when the data is huge and memory is the limit.
+
+## When you don't need ANN at all
+
+An index adds memory, build time, and a small chance of missing results. Skip it when:
+
+- **The data is small.** Up to tens of thousands of vectors, brute force takes milliseconds and is always exact.
+- **A filter leaves only a few rows.** If every search is limited to one customer's 500 documents, find those rows with a normal database index, then compare all 500 exactly.
+- **You're still building.** Start with exact search, add an index when latency becomes a problem, and measure recall when you do.
+
+Also remember that most indexes don't remove deleted vectors right away. They mark them, and clean up later. After many updates and deletes, an index can get slower or less accurate until it's rebuilt or vacuumed.
+
+## In the interview
+
+"What is ANN search?" and "How does a vector database search fast?" come up in almost every RAG conversation. The crisp answers are in [Embeddings and Vector Databases](../../ai-interviews/questions/embeddings-and-vector-databases.mdx#what-is-approximate-nearest-neighbor-ann-search), and the HNSW vs IVF comparison is under [What is a vector index?](../../ai-interviews/questions/embeddings-and-vector-databases.mdx#what-is-a-vector-index).
+
+<Callout title="Remember this" type="success">
+  - **Brute force** costs about **N × d** steps per query and reads every vector. Fine for thousands, too slow for millions.
+  - **ANN** checks only a promising part of the data and returns **almost** the exact answer, often 95% or more recall.
+  - **HNSW**: a graph of neighbors in **layers**, like express roads. Walk from far to near, keeping the best **ef** candidates. The usual default.
+  - **IVF**: **k-means buckets**. Scan only the **nprobe** nearest lists. Less memory and faster to build, but answers can hide across a border.
+  - The knobs (`m`, `ef_construction`, `ef_search`, `lists`, `probes`) trade **speed for recall**. Measure **recall@k** against exact search, and tune.
+  - Filters can **shrink** results: raise `ef_search` or use iterative scans. Compress with **half precision, binary or PQ**, then rescore.
+  - Small data or tight filters? **Skip the index** and search exactly.
+</Callout>

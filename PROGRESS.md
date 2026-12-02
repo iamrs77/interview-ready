@@ -538,106 +538,106 @@ A page that is not written yet has `planned: true` in its frontmatter (it shows 
 
 ## AI Engineering
 
-**Written: 2 of 75**
+**Written: 75 of 75**
 
 ### Guide
 - ✅ Start Here
-- ⬜ Glossary
-- ⬜ Cheat Sheet
+- ✅ Glossary
+- ✅ Cheat Sheet
 - ✅ Last-Minute Revision
 
 ### 1. How LLMs Work
-- ⬜ What Is an LLM?
-- ⬜ Tokens
-- ⬜ Embeddings: Meaning as Numbers
-- ⬜ Attention and Transformers
-- ⬜ How Models Are Trained
-- ⬜ Temperature and Sampling
-- ⬜ The Context Window
-- ⬜ Why Models Hallucinate
-- ⬜ Reasoning Models
-- ⬜ Images, Audio and Multimodal Models
+- ✅ What Is an LLM?
+- ✅ Tokens
+- ✅ Embeddings: Meaning as Numbers
+- ✅ Attention and Transformers
+- ✅ How Models Are Trained
+- ✅ Temperature and Sampling
+- ✅ The Context Window
+- ✅ Why Models Hallucinate
+- ✅ Reasoning Models
+- ✅ Images, Audio and Multimodal Models
 
 ### 2. ML Basics You Need
-- ⬜ What Is Machine Learning?
-- ⬜ Training, Loss and Gradient Descent
-- ⬜ Overfitting and Test Sets
-- ⬜ Neural Networks in One Page
-- ⬜ Accuracy, Precision, Recall and F1
+- ✅ What Is Machine Learning?
+- ✅ Training, Loss and Gradient Descent
+- ✅ Overfitting and Test Sets
+- ✅ Neural Networks in One Page
+- ✅ Accuracy, Precision, Recall and F1
 
 ### 3. Working with LLM APIs
-- ⬜ Your First API Call
-- ⬜ Conversations and Memory
-- ⬜ Streaming Responses
-- ⬜ Structured Output
-- ⬜ Tokens, Cost and Latency
-- ⬜ Rate Limits, Errors and Retries
-- ⬜ Prompt Caching
-- ⬜ Choosing a Model
-- ⬜ Running Models on Your Own Machine
+- ✅ Your First API Call
+- ✅ Conversations and Memory
+- ✅ Streaming Responses
+- ✅ Structured Output
+- ✅ Tokens, Cost and Latency
+- ✅ Rate Limits, Errors and Retries
+- ✅ Prompt Caching
+- ✅ Choosing a Model
+- ✅ Running Models on Your Own Machine
 
 ### 4. Prompt Engineering
-- ⬜ What Makes a Good Prompt
-- ⬜ Few-Shot Examples
-- ⬜ Letting the Model Think
-- ⬜ System Prompts
-- ⬜ Prompt Templates and Versioning
-- ⬜ Prompt Injection
+- ✅ What Makes a Good Prompt
+- ✅ Few-Shot Examples
+- ✅ Letting the Model Think
+- ✅ System Prompts
+- ✅ Prompt Templates and Versioning
+- ✅ Prompt Injection
 
 ### 5. Embeddings and Vector Search
-- ⬜ Embeddings in Depth
-- ⬜ Measuring Similarity
-- ⬜ Vector Databases
-- ⬜ How Vector Search Stays Fast
-- ⬜ Keyword, Semantic and Hybrid Search
+- ✅ Embeddings in Depth
+- ✅ Measuring Similarity
+- ✅ Vector Databases
+- ✅ How Vector Search Stays Fast
+- ✅ Keyword, Semantic and Hybrid Search
 
 ### 6. RAG
-- ⬜ What Is RAG?
-- ⬜ A Basic RAG Pipeline
-- ⬜ Chunking
-- ⬜ Better Retrieval
-- ⬜ Citations and Grounding
-- ⬜ Why RAG Fails
-- ⬜ Agentic RAG and GraphRAG
+- ✅ What Is RAG?
+- ✅ A Basic RAG Pipeline
+- ✅ Chunking
+- ✅ Better Retrieval
+- ✅ Citations and Grounding
+- ✅ Why RAG Fails
+- ✅ Agentic RAG and GraphRAG
 
 ### 7. Tools and Agents
-- ⬜ Tool Calling
-- ⬜ The Agent Loop
-- ⬜ Workflows vs Agents
-- ⬜ Memory for Agents
-- ⬜ Multi-Agent Systems
-- ⬜ MCP: Model Context Protocol
-- ⬜ Agent Frameworks
-- ⬜ Safe and Reliable Agents
+- ✅ Tool Calling
+- ✅ The Agent Loop
+- ✅ Workflows vs Agents
+- ✅ Memory for Agents
+- ✅ Multi-Agent Systems
+- ✅ MCP: Model Context Protocol
+- ✅ Agent Frameworks
+- ✅ Safe and Reliable Agents
 
 ### 8. Evals
-- ⬜ Why Evals Matter
-- ⬜ Building an Eval Set
-- ⬜ Grading: Code, People and LLM Judges
-- ⬜ Evaluating RAG and Agents
-- ⬜ Evals in CI and Production
+- ✅ Why Evals Matter
+- ✅ Building an Eval Set
+- ✅ Grading: Code, People and LLM Judges
+- ✅ Evaluating RAG and Agents
+- ✅ Evals in CI and Production
 
 ### 9. Fine-Tuning
-- ⬜ When to Fine-Tune
-- ⬜ How Fine-Tuning Works
-- ⬜ Preparing Training Data
-- ⬜ Distillation and Small Models
+- ✅ When to Fine-Tune
+- ✅ How Fine-Tuning Works
+- ✅ Preparing Training Data
+- ✅ Distillation and Small Models
 
 ### 10. AI in Production
-- ⬜ How an LLM App Fits Together
-- ⬜ Making It Fast
-- ⬜ Keeping Costs Down
-- ⬜ Logging, Tracing and Monitoring
-- ⬜ Guardrails
-- ⬜ AI Security
-- ⬜ Building AI User Interfaces
+- ✅ How an LLM App Fits Together
+- ✅ Making It Fast
+- ✅ Keeping Costs Down
+- ✅ Logging, Tracing and Monitoring
+- ✅ Guardrails
+- ✅ AI Security
+- ✅ Building AI User Interfaces
 
 ### 11. Build It
-- ⬜ Chat with Your Docs
-- ⬜ An Agent with Tools
-- ⬜ Build an MCP Server
-- ⬜ A Structured Data Extractor
-- ⬜ A Streaming Chat UI in React
+- ✅ Chat with Your Docs
+- ✅ An Agent with Tools
+- ✅ Build an MCP Server
+- ✅ A Structured Data Extractor
+- ✅ A Streaming Chat UI in React
 
 ## AI Interviews
 

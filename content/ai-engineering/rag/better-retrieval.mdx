@@ -2,10 +2,554 @@
 title: "Better Retrieval"
 description: "Query rewriting, reranking and filters: finding the right chunk more often."
 icon: Funnel
-planned: true
 ---
 
-- Rewriting the question
-- Multi-query and HyDE
-- Reranking the results
-- Filtering by metadata
+A RAG answer can only be as good as the chunks you put in the prompt. If the chunk that answers the question isn't retrieved, no prompt and no model can fix it. A [basic pipeline](./basic-pipeline.mdx) usually finds the right chunk for easy questions. Real users make it harder: they ask follow-ups like "and in India?", use different words from the documents, and ask about the wrong version of a product. This lesson covers the four techniques that fix most retrieval problems, and, before any of them, the habit that matters most: **measuring**.
+
+## Measure first: recall@k
+
+Before you change anything, you need a number that says whether retrieval got better. The usual one is **recall@k**.
+
+1. Build a small **eval set**: real questions, each labeled with the chunk (or chunks) that answer it. 50 to 100 questions is a good start. See [Building an Eval Set](../evals/eval-sets.mdx).
+2. Run retrieval for every question, and keep the top **k** results.
+3. **recall@k** = the share of questions whose answer chunk is somewhere in the top k.
+
+If recall@5 is 70%, then for 3 questions out of 10, the right chunk never reaches the model. That's a retrieval problem, and it caps the quality of every answer.
+
+Then follow one rule: **change one thing at a time, and keep it only if the number goes up.** Change five things at once and you won't know which one helped, or which one quietly made things worse.
+
+You'll usually track two values of k:
+
+| Metric | What it tells you |
+| --- | --- |
+| **recall@50** (or so) | Is the right chunk anywhere in the candidates? If not, reranking can't save it. Fix the search itself. |
+| **recall@5** | Is the right chunk in what actually goes into the prompt? This is what the answer depends on. |
+
+The precision and recall basics are in [Evaluating RAG and Agents](../evals/rag-agent-evals.mdx) and [the interview answer](../../ai-interviews/questions/evals.mdx#what-are-precision-and-recall-in-retrieval).
+
+## Query rewriting: make every question stand alone
+
+In a chat, people don't repeat themselves:
+
+```text
+user: How do I set up the VPN on my laptop?
+assistant: Install the VPN client, then sign in with your company account.
+user: What if I forgot it?
+```
+
+"What if I forgot it?" is a fine message to a person. To a search engine, it's nearly empty: there's no "VPN", no "password", nothing to match. The fix is **query rewriting**: before searching, ask a model to turn the last message into a full, standalone question, using the conversation. "What if I forgot it?" becomes "How do I reset my company account password if I forgot it?". Search with that.
+
+The prompt for this job is short and strict:
+
+```text
+Rewrite the user's last message as one standalone search query.
+Use the conversation to fill in what words like "it", "that" or "there" refer to.
+Keep names, codes and numbers exactly as written.
+If the message is already standalone, return it unchanged.
+Return only the query.
+
+<conversation>
+user: How do I set up the VPN on my laptop?
+assistant: Install the VPN client, then sign in with your company account.
+user: What if I forgot it?
+</conversation>
+```
+
+With the OpenAI SDK, it's one small call before the search:
+
+```js tab="JavaScript" tab-group="lang" noRun
+import OpenAI from "openai";
+
+const client = new OpenAI();
+
+// The chat so far. The last message only makes sense with the ones before it.
+const history = [
+    { role: "user", content: "How do I set up the VPN on my laptop?" },
+    { role: "assistant", content: "Install the VPN client, then sign in with your company account." },
+    { role: "user", content: "What if I forgot it?" },
+];
+
+// Turn the chat into plain text, so the model reads it as something to rewrite.
+const conversation = history.map((m) => `${m.role}: ${m.content}`).join("\n");
+
+const response = await client.responses.create({
+    model: process.env.OPENAI_MODEL,
+    instructions: [
+        "Rewrite the user's last message as one standalone search query.",
+        "Use the conversation to fill in what words like 'it', 'that' or 'there' refer to.",
+        "Keep names, codes and numbers exactly as written.",
+        "If the message is already standalone, return it unchanged.",
+        "Return only the query.",
+    ].join("\n"),
+    input: `<conversation>\n${conversation}\n</conversation>`,
+});
+
+const query = response.output_text.trim();
+console.log(query);
+// Example output (yours will differ):
+// How do I reset my company account password if I forgot it?
+```
+
+```python tab="Python" tab-group="lang"
+import os
+
+from openai import OpenAI
+
+client = OpenAI()
+
+# The chat so far. The last message only makes sense with the ones before it.
+history = [
+    {"role": "user", "content": "How do I set up the VPN on my laptop?"},
+    {"role": "assistant", "content": "Install the VPN client, then sign in with your company account."},
+    {"role": "user", "content": "What if I forgot it?"},
+]
+
+# Turn the chat into plain text, so the model reads it as something to rewrite.
+conversation = "\n".join(f"{m['role']}: {m['content']}" for m in history)
+
+response = client.responses.create(
+    model=os.environ["OPENAI_MODEL"],
+    instructions="\n".join([
+        "Rewrite the user's last message as one standalone search query.",
+        "Use the conversation to fill in what words like 'it', 'that' or 'there' refer to.",
+        "Keep names, codes and numbers exactly as written.",
+        "If the message is already standalone, return it unchanged.",
+        "Return only the query.",
+    ]),
+    input=f"<conversation>\n{conversation}\n</conversation>",
+)
+
+query = response.output_text.strip()
+print(query)
+# Example output (yours will differ):
+# How do I reset my company account password if I forgot it?
+```
+
+A few practical points:
+
+- **Skip it on the first message.** With no history, there's nothing to fill in, so don't pay for the call.
+- **A small, fast model is enough.** Rewriting is an easy task, and this call sits in front of everything else, so it adds to the time before the first word appears.
+- **Search with the rewritten query, but answer the original message.** The answering model sees the whole conversation anyway. See [Conversations and Memory](../llm-apis/conversations.mdx).
+- **Log both versions.** When an answer goes wrong, the first thing to check is whether the rewrite changed the meaning.
+
+## Try it: measure one change
+
+Here's the measuring habit in action. The toy below has 8 help-center chunks and an eval set of 6 questions, typed the way people type in a chat. Each question also has the standalone version a rewrite step would produce, written by hand here so the code runs without an API key. The retriever is a simple word-overlap scorer. It measures recall@1 and recall@3 before and after rewriting:
+
+```js tab="JavaScript" tab-group="lang"
+// A tiny knowledge base: 8 chunks from an HR and IT help center.
+const chunks = {
+    c1: "Annual leave in Germany: 30 days of paid leave per year.",
+    c2: "Annual leave in India: 24 days of paid leave per year.",
+    c3: "Annual leave in the USA: 15 days of paid leave per year.",
+    c4: "Expense claims: submit receipts within 30 days in the expense portal.",
+    c5: "Laptops: you can request a replacement laptop every 3 years.",
+    c6: "VPN: install the VPN client, then sign in with your company account.",
+    c7: "Parental leave: parents get 16 weeks of paid leave.",
+    c8: "Passwords: reset a forgotten password in the self-service portal.",
+};
+
+// The eval set: what the user typed (often a follow-up in a chat),
+// the standalone question a rewrite step would produce, and the chunk that answers it.
+const evalSet = [
+    { typed: "How many days of annual leave do I get in Germany?",
+      rewritten: "How many days of annual leave do I get in Germany?", answer: "c1" },
+    { typed: "And in India?",
+      rewritten: "How many days of annual leave do I get in India?", answer: "c2" },
+    { typed: "How often can I get a new one?",
+      rewritten: "How often can I get a new laptop?", answer: "c5" },
+    { typed: "How do I connect from home?",
+      rewritten: "How do I connect to the VPN from home?", answer: "c6" },
+    { typed: "What if I forgot it?",
+      rewritten: "What do I do if I forgot my password?", answer: "c8" },
+    { typed: "Do I need receipts?",
+      rewritten: "Do I need receipts?", answer: "c4" },
+];
+
+// A toy retriever: score = how many words the question and the chunk share.
+const STOP = new Set(["a", "an", "the", "and", "in", "of", "to", "do", "i", "my", "you",
+    "how", "what", "if", "can", "get", "with", "from", "then", "per"]);
+const words = (text) => new Set(text.toLowerCase().match(/[a-z0-9]+/g).filter((w) => !STOP.has(w)));
+
+function search(question, k) {
+    const q = words(question);
+    return Object.entries(chunks)
+        .map(([id, text]) => ({ id, score: [...words(text)].filter((w) => q.has(w)).length }))
+        .filter((hit) => hit.score > 0)
+        .sort((a, b) => b.score - a.score) // a stable sort keeps chunk order on ties
+        .slice(0, k)
+        .map((hit) => hit.id);
+}
+
+// recall@k: the share of questions whose answer chunk is in the top k.
+function recallAtK(field, k) {
+    const found = evalSet.filter((item) => search(item[field], k).includes(item.answer));
+    return `${Math.round((found.length / evalSet.length) * 100)}%`;
+}
+
+for (const [label, field] of [["before (as typed)", "typed"], ["after (rewritten)", "rewritten"]]) {
+    console.log(`${label.padEnd(18)} recall@1 = ${recallAtK(field, 1)}, recall@3 = ${recallAtK(field, 3)}`);
+}
+
+const missed = evalSet.filter((item) => !search(item.typed, 3).includes(item.answer));
+console.log("missed before:", missed.map((item) => item.typed).join(" | "));
+// before (as typed)  recall@1 = 50%, recall@3 = 50%
+// after (rewritten)  recall@1 = 100%, recall@3 = 100%
+// missed before: How often can I get a new one? | How do I connect from home? | What if I forgot it?
+```
+
+```python tab="Python" tab-group="lang"
+import re
+
+# A tiny knowledge base: 8 chunks from an HR and IT help center.
+chunks = {
+    "c1": "Annual leave in Germany: 30 days of paid leave per year.",
+    "c2": "Annual leave in India: 24 days of paid leave per year.",
+    "c3": "Annual leave in the USA: 15 days of paid leave per year.",
+    "c4": "Expense claims: submit receipts within 30 days in the expense portal.",
+    "c5": "Laptops: you can request a replacement laptop every 3 years.",
+    "c6": "VPN: install the VPN client, then sign in with your company account.",
+    "c7": "Parental leave: parents get 16 weeks of paid leave.",
+    "c8": "Passwords: reset a forgotten password in the self-service portal.",
+}
+
+# The eval set: what the user typed (often a follow-up in a chat),
+# the standalone question a rewrite step would produce, and the chunk that answers it.
+eval_set = [
+    {"typed": "How many days of annual leave do I get in Germany?",
+     "rewritten": "How many days of annual leave do I get in Germany?", "answer": "c1"},
+    {"typed": "And in India?",
+     "rewritten": "How many days of annual leave do I get in India?", "answer": "c2"},
+    {"typed": "How often can I get a new one?",
+     "rewritten": "How often can I get a new laptop?", "answer": "c5"},
+    {"typed": "How do I connect from home?",
+     "rewritten": "How do I connect to the VPN from home?", "answer": "c6"},
+    {"typed": "What if I forgot it?",
+     "rewritten": "What do I do if I forgot my password?", "answer": "c8"},
+    {"typed": "Do I need receipts?",
+     "rewritten": "Do I need receipts?", "answer": "c4"},
+]
+
+# A toy retriever: score = how many words the question and the chunk share.
+STOP = {"a", "an", "the", "and", "in", "of", "to", "do", "i", "my", "you",
+        "how", "what", "if", "can", "get", "with", "from", "then", "per"}
+
+
+def words(text):
+    return {w for w in re.findall(r"[a-z0-9]+", text.lower()) if w not in STOP}
+
+
+def search(question, k):
+    q = words(question)
+    hits = [(cid, len(words(text) & q)) for cid, text in chunks.items()]
+    hits = [hit for hit in hits if hit[1] > 0]
+    hits.sort(key=lambda hit: -hit[1])  # a stable sort keeps chunk order on ties
+    return [cid for cid, _ in hits[:k]]
+
+
+# recall@k: the share of questions whose answer chunk is in the top k.
+def recall_at_k(field, k):
+    found = [item for item in eval_set if item["answer"] in search(item[field], k)]
+    return f"{round(len(found) / len(eval_set) * 100)}%"
+
+
+for label, field in [("before (as typed)", "typed"), ("after (rewritten)", "rewritten")]:
+    print(f"{label:<18} recall@1 = {recall_at_k(field, 1)}, recall@3 = {recall_at_k(field, 3)}")
+
+missed = [item for item in eval_set if item["answer"] not in search(item["typed"], 3)]
+print("missed before:", " | ".join(item["typed"] for item in missed))
+# before (as typed)  recall@1 = 50%, recall@3 = 50%
+# after (rewritten)  recall@1 = 100%, recall@3 = 100%
+# missed before: How often can I get a new one? | How do I connect from home? | What if I forgot it?
+```
+
+Notice which questions failed before. "And in India?" worked without rewriting, because "India" was still in it. The three failures have **no content words left**: "a new one", "from home", "forgot it". That's exactly what rewriting fixes.
+
+Be honest about what the toy proves, though. Six questions is far too few to trust a number, and a word-overlap scorer is much weaker than real [hybrid search](../embeddings-search/hybrid-search.mdx). In a real system, expect smaller gains, and run 50 to 100+ questions before believing any of them. The shape of the work is what matters: **a fixed eval set, one change, two numbers.**
+
+## Multi-query and HyDE: search more than one way
+
+Rewriting fixes questions that are **incomplete**. Two related techniques help when a question is complete but uses **different words** from the documents.
+
+**Multi-query.** Ask a model for 3 to 5 different phrasings of the question, search with each one, and merge the result lists, for example with [reciprocal rank fusion](../embeddings-search/hybrid-search.mdx#reciprocal-rank-fusion). "Can I work from Spain for a month?" also gets searched as "remote work from abroad policy" and "working temporarily in another country". One of them is likely to use the document's words.
+
+It also helps with **questions that ask two things**. "How does leave differ between India and Germany?" can be split into "annual leave in India" and "annual leave in Germany", searched separately, and both answer chunks end up in the prompt. This splitting is often called **query decomposition**.
+
+**HyDE** (Hypothetical Document Embeddings). Questions and documents look different: a question is short ("parental leave rules?"), while the document that answers it is long and written as statements. HyDE asks a model to write a **pretend answer** first, then embeds that pretend answer and searches with it. The pretend answer reads like a document, so it lands closer to real documents in [embedding space](../embeddings-search/embeddings.mdx).
+
+The pretend answer may be **wrong**, and that's fine as long as it's wrong in the right **style**: it's only used to search, never shown to the user. But it has a real risk. For private or unusual topics, the model can't guess what your documents say, and a confidently wrong pretend answer can steer the search away from the truth.
+
+| | Multi-query | HyDE |
+| --- | --- | --- |
+| What it adds | 1 model call, then 3 to 5 searches | 1 model call (a longer one), then 1 search |
+| Helps with | Different wording, two-part questions | Short questions vs long documents |
+| Main risk | More results to merge, and more noise | The pretend answer steers the search wrong on private topics |
+| Extra time | A model call, plus searches that can run in parallel | A model call that writes a paragraph |
+
+Neither one is a default. Try them only when your eval set shows wording mismatches that [hybrid search](../embeddings-search/hybrid-search.mdx) and rewriting don't fix, and measure the gain against the extra time and cost.
+
+## Reranking: find 50, keep 5
+
+Here's a common pattern in failing RAG systems: the right chunk **is** retrieved, but it's in 8th place, and only the top 5 go into the prompt. The fix is **reranking**: search for many candidates, then let a slower, more precise model put them in the right order.
+
+### Two ways to judge a match
+
+The search you've seen so far uses a **bi-encoder**. The question and each chunk are turned into vectors **separately**, and then the vectors are compared. It's like judging whether a book answers your question by comparing a summary of the question with a summary of the book, each written without seeing the other. It's very fast, because the chunk vectors are computed ahead of time, but it misses details.
+
+A **reranker** is usually a **cross-encoder**: one model reads the question and one chunk **together**, and outputs a relevance score. It's like reading the question and the page side by side. It sees that "reset my VPN password" and "To reset your VPN password, open the portal" match closely, word order and all. That's much more accurate, but nothing can be computed ahead of time: every question-chunk pair needs a fresh run of the model.
+
+```mermaid
+flowchart LR
+  subgraph Bi ["Bi-encoder: two separate readings"]
+    Q1["Question"]:::client --> E1["Embed"]:::service --> Cmp["Compare<br/>vectors"]:::service
+    C1["Chunk"]:::storage --> E2["Embed<br/>(ahead of time)"]:::service --> Cmp
+  end
+  subgraph Cross ["Cross-encoder: one joint reading"]
+    QC["Question + chunk,<br/>together"]:::client --> RR["Reranker model"]:::service --> Score["Relevance score"]:::service
+  end
+```
+
+So you use both, each for what it's good at:
+
+- The fast search finds about **50 candidates** from millions of chunks. Its job is **recall**: get the right chunk somewhere into those 50.
+- The reranker scores just those 50, which takes tens to a few hundred milliseconds for a typical reranker. Its job is **precision**: put the best ones on top.
+- The top **5** go into the prompt.
+
+This works because recall@50 is usually much higher than recall@5. The right chunk is often in the candidates, just in the wrong place. But it only works if the chunk is there: **a reranker can't promote a chunk that the first search never found.** That's why you track recall@50 too.
+
+### Try it: a cheap scorer, then a precise one
+
+In this toy, the cheap scorer counts shared words and runs on every chunk. The "precise" scorer also gives credit for shared **word pairs**, so it notices word order, and pretends to be slow, so it only runs on the top 5. A real reranker is a trained model, not a word-pair counter, but the shape is the same:
+
+```js tab="JavaScript" tab-group="lang"
+const question = "How do I reset my VPN password?";
+
+const chunks = {
+    k1: "Password reset tips: never share a password, even with the VPN team.",
+    k2: "VPN password rules: a VPN password needs 12 characters. Reset reminders come by email.",
+    k3: "Email password: reset your email password in the self-service portal.",
+    k4: "To reset your VPN password, open the self-service portal and choose VPN.",
+    k5: "VPN: install the VPN client, then sign in with your company account.",
+    k6: "Laptop password: it is the same as your company account password.",
+    k7: "Expense claims: submit receipts within 30 days.",
+    k8: "HR app: ask HR to reset your password.",
+};
+
+const STOP = new Set(["a", "the", "and", "to", "do", "i", "my", "your", "how", "it", "is", "as", "in", "with", "then"]);
+const tokens = (text) => text.toLowerCase().match(/[a-z0-9]+/g).filter((w) => !STOP.has(w));
+const pairs = (list) => new Set(list.slice(1).map((w, i) => `${list[i]} ${w}`));
+
+// Stage 1, the cheap scorer: shared words. Fast enough to run on every chunk.
+function cheapScore(q, text) {
+    const words = new Set(tokens(text));
+    return [...new Set(tokens(q))].filter((w) => words.has(w)).length;
+}
+
+// Stage 2, the "precise" scorer: reads the question and the chunk together,
+// so word order counts too. Shared word pairs score double. Pretend it's slow.
+let preciseCalls = 0;
+function preciseScore(q, text) {
+    preciseCalls++;
+    const textPairs = pairs(tokens(text));
+    const sharedPairs = [...pairs(tokens(q))].filter((p) => textPairs.has(p)).length;
+    return cheapScore(q, text) + 2 * sharedPairs;
+}
+
+const short = (text) => (text.length > 42 ? text.slice(0, 42) + "..." : text);
+const show = (list) => list.forEach((hit, i) =>
+    console.log(`  ${i + 1}. ${hit.id} (${hit.score}) ${short(chunks[hit.id])}`));
+
+const candidates = Object.keys(chunks)
+    .map((id) => ({ id, score: cheapScore(question, chunks[id]) }))
+    .sort((a, b) => b.score - a.score)
+    .slice(0, 5);
+console.log("Stage 1, cheap scorer on all 8 chunks, top 5:");
+show(candidates);
+
+const reranked = candidates
+    .map((hit) => ({ id: hit.id, score: preciseScore(question, chunks[hit.id]) }))
+    .sort((a, b) => b.score - a.score);
+console.log("Stage 2, precise scorer on those 5 only:");
+show(reranked);
+
+console.log("Into the prompt:", reranked.slice(0, 2).map((hit) => hit.id).join(", "));
+console.log(`The precise scorer ran ${preciseCalls} times, not ${Object.keys(chunks).length}.`);
+// Stage 1, cheap scorer on all 8 chunks, top 5:
+//   1. k1 (3) Password reset tips: never share a passwor...
+//   2. k2 (3) VPN password rules: a VPN password needs 1...
+//   3. k4 (3) To reset your VPN password, open the self-...
+//   4. k3 (2) Email password: reset your email password ...
+//   5. k8 (2) HR app: ask HR to reset your password.
+// Stage 2, precise scorer on those 5 only:
+//   1. k4 (7) To reset your VPN password, open the self-...
+//   2. k2 (5) VPN password rules: a VPN password needs 1...
+//   3. k1 (3) Password reset tips: never share a passwor...
+//   4. k3 (2) Email password: reset your email password ...
+//   5. k8 (2) HR app: ask HR to reset your password.
+// Into the prompt: k4, k2
+// The precise scorer ran 5 times, not 8.
+```
+
+```python tab="Python" tab-group="lang"
+import re
+
+question = "How do I reset my VPN password?"
+
+chunks = {
+    "k1": "Password reset tips: never share a password, even with the VPN team.",
+    "k2": "VPN password rules: a VPN password needs 12 characters. Reset reminders come by email.",
+    "k3": "Email password: reset your email password in the self-service portal.",
+    "k4": "To reset your VPN password, open the self-service portal and choose VPN.",
+    "k5": "VPN: install the VPN client, then sign in with your company account.",
+    "k6": "Laptop password: it is the same as your company account password.",
+    "k7": "Expense claims: submit receipts within 30 days.",
+    "k8": "HR app: ask HR to reset your password.",
+}
+
+STOP = {"a", "the", "and", "to", "do", "i", "my", "your", "how", "it", "is", "as", "in", "with", "then"}
+
+
+def tokens(text):
+    return [w for w in re.findall(r"[a-z0-9]+", text.lower()) if w not in STOP]
+
+
+def pairs(words):
+    return {f"{a} {b}" for a, b in zip(words, words[1:])}
+
+
+# Stage 1, the cheap scorer: shared words. Fast enough to run on every chunk.
+def cheap_score(q, text):
+    return len(set(tokens(q)) & set(tokens(text)))
+
+
+# Stage 2, the "precise" scorer: reads the question and the chunk together,
+# so word order counts too. Shared word pairs score double. Pretend it's slow.
+precise_calls = 0
+
+
+def precise_score(q, text):
+    global precise_calls
+    precise_calls += 1
+    shared_pairs = len(pairs(tokens(q)) & pairs(tokens(text)))
+    return cheap_score(q, text) + 2 * shared_pairs
+
+
+def short(text):
+    return text[:42] + "..." if len(text) > 42 else text
+
+
+def show(hits):
+    for i, (cid, score) in enumerate(hits, start=1):
+        print(f"  {i}. {cid} ({score}) {short(chunks[cid])}")
+
+
+candidates = sorted(((cid, cheap_score(question, text)) for cid, text in chunks.items()),
+                    key=lambda hit: -hit[1])[:5]
+print("Stage 1, cheap scorer on all 8 chunks, top 5:")
+show(candidates)
+
+reranked = sorted(((cid, precise_score(question, chunks[cid])) for cid, _ in candidates),
+                  key=lambda hit: -hit[1])
+print("Stage 2, precise scorer on those 5 only:")
+show(reranked)
+
+print("Into the prompt:", ", ".join(cid for cid, _ in reranked[:2]))
+print(f"The precise scorer ran {precise_calls} times, not {len(chunks)}.")
+# Stage 1, cheap scorer on all 8 chunks, top 5:
+#   1. k1 (3) Password reset tips: never share a passwor...
+#   2. k2 (3) VPN password rules: a VPN password needs 1...
+#   3. k4 (3) To reset your VPN password, open the self-...
+#   4. k3 (2) Email password: reset your email password ...
+#   5. k8 (2) HR app: ask HR to reset your password.
+# Stage 2, precise scorer on those 5 only:
+#   1. k4 (7) To reset your VPN password, open the self-...
+#   2. k2 (5) VPN password rules: a VPN password needs 1...
+#   3. k1 (3) Password reset tips: never share a passwor...
+#   4. k3 (2) Email password: reset your email password ...
+#   5. k8 (2) HR app: ask HR to reset your password.
+# Into the prompt: k4, k2
+# The precise scorer ran 5 times, not 8.
+```
+
+The cheap scorer saw three chunks that all contain "reset", "VPN" and "password", and couldn't tell them apart, so the right one, k4, came third. With only the top 2 in the prompt, it would have been cut. The precise scorer noticed that k4 contains "reset VPN password" in that order, and moved it to first.
+
+### Which reranker?
+
+There are three common options, from simplest to most flexible:
+
+| Option | How it works | Trade-off |
+| --- | --- | --- |
+| **A hosted rerank API** | Several search and embedding providers sell a rerank endpoint: send the query and the candidates, get back scores | Easiest to add. Another vendor, another network call, and per-search pricing |
+| **An open cross-encoder you run yourself** | Download an open-weight reranker model and run it on your own GPU or CPU | Your data stays with you, and there's no per-call fee. You run and scale the model |
+| **An LLM as the reranker** | Prompt a general model: "Score each passage 0 to 10 for how well it answers the question", or "Order these passages" | Understands nuance and follows custom rules ("prefer the newest policy"). The slowest and most expensive per query: often seconds, not milliseconds |
+
+Start with a dedicated reranker, hosted or open, and check the gain with recall@5 on your eval set. Rerankers trained on general web data can be weaker on very specialized text, like legal clauses or internal codes, so test on **your** data. Use an LLM reranker only when you need its judgment and can afford the time.
+
+## Metadata filters: only search where the answer can be
+
+Some wrong chunks look perfect to any similarity score. "How many vacation days do I get?" matches the leave policy for **every** country equally well. "How do I configure SSO?" matches the docs for version 2 and version 3 of your product equally well. No reranker can tell which one this user needs, because the difference isn't in the words of the question. It's in **who is asking**.
+
+The fix is **metadata filters**. Store facts about each chunk next to its vector when you index it, then restrict the search:
+
+| Filter on | Example | Where the value comes from |
+| --- | --- | --- |
+| Country or region | `country = 'DE'` | The user's profile |
+| Product and version | `product = 'api' AND version = '3'` | The page the user is on, or the question |
+| Language | `lang = 'en'` | The user's settings |
+| Date | `updated_at > '2025-01-01'` | Prefer current policies |
+| **Permissions** | `group IN (user's groups)` | The login session. Never skip this one |
+
+Two rules matter:
+
+- **Filter during the search, not after it.** If you take the top 5 by similarity and then drop the ones that fail the filter, you can be left with 1, or none. See [Filtering: during the search, not after it](../embeddings-search/vector-databases.mdx#filtering-during-the-search-not-after-it).
+- **Permissions come from the session, never from the question.** A user typing "show me the HR salary file" must not be able to change which documents are searched.
+
+Filters can also be read **from the question** itself. "What's the leave policy in Germany?" contains `country = DE`. A small model with [structured output](../llm-apis/structured-output.mdx) can pull out `{ "country": "DE" }` before the search. That's useful, but check the values in code against a fixed list, because a filter value the model made up returns nothing.
+
+## What each technique costs
+
+Every technique here trades time and money for better retrieval. Here's a rough guide. The only reliable way to know the gain for **your** documents is your eval set.
+
+| Technique | Fixes | Usual gain | Extra cost and time |
+| --- | --- | --- | --- |
+| [Hybrid search](../embeddings-search/hybrid-search.mdx) | Exact terms: IDs, codes, names | Often large on technical and product docs | A keyword index next to the vector index. Little extra time |
+| **Reranking** | Right chunk found, but too low | Often one of the biggest single gains | A reranker run on ~50 candidates: tens to hundreds of milliseconds |
+| **Query rewriting** | Follow-ups in a chat | Large for chat apps, nothing for one-shot search | One small model call before the search |
+| **Metadata filters** | Wrong country, version, date, or access | Large where it applies | Metadata at indexing time. Almost no extra time |
+| **Multi-query** | Wording mismatch, two-part questions | Varies. Sometimes none | One model call and several searches |
+| **HyDE** | Short questions vs long documents | Varies. Can hurt on private topics | One longer model call |
+| [Better chunking](./chunking.mdx) | Answers cut in half or blurred | Varies | Re-indexing everything |
+| [A better embedding model](../embeddings-search/embeddings.mdx) | Weak matching overall | Varies | Re-embedding everything |
+
+A sensible order: **filters and hybrid search first** (cheap, and they fix whole classes of misses), **then reranking**, **then rewriting** if you have a chat. Try multi-query and HyDE last, and only for problems the eval set still shows.
+
+## Putting it together
+
+A strong retrieval pipeline usually looks like this:
+
+```mermaid
+flowchart LR
+  Q["User message"]:::client --> RW["Rewrite into a<br/>standalone query<br/>(if it's a follow-up)"]:::service
+  RW --> KW["Keyword search"]:::service
+  RW --> VS["Vector search"]:::service
+  F["Filters from the session:<br/>permissions, country, version"]:::lb --> KW
+  F --> VS
+  KW --> M["Merge with RRF<br/>about 50 candidates"]:::service
+  VS --> M
+  M --> R["Rerank"]:::service --> T["Top 5"]:::db --> P["Prompt"]:::external
+```
+
+When answers still go wrong, check which half is broken: did the right chunk reach the prompt (a retrieval problem), or did the model ignore it (a generation problem)? The debugging steps are in [Why RAG Fails](./rag-failures.mdx). The next lesson, [Citations and Grounding](./citations.mdx), covers the generation half: making the model stick to the chunks and show where each claim came from.
+
+## In the interview
+
+"How do you improve retrieval accuracy?" is one of the most asked RAG questions. The crisp answer is to measure with recall@k first, then add hybrid search, reranking, query rewriting and filters one at a time. See [How do you improve retrieval accuracy?](../../ai-interviews/questions/rag.mdx#how-do-you-improve-retrieval-accuracy) and the reranker follow-up there. For the design version, see [Retrieval quality in the Document Q&A design](../../ai-interviews/system-design/rag-chatbot.mdx#3-retrieval-quality-rewriting-hybrid-search-and-reranking).
+
+<Callout title="Remember this" type="success">
+  - **Measure first.** Build an eval set and track **recall@k**. Change one thing at a time, and keep it only if the number goes up.
+  - **Query rewriting** turns follow-ups ("what if I forgot it?") into standalone questions before searching. Skip it on the first message, and use a small model.
+  - **Multi-query** searches several phrasings. **HyDE** searches with a pretend answer. Both cost an extra model call, and their gains vary, so measure them.
+  - **Reranking**: a fast **bi-encoder** search finds ~50 candidates (recall), a **cross-encoder** reranker reads question and chunk **together** and keeps the top 5 (precision). It can't rescue a chunk the first search missed.
+  - **Metadata filters** fix what similarity can't: country, version, date, **permissions**. Filter **during** the search, and take permissions from the session, never from the question.
+  - A good order: filters and hybrid search, then reranking, then rewriting. Multi-query and HyDE only when the eval set shows a need.
+</Callout>

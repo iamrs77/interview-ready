@@ -2,10 +2,466 @@
 title: "Chunking"
 description: "How to cut documents into pieces that search can find."
 icon: Scissors
-planned: true
 ---
 
-- Why we chunk
-- Fixed size with overlap
-- Splitting by headings and structure
-- Picking a chunk size
+In [A Basic RAG Pipeline](./basic-pipeline.mdx), we cut each document into paragraphs and moved on. That was fine for four short help articles. Real documents are 40-page handbooks, API references, contracts and PDFs, and how you cut them decides what your search **can** find. If the answer is split across two chunks, or buried in a chunk about something else, no embedding model or prompt will save you. **Chunking**, cutting documents into the pieces you embed and retrieve, is one of the least glamorous parts of RAG, and one of the parts that matters most. This lesson covers why we chunk, the main ways to do it, and how to pick a size with evidence instead of guessing.
+
+## Why we chunk
+
+Imagine embedding a whole 40-page employee handbook as **one** vector. Three things go wrong:
+
+1. **The meaning gets blurred.** The handbook covers leave, expenses, security and benefits. One vector for all of it is an average of every topic, and it's not close to any single question. "How many days of leave do I get?" matches it weakly, about as well as it matches "What's the laptop policy?"
+2. **Embedding models have an input limit.** Each model accepts only so many tokens per text. Longer text is rejected or cut off.
+3. **You only want the relevant part in the prompt.** Even if the whole document is found, sending 40 pages to answer a one-line question costs money, slows the answer, and buries the one sentence that matters.
+
+So we cut documents into **chunks**: pieces small enough to be about **one thing**, but big enough to make **sense on their own**. Each chunk gets its own embedding, and search returns chunks, not whole documents.
+
+## The trade-off: too small vs too big
+
+Every chunking choice trades **precision** against **context**:
+
+| | Small chunks (about 100 to 200 tokens) | Large chunks (about 1,000 tokens or more) |
+| --- | --- | --- |
+| Matching a specific question | **Precise**: each chunk is about one thing | **Blurred**: several topics in one vector |
+| Making sense on their own | Often not: "It takes 5 days." What does? | Yes: the context is right there |
+| Answer split across chunks | More likely | Less likely |
+| Prompt size | Small, so you can send more chunks | Large: fewer chunks fit, more cost |
+
+A common place to start is **300 to 800 tokens per chunk, with 10 to 20% overlap**, and then to [measure](#picking-a-size-with-an-eval) on your own documents and questions. There's no universal best size. A FAQ wants small chunks, and a legal contract may want bigger ones.
+
+## Fixed size with overlap
+
+The simplest method: cut every N tokens (or words), no matter what's there. To avoid losing an idea that falls on a cut, each chunk **overlaps** the one before it: it repeats the last part of the previous chunk.
+
+```text
+Chunk 1: [ token 1 ................................ token 500 ]
+Chunk 2:                            [ token 401 ................................ token 900 ]
+                                      └── 100 tokens of overlap
+```
+
+With a 500-token chunk and 100 tokens of overlap, the window moves forward by **500 − 100 = 400** tokens each time. A sentence that starts at token 480 is cut in chunk 1, but appears **whole** in chunk 2.
+
+- **Good:** it's simple and fast, every chunk has a predictable size, and it works on any text.
+- **Bad:** it ignores the document's shape. It happily cuts mid-sentence, mid-table, or right between a heading and the paragraph it introduces.
+- **Overlap has a cost:** more chunks to embed and store, and near-duplicate chunks in the results. Hosted tools pick different values. OpenAI's file search, for example, defaults to 800-token chunks with 400 tokens of overlap. So treat overlap as a setting you test, like the size.
+
+Writing a fixed-size chunker is a classic coding question, with its edge cases (an overlap bigger than the chunk loops forever), in [Write a Text Chunker](../../ai-interviews/coding-rounds/text-chunker.mdx).
+
+**Count in tokens in real systems.** The toys in this lesson count **words**, because words are easy to see. Models and their limits count [tokens](../how-llms-work/tokens.mdx), and a word is about 1.3 tokens in English, more in many other languages. Use a tokenizer to measure chunk sizes for real.
+
+## Splitting along structure
+
+Documents have a shape: **headings**, then **paragraphs**, then **sentences**. Writers put related ideas together inside that shape. So a better chunker cuts along it:
+
+1. First, cut at the **headings**. Each section is about one topic, and you remember which heading it was under.
+2. If a section is still too big, cut it at **paragraphs**.
+3. If a paragraph is still too big, cut it at **sentences**.
+4. Only as a last resort, cut at **words**.
+5. Then **pack** neighboring small pieces back together, up to the size limit, so you don't end up with lots of tiny chunks.
+
+This is called a **recursive splitter**: it tries the biggest natural boundary first, and only goes smaller where it must. Most RAG libraries ship one. Here's a small one, with a limit of 25 words so you can see it work on a short handbook:
+
+```js tab="JavaScript" tab-group="lang"
+const handbook = `# Acme Employee Handbook
+## Leave
+Full-time employees get 25 days of paid leave a year. Leave builds up monthly, about 2 days per month.
+
+You can carry over up to 5 unused days into the next year. Days above that are lost on 31 March.
+## Sick days
+Tell your manager before 10 am on the first day you are ill. For more than 3 days in a row, you need a doctor's note.
+## Expenses
+Submit receipts within 30 days. Meals on business trips are covered up to $40 a day. Book hotels through the travel portal, and if it has no room within 2 km of the office you are visiting, book directly and claim the cost back with the receipt.`;
+
+const countWords = (text) => text.split(/\s+/).filter(Boolean).length;
+
+// 1. Cut the document into sections at its headings, remembering each section's heading.
+function splitSections(markdown) {
+    let title = "";
+    const sections = [];
+    for (const line of markdown.split("\n")) {
+        if (line.startsWith("# ")) {
+            title = line.slice(2);
+        } else if (line.startsWith("## ")) {
+            sections.push({ heading: `${title} > ${line.slice(3)}`, lines: [] });
+        } else if (sections.length > 0) {
+            sections[sections.length - 1].lines.push(line);
+        }
+    }
+    return sections.map((s) => ({ heading: s.heading, text: s.lines.join("\n").trim() }));
+}
+
+// 2. Split a piece that's too big: by paragraphs, then sentences, then words.
+//    Then pack the small pieces back together, up to maxWords.
+function splitText(text, maxWords, level = 0) {
+    if (countWords(text) <= maxWords) {
+        return [text];
+    }
+    if (level === 2) {
+        const words = text.split(/\s+/); // last resort: cut by words
+        const pieces = [];
+        for (let i = 0; i < words.length; i += maxWords) {
+            pieces.push(words.slice(i, i + maxWords).join(" "));
+        }
+        return pieces;
+    }
+    const parts = level === 0 ? text.split(/\n\n+/) : text.split(/(?<=[.!?])\s+/);
+    const pieces = parts.flatMap((part) => splitText(part, maxWords, level + 1));
+
+    const packed = [];
+    for (const piece of pieces) {
+        const last = packed[packed.length - 1];
+        if (last !== undefined && countWords(last) + countWords(piece) <= maxWords) {
+            packed[packed.length - 1] = `${last} ${piece}`;
+        } else {
+            packed.push(piece);
+        }
+    }
+    return packed;
+}
+
+const chunks = splitSections(handbook).flatMap((section) =>
+    splitText(section.text, 25).map((text) => ({ heading: section.heading, text })),
+);
+
+chunks.forEach((chunk, i) => {
+    console.log(`${i + 1}. [${chunk.heading}] (${countWords(chunk.text)} words) ${chunk.text}`);
+});
+// 1. [Acme Employee Handbook > Leave] (19 words) Full-time employees get 25 days of paid leave a year. Leave builds up monthly, about 2 days per month.
+// 2. [Acme Employee Handbook > Leave] (21 words) You can carry over up to 5 unused days into the next year. Days above that are lost on 31 March.
+// 3. [Acme Employee Handbook > Sick days] (13 words) Tell your manager before 10 am on the first day you are ill.
+// 4. [Acme Employee Handbook > Sick days] (13 words) For more than 3 days in a row, you need a doctor's note.
+// 5. [Acme Employee Handbook > Expenses] (16 words) Submit receipts within 30 days. Meals on business trips are covered up to $40 a day.
+// 6. [Acme Employee Handbook > Expenses] (25 words) Book hotels through the travel portal, and if it has no room within 2 km of the office you are visiting, book directly and claim
+// 7. [Acme Employee Handbook > Expenses] (6 words) the cost back with the receipt.
+```
+
+```python tab="Python" tab-group="lang"
+import re
+
+handbook = """# Acme Employee Handbook
+## Leave
+Full-time employees get 25 days of paid leave a year. Leave builds up monthly, about 2 days per month.
+
+You can carry over up to 5 unused days into the next year. Days above that are lost on 31 March.
+## Sick days
+Tell your manager before 10 am on the first day you are ill. For more than 3 days in a row, you need a doctor's note.
+## Expenses
+Submit receipts within 30 days. Meals on business trips are covered up to $40 a day. Book hotels through the travel portal, and if it has no room within 2 km of the office you are visiting, book directly and claim the cost back with the receipt."""
+
+
+def count_words(text):
+    return len(text.split())
+
+
+# 1. Cut the document into sections at its headings, remembering each section's heading.
+def split_sections(markdown):
+    title = ""
+    sections = []
+    for line in markdown.split("\n"):
+        if line.startswith("# "):
+            title = line[2:]
+        elif line.startswith("## "):
+            sections.append({"heading": f"{title} > {line[3:]}", "lines": []})
+        elif sections:
+            sections[-1]["lines"].append(line)
+    return [{"heading": s["heading"], "text": "\n".join(s["lines"]).strip()} for s in sections]
+
+
+# 2. Split a piece that's too big: by paragraphs, then sentences, then words.
+#    Then pack the small pieces back together, up to max_words.
+def split_text(text, max_words, level=0):
+    if count_words(text) <= max_words:
+        return [text]
+    if level == 2:
+        words = text.split()  # last resort: cut by words
+        return [" ".join(words[i:i + max_words]) for i in range(0, len(words), max_words)]
+    parts = re.split(r"\n\n+", text) if level == 0 else re.split(r"(?<=[.!?])\s+", text)
+    pieces = [piece for part in parts for piece in split_text(part, max_words, level + 1)]
+
+    packed = []
+    for piece in pieces:
+        if packed and count_words(packed[-1]) + count_words(piece) <= max_words:
+            packed[-1] = f"{packed[-1]} {piece}"
+        else:
+            packed.append(piece)
+    return packed
+
+
+chunks = [
+    {"heading": section["heading"], "text": text}
+    for section in split_sections(handbook)
+    for text in split_text(section["text"], 25)
+]
+
+for i, chunk in enumerate(chunks):
+    print(f"{i + 1}. [{chunk['heading']}] ({count_words(chunk['text'])} words) {chunk['text']}")
+# 1. [Acme Employee Handbook > Leave] (19 words) Full-time employees get 25 days of paid leave a year. Leave builds up monthly, about 2 days per month.
+# 2. [Acme Employee Handbook > Leave] (21 words) You can carry over up to 5 unused days into the next year. Days above that are lost on 31 March.
+# 3. [Acme Employee Handbook > Sick days] (13 words) Tell your manager before 10 am on the first day you are ill.
+# 4. [Acme Employee Handbook > Sick days] (13 words) For more than 3 days in a row, you need a doctor's note.
+# 5. [Acme Employee Handbook > Expenses] (16 words) Submit receipts within 30 days. Meals on business trips are covered up to $40 a day.
+# 6. [Acme Employee Handbook > Expenses] (25 words) Book hotels through the travel portal, and if it has no room within 2 km of the office you are visiting, book directly and claim
+# 7. [Acme Employee Handbook > Expenses] (6 words) the cost back with the receipt.
+```
+
+Read the chunks from top to bottom, and you can see each rule at work:
+
+- **Chunks 1 and 2:** the Leave section was too big, so it was cut at its **paragraph** break. Each paragraph fits, and the two together (40 words) don't, so they stay apart.
+- **Chunks 3 and 4:** the Sick days section is one paragraph of 26 words, one over the limit, so it was cut at the **sentence** break. Two clean sentences.
+- **Chunk 5:** two short sentences were **packed** together, because they fit.
+- **Chunks 6 and 7:** one long sentence of 31 words had nowhere natural to cut, so the splitter fell back to **words**, and cut mid-sentence. That's why words are the last resort. Chunk 7, "the cost back with the receipt", means nothing on its own.
+- **Every chunk knows its heading.** Chunk 4 knows it's about sick days, even though the words "sick days" aren't in it. The next section uses that.
+
+Real splitters work the same way, with a size limit in tokens and a few more boundaries, such as line breaks, list items and code blocks. For Markdown and HTML, split on the real heading structure. For plain text, paragraphs and sentences are the best you have.
+
+## Adding context to each chunk
+
+Look at chunk 2 again: "You can carry over up to 5 unused days into the next year. Days above that are lost on 31 March." Days of what? On its own, the chunk doesn't say it's about **leave**. Now imagine a chunk that says only "This takes up to 5 working days." Five days for what: refunds, shipping, a password reset?
+
+Chunks lose the context they came from. The simple fix is a **contextual header**: put the document title and the heading path at the start of each chunk, before you embed it:
+
+```text
+Acme Employee Handbook > Leave
+You can carry over up to 5 unused days into the next year. Days above that are lost on 31 March.
+```
+
+Now the embedding knows the chunk is about leave, so "Can I carry over unused leave?" finds it, and the model sees the context when it reads it. It costs a few extra tokens per chunk, and it's one of the cheapest improvements in RAG. The real pipeline in the last lesson did a mini version: it embedded `title: text`.
+
+A stronger version asks an LLM to write a sentence or two of context for every chunk, saying where it sits in the whole document, and prepends that instead. Anthropic tested this and called it **contextual retrieval**. It cut retrieval failures by about a third on its own, about half when combined with keyword search, and about two thirds when reranking was added too. The cost is one LLM call per chunk at indexing time, which [prompt caching](../llm-apis/prompt-caching.mdx) makes much cheaper, because every call repeats the same full document.
+
+## Chunk metadata
+
+Store more than the text and the vector with every chunk. **Metadata** is what turns a pile of chunks into something you can filter, cite, update and debug:
+
+| Field | Example | Used for |
+| --- | --- | --- |
+| `id` | `handbook#12` | Updating or deleting this exact chunk |
+| `document_id` | `handbook` | Deleting or re-indexing a whole document |
+| `title`, `heading` | "Handbook > Leave" | Contextual headers, showing the source |
+| `url`, `page` | `/handbook#leave`, page 7 | Citations people can click |
+| `position` | 12th chunk of 80 | Fetching the neighbors, or the parent section |
+| `updated_at` | 2026-11-02 | Preferring newer content, finding stale chunks |
+| `allowed_groups` | `["employees"]` | **Permission filters during search** |
+| `content_hash` | `9f2c...` | Skipping re-embedding text that didn't change |
+| `token_count` | 412 | Fitting chunks into the prompt budget |
+
+[Vector Databases](../embeddings-search/vector-databases.mdx) shows how these become columns, and why filters must run **during** the search, not after it.
+
+## Special cases: tables, code and PDFs
+
+A splitter built for prose makes a mess of anything else. The common cases:
+
+| Content | What goes wrong | What to do |
+| --- | --- | --- |
+| **Tables** | Cut in the middle, rows lose their column names: "Pro, 20, 2 TB" means nothing | Keep a small table whole. For a big one, one chunk per row (or group of rows), with the **header row repeated**, or rewrite each row as a sentence: "Plan: Pro. Price: $20 a month. Storage: 2 TB." |
+| **Code** | A function cut in half, an import separated from its use | Split at **functions and classes**, not lines. Keep each function whole, with its signature and docstring. Code-aware splitters exist for most languages. |
+| **PDFs** | Text from two columns mixed together, page headers and footers repeated in every chunk, words split by hyphens, tables flattened, scanned pages with no text at all | **Clean before chunking**: use a layout-aware PDF parser, strip repeated headers and footers, run OCR on scanned pages (or use a vision model). Keep the **page number** as metadata for citations. |
+| **FAQs** | A question in one chunk, its answer in the next | One chunk per **question and answer pair**. |
+| **Chat logs and emails** | Fixed cuts mix up different messages and people | Split by **message or thread**, and keep who said what, and when. |
+
+The rule behind all of them: **look at your chunks.** Print 20 random chunks and read them. If you can't tell what a chunk is about, neither can the embedding model. Most chunking problems are obvious the moment a person reads the output.
+
+## Picking a size with an eval
+
+So which size is best for **your** documents? Don't guess, and don't copy a number from a blog post. **Measure.** The recipe:
+
+1. Collect a small **eval set**: real questions, each with the passage that answers it.
+2. For each chunk size you want to try, chunk the documents, index them, and run every question through retrieval.
+3. Count how often the right passage comes back in the top results. That's **recall@k** from [Evaluating RAG and Agents](../evals/rag-agent-evals.mdx).
+4. Also look at the **cost**: how much text each answer sends to the model.
+5. Pick the smallest size that finds the answers reliably.
+
+Here's that experiment as a toy. A short product FAQ, six questions, and six chunk sizes, with top-1 retrieval and the word-count embedder from the last lesson:
+
+```js tab="JavaScript" tab-group="lang"
+const doc =
+    "Acme Backup copies your files to the cloud every night at 2 am. You can change the backup time in Settings. " +
+    "Backups are kept for 90 days on the Basic plan and for 1 year on the Pro plan. " +
+    "To restore a file, open the Backup app, choose a date, and click Restore. " +
+    "Restores bigger than 50 GB arrive as a download link by email. " +
+    "The Basic plan costs $5 a month and includes 200 GB of storage. The Pro plan costs $12 a month and includes 2 TB. " +
+    "You can pause backups while you travel, from the icon in the menu bar. " +
+    "Your files are encrypted on your computer before upload, so Acme staff cannot read them. " +
+    "If you forget your encryption password, your files cannot be recovered.";
+
+// The eval set: each question, and words that the right chunk must contain.
+const evalSet = [
+    { question: "When does the backup run each night?", mustContain: "2 am" },
+    { question: "How long are backups kept on the Pro plan?", mustContain: "1 year" },
+    { question: "How do I restore a file?", mustContain: "click Restore" },
+    { question: "How much does the Basic plan cost per month?", mustContain: "$5 a month" },
+    { question: "Can Acme staff read my files?", mustContain: "cannot read them" },
+    { question: "What if I forget my encryption password?", mustContain: "cannot be recovered" },
+];
+
+// Fixed-size chunks of `size` words, with 20% overlap.
+function chunkWords(text, size) {
+    const words = text.split(" ");
+    const step = size - Math.floor(size * 0.2);
+    const chunks = [];
+    for (let start = 0; start < words.length; start += step) {
+        chunks.push(words.slice(start, start + size).join(" "));
+        if (start + size >= words.length) break;
+    }
+    return chunks;
+}
+
+// The same toy word-count "embedding" as the pipeline lesson, kept short here.
+const STOP = new Set(["a", "the", "to", "do", "i", "my", "your", "how", "what", "if", "can", "on", "of", "is", "are", "and", "in", "for", "does", "each", "per"]);
+function embed(text) {
+    const counts = new Map();
+    for (const word of text.toLowerCase().split(/[^a-z0-9$]+/)) {
+        if (word && !STOP.has(word)) counts.set(word, (counts.get(word) ?? 0) + 1);
+    }
+    return counts;
+}
+function cosine(a, b) {
+    let dot = 0;
+    for (const [word, n] of a) dot += n * (b.get(word) ?? 0);
+    const length = (v) => Math.sqrt([...v.values()].reduce((sum, n) => sum + n * n, 0));
+    return dot === 0 ? 0 : dot / (length(a) * length(b));
+}
+
+for (const size of [6, 15, 25, 30, 60, 200]) {
+    const chunks = chunkWords(doc, size);
+    const vectors = chunks.map(embed);
+    let hits = 0;
+    for (const { question, mustContain } of evalSet) {
+        const q = embed(question);
+        const scores = vectors.map((v) => cosine(q, v));
+        const best = scores.indexOf(Math.max(...scores)); // top-1 retrieval
+        if (chunks[best].includes(mustContain)) hits++;
+    }
+    const words = Math.min(size, doc.split(" ").length);
+    console.log(`size ${String(size).padStart(3)}: ${String(chunks.length).padStart(2)} chunks, found ${hits}/${evalSet.length}, ~${words} words sent per question`);
+}
+// size   6: 26 chunks, found 0/6, ~6 words sent per question
+// size  15: 11 chunks, found 4/6, ~15 words sent per question
+// size  25:  7 chunks, found 6/6, ~25 words sent per question
+// size  30:  6 chunks, found 5/6, ~30 words sent per question
+// size  60:  3 chunks, found 6/6, ~60 words sent per question
+// size 200:  1 chunks, found 6/6, ~129 words sent per question
+```
+
+```python tab="Python" tab-group="lang"
+import math
+import re
+
+doc = (
+    "Acme Backup copies your files to the cloud every night at 2 am. You can change the backup time in Settings. "
+    "Backups are kept for 90 days on the Basic plan and for 1 year on the Pro plan. "
+    "To restore a file, open the Backup app, choose a date, and click Restore. "
+    "Restores bigger than 50 GB arrive as a download link by email. "
+    "The Basic plan costs $5 a month and includes 200 GB of storage. The Pro plan costs $12 a month and includes 2 TB. "
+    "You can pause backups while you travel, from the icon in the menu bar. "
+    "Your files are encrypted on your computer before upload, so Acme staff cannot read them. "
+    "If you forget your encryption password, your files cannot be recovered."
+)
+
+# The eval set: each question, and words that the right chunk must contain.
+eval_set = [
+    {"question": "When does the backup run each night?", "must_contain": "2 am"},
+    {"question": "How long are backups kept on the Pro plan?", "must_contain": "1 year"},
+    {"question": "How do I restore a file?", "must_contain": "click Restore"},
+    {"question": "How much does the Basic plan cost per month?", "must_contain": "$5 a month"},
+    {"question": "Can Acme staff read my files?", "must_contain": "cannot read them"},
+    {"question": "What if I forget my encryption password?", "must_contain": "cannot be recovered"},
+]
+
+
+# Fixed-size chunks of `size` words, with 20% overlap.
+def chunk_words(text, size):
+    words = text.split(" ")
+    step = size - int(size * 0.2)
+    chunks = []
+    for start in range(0, len(words), step):
+        chunks.append(" ".join(words[start:start + size]))
+        if start + size >= len(words):
+            break
+    return chunks
+
+
+# The same toy word-count "embedding" as the pipeline lesson, kept short here.
+STOP = {"a", "the", "to", "do", "i", "my", "your", "how", "what", "if", "can", "on", "of", "is", "are", "and", "in", "for", "does", "each", "per"}
+
+
+def embed(text):
+    counts = {}
+    for word in re.split(r"[^a-z0-9$]+", text.lower()):
+        if word and word not in STOP:
+            counts[word] = counts.get(word, 0) + 1
+    return counts
+
+
+def cosine(a, b):
+    dot = sum(n * b.get(word, 0) for word, n in a.items())
+
+    def length(v):
+        return math.sqrt(sum(n * n for n in v.values()))
+
+    return 0 if dot == 0 else dot / (length(a) * length(b))
+
+
+for size in [6, 15, 25, 30, 60, 200]:
+    chunks = chunk_words(doc, size)
+    vectors = [embed(chunk) for chunk in chunks]
+    hits = 0
+    for item in eval_set:
+        q = embed(item["question"])
+        scores = [cosine(q, v) for v in vectors]
+        best = scores.index(max(scores))  # top-1 retrieval
+        if item["must_contain"] in chunks[best]:
+            hits += 1
+    words = min(size, len(doc.split(" ")))
+    print(f"size {size:>3}: {len(chunks):>2} chunks, found {hits}/{len(eval_set)}, ~{words} words sent per question")
+# size   6: 26 chunks, found 0/6, ~6 words sent per question
+# size  15: 11 chunks, found 4/6, ~15 words sent per question
+# size  25:  7 chunks, found 6/6, ~25 words sent per question
+# size  30:  6 chunks, found 5/6, ~30 words sent per question
+# size  60:  3 chunks, found 6/6, ~60 words sent per question
+# size 200:  1 chunks, found 6/6, ~129 words sent per question
+```
+
+What the numbers say:
+
+- **Too small fails.** At 6 words, the question's words ("restore a file") and the answer ("click Restore") land in **different** chunks, so the chunk that matches the question doesn't hold the answer. It found nothing.
+- **Too big "works", but wastes.** At 200 words, the whole FAQ is one chunk, so it always "finds" the answer, and sends **everything** every time. On a 400-page manual, that's the long-context problem from [What Is RAG?](./what-is-rag.mdx#rag-vs-fine-tuning-vs-a-long-context) all over again.
+- **The sweet spot is in the middle.** 25 words found all six while sending the least text.
+- **Results aren't smooth.** 30 words found only five, worse than 25. The boundaries moved, and for the Basic plan question a chunk about "90 days on the Basic plan" now scored higher than the one with the price. With only six questions, one question swings the score a lot. That's why real evals use dozens to hundreds of questions, and test several sizes rather than trusting one run.
+
+The sizes here are tiny, in words, because the document is tiny. On real documents, the same experiment usually runs from about 200 to 1,000 **tokens**, with top-5 retrieval, and often finds the best range somewhere in the 300 to 800 token starting point. The point is the method, not this toy's numbers: **your documents and your questions decide.**
+
+## Small to big: parent-child retrieval
+
+The trade-off from earlier, precise small chunks vs context-rich big chunks, has a neat way around it: **search with small chunks, but answer with big ones**.
+
+1. Split each document into **parent** chunks, say whole sections of about 1,000 tokens.
+2. Split each parent into small **child** chunks, say 150 tokens, and remember which parent each child came from.
+3. **Embed and search only the children.** Small chunks match specific questions precisely.
+4. When a child matches, put its **parent** in the prompt. The model gets the full context around the match.
+
+```mermaid
+flowchart LR
+  Q["Question"]:::client --> Search["Search the small<br/>child chunks"]:::service
+  Search -->|"best child: section 4, part 2"| Look["Look up its parent"]:::service
+  Parents[("Parent sections")]:::db --> Look
+  Look -->|"the whole section 4"| Prompt["Prompt"]:::service --> LLM["LLM"]:::external
+```
+
+If several children from the same parent match, send the parent once. A lighter version of the same idea is the **sentence window**: search single sentences, then send each matching sentence with a few sentences on either side.
+
+The cost is a bigger prompt, because parents are large. So use it when answers need the surrounding context, like policies with exceptions or steps that depend on earlier steps, and measure it against plain chunks with your eval set.
+
+## In the interview
+
+Expect "What is chunking, and what is chunk overlap?" and its follow-up "How do you choose the chunk size?". The crisp answers are in [RAG](../../ai-interviews/questions/rag.mdx#what-is-chunking-and-what-is-chunk-overlap). The strong answer ends with "and I'd test a few sizes against an eval set". Writing a chunker is a coding round: [Write a Text Chunker](../../ai-interviews/coding-rounds/text-chunker.mdx).
+
+<Callout title="Remember this" type="success">
+  - We chunk because one vector per document **blurs its topics**, embedding models have **input limits**, and the prompt should get only the **relevant part**.
+  - Small chunks are **precise** but lose context. Big chunks keep context but **blur** and cost more. Start at **300 to 800 tokens with 10 to 20% overlap**.
+  - **Overlap** keeps ideas on a cut whole. Step = size − overlap.
+  - Better than fixed size: split along **structure**, from headings to paragraphs to sentences, and words only as a last resort. Then **pack** small pieces together.
+  - Add a **contextual header** (title and heading) to each chunk before embedding. Store **metadata**: id, document, link, page, permissions, hash.
+  - Tables, code and PDFs need special handling. **Read your chunks.**
+  - Pick the size with an **eval**: recall@k and the tokens sent, over many questions. **Small to big** searches small chunks and sends their parent sections.
+</Callout>

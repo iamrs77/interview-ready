@@ -2,10 +2,471 @@
 title: "How Fine-Tuning Works"
 description: "Full fine-tuning, LoRA and QLoRA, in plain words."
 icon: Cog
-planned: true
 ---
 
-- Changing the model's weights
-- Supervised fine-tuning (SFT)
-- LoRA: small add-on weights
-- QLoRA and quantization
+The [last lesson](./when-to-fine-tune.mdx) was about **whether** to fine-tune. This one is about **how** it works. You won't need to write a training loop, because libraries and hosted services do that. But you do need to understand what they're doing. Then you can pick between full fine-tuning, LoRA and QLoRA, read a loss curve, set the few knobs that matter, and know what you get at the end: a whole new model, or a small add-on file. It builds on [Training, Loss and Gradient Descent](../ml-basics/training-and-loss.mdx) and [How Models Are Trained](../how-llms-work/how-models-are-trained.mdx).
+
+## Fine-tuning is just more training
+
+A model is a big file of numbers, its **weights**. Training is a loop: show the model some text, measure how wrong its predictions were (the **loss**), and nudge every weight slightly so it would have been less wrong. That's [gradient descent](../ml-basics/training-and-loss.mdx#gradient-descent-walking-downhill-in-fog).
+
+Fine-tuning runs **the same loop**, with three differences:
+
+| | Pre-training | Fine-tuning |
+| --- | --- | --- |
+| Starting weights | Random | A trained model's weights (a **checkpoint**) |
+| Data | Trillions of tokens of general text | Hundreds to thousands of **your** examples |
+| Size of each nudge (the **learning rate**) | Large at first | Small, so the model keeps what it knows |
+
+```mermaid
+flowchart LR
+  Base["Pretrained model<br/>(a checkpoint)"]:::storage --> Train["Training loop<br/>predict, measure loss,<br/>nudge the weights"]:::service
+  Data["Your examples<br/>input + ideal output"]:::db --> Train
+  Train --> Out["A fine-tuned model<br/>or a small adapter file"]:::client
+```
+
+The small learning rate is the important part. The model already knows language and the world. You want to adjust its habits, not wipe out what it learned. Nudge too hard or for too long, and it forgets: that's **catastrophic forgetting**, covered below.
+
+## Supervised fine-tuning (SFT)
+
+**Supervised fine-tuning**, or **SFT**, is the most common kind. "Supervised" means every example comes with the right answer, like a teacher's answer key. Each example is a short conversation: an input, and the exact output you want the model to give.
+
+```json
+{"messages": [{"role": "system", "content": "Sort the support ticket into one category."}, {"role": "user", "content": "I was charged twice this month."}, {"role": "assistant", "content": "billing"}]}
+```
+
+A training file has one example like this per line, a format called [JSON Lines](./training-data.mdx#the-file-format-json-lines). How to collect, clean and split those examples is the subject of [Preparing Training Data](./training-data.mdx).
+
+### Only the answer is graded
+
+The example above is turned into one long run of tokens, using the model's [chat template](../how-llms-work/what-is-an-llm.mdx#a-chat-is-still-just-text). Training is still next-token prediction. But here's the key detail: the loss is only counted on the **assistant's tokens**. The system prompt and the user's message are there as context, and the model is never graded on predicting them.
+
+Why? Because you want the model to learn to **answer** tickets, not to **write** them. Grading the user's words would spend most of the training on guessing what customers type, which is noisy and not your goal. This is often called **loss masking**: the other tokens are masked out of the loss.
+
+Here is one example's loss, both ways. The loss for a token is **cross-entropy**: how surprised the model was by the right token. See [Cross-entropy](../ml-basics/training-and-loss.mdx#cross-entropy-how-surprised-the-model-was).
+
+```js tab="JavaScript" tab-group="lang"
+// One training example, split into tokens. Each token knows who wrote it.
+const tokens = [
+    ["Sort", "user"], [" this", "user"], [" ticket", "user"], [":", "user"],
+    [" charged", "user"], [" twice", "user"],
+    ["billing", "assistant"], ["<end>", "assistant"],
+];
+
+// The probability the model gave each of these tokens when predicting it (made-up numbers).
+const probability = [0.02, 0.1, 0.3, 0.5, 0.01, 0.2, 0.4, 0.9];
+
+let allLoss = 0;
+let answerLoss = 0;
+let answerTokens = 0;
+tokens.forEach(([text, role], i) => {
+    const loss = -Math.log(probability[i]); // cross-entropy: how surprised the model was
+    allLoss += loss;
+    const graded = role === "assistant";
+    if (graded) {
+        answerLoss += loss;
+        answerTokens++;
+    }
+    console.log(`${JSON.stringify(text).padEnd(10)} ${role.padEnd(9)} p=${probability[i].toFixed(2)}  loss=${loss.toFixed(3)}  ${graded ? "graded" : "skipped"}`);
+});
+console.log(`Average loss over every token:    ${(allLoss / tokens.length).toFixed(3)}`);
+console.log(`Average loss over the answer only: ${(answerLoss / answerTokens).toFixed(3)}`);
+// "Sort"     user      p=0.02  loss=3.912  skipped
+// " this"    user      p=0.10  loss=2.303  skipped
+// " ticket"  user      p=0.30  loss=1.204  skipped
+// ":"        user      p=0.50  loss=0.693  skipped
+// " charged" user      p=0.01  loss=4.605  skipped
+// " twice"   user      p=0.20  loss=1.609  skipped
+// "billing"  assistant p=0.40  loss=0.916  graded
+// "<end>"    assistant p=0.90  loss=0.105  graded
+// Average loss over every token:    1.918
+// Average loss over the answer only: 0.511
+```
+
+```python tab="Python" tab-group="lang"
+import json
+import math
+
+# One training example, split into tokens. Each token knows who wrote it.
+tokens = [
+    ("Sort", "user"), (" this", "user"), (" ticket", "user"), (":", "user"),
+    (" charged", "user"), (" twice", "user"),
+    ("billing", "assistant"), ("<end>", "assistant"),
+]
+
+# The probability the model gave each of these tokens when predicting it (made-up numbers).
+probability = [0.02, 0.1, 0.3, 0.5, 0.01, 0.2, 0.4, 0.9]
+
+all_loss = 0.0
+answer_loss = 0.0
+answer_tokens = 0
+for i, (text, role) in enumerate(tokens):
+    loss = -math.log(probability[i])  # cross-entropy: how surprised the model was
+    all_loss += loss
+    graded = role == "assistant"
+    if graded:
+        answer_loss += loss
+        answer_tokens += 1
+    print(f"{json.dumps(text):<10} {role:<9} p={probability[i]:.2f}  loss={loss:.3f}  {'graded' if graded else 'skipped'}")
+print(f"Average loss over every token:    {all_loss / len(tokens):.3f}")
+print(f"Average loss over the answer only: {answer_loss / answer_tokens:.3f}")
+# "Sort"     user      p=0.02  loss=3.912  skipped
+# " this"    user      p=0.10  loss=2.303  skipped
+# " ticket"  user      p=0.30  loss=1.204  skipped
+# ":"        user      p=0.50  loss=0.693  skipped
+# " charged" user      p=0.01  loss=4.605  skipped
+# " twice"   user      p=0.20  loss=1.609  skipped
+# "billing"  assistant p=0.40  loss=0.916  graded
+# "<end>"    assistant p=0.90  loss=0.105  graded
+# Average loss over every token:    1.918
+# Average loss over the answer only: 0.511
+```
+
+Most of the loss over every token comes from the user's words, like " charged" at 1%. The model can't predict those, and it doesn't need to. Graded on the answer only, the loss measures exactly what you care about: did it say `billing`, and did it stop? Notice the `<end>` token is graded too. That's how the model learns **when to stop**.
+
+Hosted fine-tuning services mask the loss this way for you. In open-source libraries it's often a setting, as you'll see below.
+
+### Epochs and the two loss curves
+
+Your dataset is small, so training goes over it several times. One full pass is an **epoch**, and fine-tunes usually run for a few. During training, tools show two curves:
+
+- **Training loss**: the loss on the examples the model is learning from.
+- **Validation loss**: the loss on examples you [held back](./training-data.mdx#holding-data-back-to-test-with), which the model never trains on.
+
+| What the curves do | What it means | What to do |
+| --- | --- | --- |
+| Both go down | It's learning the task | Keep going |
+| Training loss keeps falling, validation loss turns back up | It's memorizing your examples: **overfitting** | Stop earlier, and keep the checkpoint where validation loss was lowest |
+| Both stay flat | It's not learning | Check the data and the learning rate |
+| Loss jumps around wildly | The steps are too big | Lower the learning rate |
+
+Loss is only a guide. A lower validation loss doesn't prove the model is better at **your** job. The real test is your [eval set](../evals/eval-sets.mdx), run on the fine-tuned model and on the best prompt-only setup, side by side. More on this in [Overfitting and Test Sets](../ml-basics/overfitting.mdx#watching-it-happen-during-training).
+
+## Full fine-tuning
+
+**Full fine-tuning** updates **every** weight in the model. It's the most flexible kind, and the most expensive.
+
+The cost is memory. To train, the GPU has to hold much more than the model itself. For each weight, a typical setup stores:
+
+| What | Bytes per weight |
+| --- | --- |
+| The weight itself, in 16 bits | 2 |
+| Its **gradient**: which way to nudge it | 2 |
+| The optimizer's two running averages, in 32 bits. The usual optimizer, **Adam**, keeps these to make the nudges smoother | 8 |
+| A 32-bit master copy of the weight, for precise updates | 4 |
+| **Total** | **about 16** |
+
+So an 8-billion-parameter model needs about 128 GB just for these, before counting the **activations**: the in-between results of each calculation, which grow with batch size and text length. That's several data-center GPUs for a model that **runs** on one gaming GPU.
+
+And the result is a **full copy** of the model: 16 GB for an 8B model at 16 bits. Ten customers with ten fine-tunes means ten full copies to store and serve.
+
+## LoRA: small add-on weights
+
+**LoRA**, short for **low-rank adaptation**, is the cheap way to fine-tune, and the default choice today. The idea:
+
+1. **Freeze** the original model. Its weights don't change at all.
+2. Next to some of its weight matrices, add **two small matrices**, called A and B.
+3. Train only A and B.
+
+Think of clip-on lenses for a phone camera. The camera stays the same. Each lens changes the picture, and you can swap lenses in a second.
+
+### What the small matrices do
+
+Inside the model, a layer multiplies its input by a big weight matrix W, say 4096 × 4096. Fine-tuning would change W by some update. LoRA's bet is that the useful update has a simple structure, so it can be written as two thin matrices multiplied together: **B × A**. B is 4096 × r, and A is r × 4096. The small number r is the **rank**, often 8 to 64.
+
+The layer now computes W·x + B·(A·x): the frozen model's output, plus a small correction learned from your data. Here is a tiny version with a 4 × 4 matrix and rank 1, then the counts at a real size:
+
+```js tab="JavaScript" tab-group="lang"
+// A tiny "layer": a 4 x 4 weight matrix W, frozen during fine-tuning.
+const W = [
+    [2, 0, 1, 0],
+    [0, 1, 0, 1],
+    [1, 0, 1, 0],
+    [0, 2, 0, 1],
+];
+
+// LoRA with rank 1: B is 4 x 1 and A is 1 x 4. Only these 8 numbers are trained.
+const B = [[1], [0], [-1], [2]];
+const A = [[1, 0, 0, 1]];
+
+const multiply = (X, Y) => X.map((row) => Y[0].map((_, j) => row.reduce((sum, x, k) => sum + x * Y[k][j], 0)));
+const add = (X, Y) => X.map((row, i) => row.map((x, j) => x + Y[i][j]));
+const asColumn = (v) => v.map((x) => [x]);
+const show = (M) => "[" + M.map((row) => row[0]).join(", ") + "]";
+
+const x = asColumn([1, 2, 3, 4]); // the input to this layer
+
+const base = multiply(W, x);
+const withAdapter = add(base, multiply(B, multiply(A, x))); // W·x + B·(A·x)
+const merged = add(W, multiply(B, A)); // fold the adapter into W: W + B·A
+console.log("Base model:            ", show(base));
+console.log("Base + adapter:        ", show(withAdapter));
+console.log("Adapter merged into W: ", show(multiply(merged, x)));
+
+// The same idea at a real size: one 4096 x 4096 matrix inside an LLM.
+const d = 4096;
+console.log(`Full matrix: ${(d * d).toLocaleString("en-US")} numbers`);
+for (const r of [8, 16, 64]) {
+    const trained = d * r + r * d; // B is d x r, A is r x d
+    const share = ((trained / (d * d)) * 100).toFixed(1);
+    console.log(`rank ${String(r).padStart(2)}: ${trained.toLocaleString("en-US").padStart(7)} numbers (${share}%)`);
+}
+// Base model:             [5, 6, 4, 8]
+// Base + adapter:         [10, 6, -1, 18]
+// Adapter merged into W:  [10, 6, -1, 18]
+// Full matrix: 16,777,216 numbers
+// rank  8:  65,536 numbers (0.4%)
+// rank 16: 131,072 numbers (0.8%)
+// rank 64: 524,288 numbers (3.1%)
+```
+
+```python tab="Python" tab-group="lang"
+# A tiny "layer": a 4 x 4 weight matrix W, frozen during fine-tuning.
+W = [
+    [2, 0, 1, 0],
+    [0, 1, 0, 1],
+    [1, 0, 1, 0],
+    [0, 2, 0, 1],
+]
+
+# LoRA with rank 1: B is 4 x 1 and A is 1 x 4. Only these 8 numbers are trained.
+B = [[1], [0], [-1], [2]]
+A = [[1, 0, 0, 1]]
+
+
+def multiply(X, Y):
+    return [[sum(row[k] * Y[k][j] for k in range(len(Y))) for j in range(len(Y[0]))] for row in X]
+
+
+def add(X, Y):
+    return [[a + b for a, b in zip(row_x, row_y)] for row_x, row_y in zip(X, Y)]
+
+
+def as_column(v):
+    return [[x] for x in v]
+
+
+def show(M):
+    return str([row[0] for row in M])
+
+
+x = as_column([1, 2, 3, 4])  # the input to this layer
+
+base = multiply(W, x)
+with_adapter = add(base, multiply(B, multiply(A, x)))  # W·x + B·(A·x)
+merged = add(W, multiply(B, A))  # fold the adapter into W: W + B·A
+print("Base model:            ", show(base))
+print("Base + adapter:        ", show(with_adapter))
+print("Adapter merged into W: ", show(multiply(merged, x)))
+
+# The same idea at a real size: one 4096 x 4096 matrix inside an LLM.
+d = 4096
+print(f"Full matrix: {d * d:,} numbers")
+for r in [8, 16, 64]:
+    trained = d * r + r * d  # B is d x r, A is r x d
+    share = f"{trained / (d * d) * 100:.1f}"
+    print(f"rank {r:>2}: {trained:>7,} numbers ({share}%)")
+# Base model:             [5, 6, 4, 8]
+# Base + adapter:         [10, 6, -1, 18]
+# Adapter merged into W:  [10, 6, -1, 18]
+# Full matrix: 16,777,216 numbers
+# rank  8:  65,536 numbers (0.4%)
+# rank 16: 131,072 numbers (0.8%)
+# rank 64: 524,288 numbers (3.1%)
+```
+
+Two things to notice:
+
+- **Only a sliver is trained.** At rank 16, the adapter for one matrix is 0.8% of its size. Across a whole model, LoRA usually trains **well under 1%** of the weights. No gradients or optimizer numbers are needed for the frozen 99%, so training needs far less memory.
+- **The adapter can be merged.** B·A has the same shape as W, so you can add it into W once, and get an ordinary matrix with the same output. That's why LoRA makes **training** cheaper but doesn't make the model **run** faster or smaller: after merging, it's the same size as before. If you keep the adapter separate instead, there's a small extra calculation per layer.
+
+### The settings you'll set
+
+| Setting | What it is | A common starting point |
+| --- | --- | --- |
+| **Rank** (`r`) | How big A and B are, so how much the adapter can learn | 8 to 64. Bigger for bigger changes and more data |
+| **Alpha** (`lora_alpha`) | A scale for the adapter's output. The update is multiplied by alpha ÷ r | Often 2 × r |
+| **Target modules** | Which weight matrices get an adapter | All the linear layers, which research shows beats adapting only the attention layers |
+| **Learning rate** | The step size | Higher than for full fine-tuning, often around 10 times higher |
+
+### Adapters: small, swappable files
+
+The output of a LoRA fine-tune is an **adapter**: just the A and B matrices, usually megabytes to a few hundred megabytes, instead of a full copy of the model. That changes what's practical:
+
+- **One base model, many adapters.** A server loads the base model once and switches adapters per request: one for each customer, language or task. Serving tools like vLLM support this directly.
+- **Cheap experiments.** Ten training runs make ten small files, not ten full models.
+- **Easy to roll back.** Removing the adapter gives you the original model back, untouched.
+
+How good is it? For most fine-tuning jobs, LoRA comes close to full fine-tuning in quality, especially with adapters on all layers. It also tends to **forget less** of what the model already knew, because the original weights never change. Full fine-tuning wins when the change is very big and the dataset is very large.
+
+## QLoRA and quantization
+
+LoRA still has to hold the frozen base model in GPU memory, at 2 bytes per weight. **QLoRA**, short for **quantized LoRA**, shrinks that too.
+
+**Quantization** stores each number in fewer bits, like saving a photo as a smaller JPEG. The [Running Models on Your Own Machine](../llm-apis/open-models-locally.mdx#quantization-in-one-paragraph) lesson explains it. QLoRA does this:
+
+1. Store the frozen base model in **4 bits** per weight: a quarter of the memory. It uses a 4-bit format designed for the way model weights are spread out, called **NF4**.
+2. For each calculation, turn the needed weights back into 16 bits for a moment, then throw that copy away.
+3. Keep the LoRA adapter in 16 bits, and train only the adapter, as before.
+
+The base model is never updated, so its rounding doesn't build up during training. Here is the memory needed to train, for the three methods, using the per-weight costs above:
+
+```js tab="JavaScript" tab-group="lang"
+// Rough GPU memory to TRAIN a model, in GB (1 GB = 1e9 bytes), before activations.
+// Full fine-tuning: 16 bytes per weight
+//   = 2 (16-bit weight) + 2 (gradient) + 8 (two optimizer numbers, 32-bit) + 4 (32-bit master copy).
+// LoRA and QLoRA: the frozen base only needs storing (2 bytes, or 0.5 at 4-bit),
+// plus the small adapter (here 0.5% of the model's size) at 16 bytes per trained weight.
+const adapterShare = 0.005;
+
+function trainingMemoryGB(params, method) {
+    const adapter = params * adapterShare * 16;
+    if (method === "full") return (params * 16) / 1e9;
+    if (method === "LoRA") return (params * 2 + adapter) / 1e9;
+    return (params * 0.5 + adapter) / 1e9; // QLoRA: the base stored in 4 bits
+}
+
+const gb = (n) => (n < 100 ? n.toFixed(1) : Math.round(n).toLocaleString("en-US")) + " GB";
+
+for (const [name, params] of [["8B model", 8e9], ["70B model", 70e9]]) {
+    const parts = ["full", "LoRA", "QLoRA"].map((m) => `${m} ${gb(trainingMemoryGB(params, m)).padStart(8)}`);
+    console.log(`${name.padEnd(10)} ${parts.join("   ")}`);
+}
+// 8B model   full   128 GB   LoRA  16.6 GB   QLoRA   4.6 GB
+// 70B model  full 1,120 GB   LoRA   146 GB   QLoRA  40.6 GB
+```
+
+```python tab="Python" tab-group="lang"
+# Rough GPU memory to TRAIN a model, in GB (1 GB = 1e9 bytes), before activations.
+# Full fine-tuning: 16 bytes per weight
+#   = 2 (16-bit weight) + 2 (gradient) + 8 (two optimizer numbers, 32-bit) + 4 (32-bit master copy).
+# LoRA and QLoRA: the frozen base only needs storing (2 bytes, or 0.5 at 4-bit),
+# plus the small adapter (here 0.5% of the model's size) at 16 bytes per trained weight.
+adapter_share = 0.005
+
+
+def training_memory_gb(params, method):
+    adapter = params * adapter_share * 16
+    if method == "full":
+        return params * 16 / 1e9
+    if method == "LoRA":
+        return (params * 2 + adapter) / 1e9
+    return (params * 0.5 + adapter) / 1e9  # QLoRA: the base stored in 4 bits
+
+
+def gb(n):
+    return (f"{n:.1f}" if n < 100 else f"{round(n):,}") + " GB"
+
+
+for name, params in [("8B model", 8e9), ("70B model", 70e9)]:
+    parts = [f"{m} {gb(training_memory_gb(params, m)):>8}" for m in ["full", "LoRA", "QLoRA"]]
+    print(f"{name:<10} {'   '.join(parts)}")
+# 8B model   full   128 GB   LoRA  16.6 GB   QLoRA   4.6 GB
+# 70B model  full 1,120 GB   LoRA   146 GB   QLoRA  40.6 GB
+```
+
+Add some room for activations, and the picture is: full fine-tuning of an 8B model needs a cluster of data-center GPUs, LoRA fits on one large GPU, and QLoRA fits on an ordinary gaming GPU. Real tools agree. Unsloth, a popular fine-tuning library, lists about 6 GB of GPU memory as the minimum for an 8B model with QLoRA, and about 22 GB with 16-bit LoRA. With QLoRA, even a 70B model can be fine-tuned on a single large GPU.
+
+The trade-offs: QLoRA trains a bit **slower**, because of the converting back and forth, and the 4-bit base can cost a little quality. For most tasks the difference is small. It's the usual choice when GPU memory is the limit.
+
+### Full fine-tuning, LoRA and QLoRA side by side
+
+| | Full fine-tuning | LoRA | QLoRA |
+| --- | --- | --- | --- |
+| What trains | Every weight | Small add-on matrices | Small add-on matrices |
+| Base model | Changed | Frozen, 16-bit | Frozen, stored in 4-bit |
+| Memory to train an 8B model | About 128 GB, plus activations | About 17 GB, plus activations | About 5 GB, plus activations |
+| What you save | A full copy of the model | A small adapter | A small adapter |
+| Quality | The highest ceiling | Close to full for most tasks | Close to LoRA |
+| Forgetting | Most risk | Less | Less |
+| Speed when running | Same as the base model | Same, once merged | Same as LoRA, once merged |
+| Choose it when | Huge data, a big change, a big budget | **The default** | GPU memory is tight |
+
+## Beyond SFT: teaching preferences and goals
+
+SFT copies examples. Two other kinds of fine-tuning learn from a different signal. The labs use both when they train their chat and reasoning models, as [How Models Are Trained](../how-llms-work/how-models-are-trained.mdx) explains. You can use them too:
+
+| Method | The data you need | What it teaches | Reach for it when |
+| --- | --- | --- | --- |
+| **SFT** | An input and the ideal output | A format, a tone, a task | You can write the right answer. Start here |
+| **Preference tuning**, usually **DPO** (direct preference optimization) | An input, a better answer and a worse one | To lean towards the kind of answer people prefer | It's easier to say which of two answers is better than to write the perfect one: tone, helpfulness, length |
+| **Reinforcement fine-tuning** (**RFT**) | Problems, and a **grader** that scores any answer | To reason its way to answers the grader likes | Answers can be checked by code, like maths, code that must pass tests, or extraction with known fields |
+
+A common recipe is SFT first, to teach the task, then DPO, to polish it. RFT is the newest and hardest to get right: a grader with a loophole teaches the model to exploit the loophole. In practice, all three use LoRA or QLoRA just as often as full fine-tuning.
+
+## Running a fine-tune in practice
+
+There are two routes: train an open-weight model yourself, or upload your data to a hosted service.
+
+### On your own GPU: TRL and PEFT
+
+For open-weight models, the usual tools are Hugging Face's **TRL** library, which has trainers for SFT, DPO and RL, and **PEFT**, which adds LoRA. **Unsloth** is a popular alternative that's faster and uses less memory. Here's a complete LoRA fine-tune with TRL. Training libraries like these are Python only, so this part has no JavaScript version. Run it on a machine with a GPU:
+
+```python
+import os
+
+from datasets import load_dataset
+from peft import LoraConfig
+from trl import SFTConfig, SFTTrainer
+
+# One example per line, in the chat format: {"messages": [...]}.
+data = load_dataset("json", data_files={"train": "train.jsonl", "validation": "valid.jsonl"})
+
+trainer = SFTTrainer(
+    model=os.environ["BASE_MODEL"],  # an open-weight chat model's name on Hugging Face
+    train_dataset=data["train"],
+    eval_dataset=data["validation"],
+    args=SFTConfig(
+        output_dir="ticket-sorter",
+        num_train_epochs=3,
+        learning_rate=2e-4,  # LoRA usually wants a higher rate than full fine-tuning
+        assistant_only_loss=True,  # grade only the assistant's tokens
+        eval_strategy="epoch",  # check the validation loss after every epoch
+    ),
+    peft_config=LoraConfig(r=16, lora_alpha=32, target_modules="all-linear", task_type="CAUSAL_LM"),
+)
+trainer.train()
+trainer.save_model()  # saves only the small LoRA adapter, not a copy of the model
+```
+
+Everything from this lesson is there: the validation set, the epochs, a LoRA learning rate, loss on the answer only (`assistant_only_loss`), and the adapter settings. The `ticket-sorter` folder ends up holding the adapter file, not a new model. For QLoRA, you load the base model in 4 bits first, and the rest stays the same.
+
+To use the adapter, serve it next to its base model. With vLLM, one server can serve the base model and several adapters, each under its own name:
+
+```bash
+vllm serve "$BASE_MODEL" --enable-lora --lora-modules ticket-sorter=./ticket-sorter
+```
+
+Your app code doesn't change. Point `OPENAI_BASE_URL` at the vLLM server and set `OPENAI_MODEL` to `ticket-sorter`, and the same calls from [Your First API Call](../llm-apis/first-api-call.mdx) now use your fine-tune.
+
+### Hosted fine-tuning
+
+Hosted services hide the GPUs. The flow is nearly the same everywhere:
+
+1. **Upload** your training file, and a validation file, in the provider's format, usually one JSON example per line.
+2. **Start a job**: pick the base model and the method (SFT, DPO, sometimes RFT), and maybe the number of epochs.
+3. **Wait and watch**: the job runs for minutes to hours, and the dashboard shows the loss curves.
+4. **Get a new model name**, and call it like any other model. Then run your evals on it.
+
+| Where | What you can fine-tune |
+| --- | --- |
+| Services for open-weight models, like Together AI and Fireworks | Popular open models, with LoRA or full fine-tuning, SFT and DPO |
+| The big clouds: Google Cloud Vertex AI, Amazon Bedrock | Some of their own or partner models, plus open models |
+| Your own GPUs or rented ones | Any open-weight model, with TRL, PEFT or Unsloth |
+
+What's offered changes often, so check each provider's current docs. And remember the lock-in warning from the [last lesson](./when-to-fine-tune.mdx#costs-you-do-not-see-at-first): OpenAI stopped new self-serve fine-tuning jobs from 15 December 2026, and its existing fine-tuned models run only until their base models are retired. With open weights, the adapter file is yours, and you can serve it anywhere.
+
+## In the interview
+
+Expect "What is fine-tuning?" and "What is LoRA?", often followed by "full fine-tuning or LoRA?" and "what's QLoRA?". Explain that LoRA freezes the model and trains small add-on matrices, so **training** gets cheap, and point out the classic trap: it doesn't make the model run faster or smaller. The crisp answers are in [What is fine-tuning?](../../ai-interviews/questions/fine-tuning.mdx#what-is-fine-tuning), [What is LoRA?](../../ai-interviews/questions/fine-tuning.mdx#what-is-lora), [What is supervised fine-tuning (SFT)?](../../ai-interviews/questions/fine-tuning.mdx#what-is-supervised-fine-tuning-sft) and [What is transfer learning?](../../ai-interviews/questions/fine-tuning.mdx#what-is-transfer-learning).
+
+<Callout title="Remember this" type="success">
+  - Fine-tuning is **the same training loop** as pre-training, started from a trained **checkpoint**, with your data and a **small learning rate**.
+  - **SFT** trains on input → ideal output pairs, with the loss counted **only on the answer tokens**, including the stop token.
+  - Watch **training and validation loss**. When validation loss turns up, it's overfitting: keep the best checkpoint. Then judge with your **evals**.
+  - **Full fine-tuning** updates every weight: about **16 bytes per weight** to train, and a full copy of the model per fine-tune.
+  - **LoRA** freezes the model and trains small matrices **B × A** (rank r), well under 1% of the weights. The result is a small **adapter**. One base model can serve many adapters.
+  - LoRA makes **training** cheap. It doesn't make the model **run** faster or smaller: merged, it's the same size.
+  - **QLoRA** = LoRA with the frozen base stored in **4 bits**. An 8B model trains on a gaming GPU.
+  - Beyond SFT: **DPO** learns from better-vs-worse pairs, **RFT** from a grader. Open-weight tools: **TRL, PEFT, Unsloth**.
+</Callout>

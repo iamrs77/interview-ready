@@ -2,11 +2,406 @@
 title: "Embeddings in Depth"
 description: "Embedding models, dimensions, and what you can embed."
 icon: Hash
-planned: true
 ---
 
-- Embedding models vs chat models
-- Dimensions and size
-- Embedding text, images and code
-- How text embeddings are made
-- Which embedding model to use
+In [Embeddings: Meaning as Numbers](../how-llms-work/embeddings-intro.mdx) you met the idea: turn text into a list of numbers so that similar meanings land close together. This lesson is the practical side, the things you decide when you build search or RAG: which model makes the vectors, how that model learned what "similar" means, how big the vectors are, how to call the API, how to pick a model, and what happens when you change it.
+
+## Embedding models vs chat models
+
+Both are transformers, but they're built for different jobs:
+
+| | Chat model | Embedding model |
+| --- | --- | --- |
+| Input | A conversation | One piece of text (or a list of them) |
+| Output | New text, one token at a time | **One vector per text**, all at once |
+| Used for | Answering, writing, reasoning, tools | Search, RAG, duplicates, grouping, recommendations |
+| Size and cost | Large, slower, more per token | Usually much smaller, faster, and far cheaper per token |
+
+An embedding model never writes anything. You give it "How do I reset my password?" and it hands back, say, 1,536 numbers. That's all it does, and it's trained only to make those numbers useful for comparing texts.
+
+**Trap:** asking a chat model to "give me an embedding" of some text, or using its internal vectors for search. Its vectors were trained to predict the next token, not to be compared with each other. Use a real embedding model.
+
+## How an embedding model turns text into one vector
+
+The text goes through four steps:
+
+1. **Tokenize** the text, exactly like a chat model does.
+2. **Run the transformer.** Every token comes out as a vector that has mixed in the meaning of the tokens around it.
+3. **Pool**: combine the token vectors into **one** vector for the whole text. The common ways are to **average** them all (called mean pooling), or to take the vector of one special token that the model was trained to use as a summary.
+4. **Normalize**: scale the vector to **length 1**, so only its direction matters. Many models do this for you.
+
+```mermaid
+flowchart LR
+  Text["'How do I reset my password?'"]:::client --> Tok["Tokens"]:::service --> TF["Transformer layers<br/>one vector per token"]:::service --> Pool["Pooling<br/>combine into one vector"]:::service --> Norm["Normalize<br/>to length 1"]:::service --> Vec[("One vector<br/>for example 1,536 numbers")]:::db
+```
+
+### How it learns what "similar" means: contrastive training
+
+The model learns from **pairs of texts that belong together**: a question and its answer, a search query and the page people clicked, a title and its article, two sentences that say the same thing.
+
+Training shows the model a **batch** of pairs at once, say 3 questions and their 3 answers. For each question, the model scores it against **every** answer in the batch. The right answer should score highest. The other answers in the batch serve as wrong answers for free, called **in-batch negatives**. Training then nudges the model so the right pairs move **closer** and the wrong pairs move **apart**. This is called **contrastive learning**: the model learns by contrasting right pairs with wrong ones.
+
+Here's the score the training watches, on made-up 3-number vectors, before and after training:
+
+```js tab="JavaScript" tab-group="lang"
+// A batch of 3 questions and the 3 answers that match them, in the same order.
+// Each text is a made-up 3-number vector, before and after training.
+const untrained = {
+    questions: [[0.5, 0.5, 0.2], [0.3, 0.6, 0.5], [0.6, 0.2, 0.5]],
+    answers: [[0.4, 0.6, 0.3], [0.6, 0.4, 0.4], [0.5, 0.3, 0.6]],
+};
+const trained = {
+    questions: [[0.9, 0.1, 0.0], [0.1, 0.9, 0.1], [0.1, 0.1, 0.9]],
+    answers: [[0.7, 0.5, 0.3], [0.4, 0.8, 0.3], [0.3, 0.4, 0.8]],
+};
+
+function cosine(a, b) {
+    const dot = a.reduce((sum, x, i) => sum + x * b[i], 0);
+    const length = (v) => Math.sqrt(v.reduce((sum, x) => sum + x * x, 0));
+    return dot / (length(a) * length(b));
+}
+
+// For each question: score it against EVERY answer in the batch, turn the scores into
+// chances with softmax, and see how likely the model is to pick the RIGHT answer.
+function report(name, { questions, answers }) {
+    const temperature = 0.1; // makes the differences between scores sharper
+    let totalLoss = 0;
+    const chances = questions.map((q, i) => {
+        const scores = answers.map((a) => Math.exp(cosine(q, a) / temperature));
+        const chance = scores[i] / scores.reduce((sum, s) => sum + s, 0);
+        totalLoss += -Math.log(chance); // the loss: how surprised it is by the right answer
+        return Math.round(chance * 100) + "%";
+    });
+    console.log(`${name}: right answer picked ${chances.join(", ")}  loss ${(totalLoss / questions.length).toFixed(2)}`);
+}
+
+report("untrained", untrained);
+report("trained  ", trained);
+// untrained: right answer picked 48%, 25%, 49%  loss 0.94
+// trained  : right answer picked 95%, 91%, 98%  loss 0.06
+```
+
+```python tab="Python" tab-group="lang"
+import math
+
+# A batch of 3 questions and the 3 answers that match them, in the same order.
+# Each text is a made-up 3-number vector, before and after training.
+untrained = {
+    "questions": [[0.5, 0.5, 0.2], [0.3, 0.6, 0.5], [0.6, 0.2, 0.5]],
+    "answers": [[0.4, 0.6, 0.3], [0.6, 0.4, 0.4], [0.5, 0.3, 0.6]],
+}
+trained = {
+    "questions": [[0.9, 0.1, 0.0], [0.1, 0.9, 0.1], [0.1, 0.1, 0.9]],
+    "answers": [[0.7, 0.5, 0.3], [0.4, 0.8, 0.3], [0.3, 0.4, 0.8]],
+}
+
+
+def cosine(a, b):
+    dot = sum(x * y for x, y in zip(a, b))
+    length = lambda v: math.sqrt(sum(x * x for x in v))
+    return dot / (length(a) * length(b))
+
+
+# For each question: score it against EVERY answer in the batch, turn the scores into
+# chances with softmax, and see how likely the model is to pick the RIGHT answer.
+def report(name, batch):
+    temperature = 0.1  # makes the differences between scores sharper
+    total_loss = 0
+    chances = []
+    for i, q in enumerate(batch["questions"]):
+        scores = [math.exp(cosine(q, a) / temperature) for a in batch["answers"]]
+        chance = scores[i] / sum(scores)
+        total_loss += -math.log(chance)  # the loss: how surprised it is by the right answer
+        chances.append(f"{round(chance * 100)}%")
+    print(f"{name}: right answer picked {', '.join(chances)}  loss {total_loss / len(chances):.2f}")
+
+
+report("untrained", untrained)
+report("trained  ", trained)
+# untrained: right answer picked 48%, 25%, 49%  loss 0.94
+# trained  : right answer picked 95%, 91%, 98%  loss 0.06
+```
+
+Before training, the model is close to guessing: for the second question it would pick the right answer only 25% of the time. After training, each question's own answer wins clearly, and the **loss**, the average surprise at the right answer, falls from 0.94 to 0.06. It's the same idea as the loss in [Training, Loss and Gradient Descent](../ml-basics/training-and-loss.mdx). Real training also adds **hard negatives**: wrong answers that look almost right, like a refund answer for a question about returns, so the model learns fine distinctions.
+
+**Why this matters to you:** a model only learns the kind of "similar" that its training pairs showed it. A model trained on question-and-answer pairs is good at finding answers to questions. If your search looks different, say matching legal clauses or code, a model trained on that kind of data may do much better. That's why you test models on **your** data (below).
+
+## Queries and documents: prefixes and task types
+
+Search is **lopsided**. The query is short ("refund time?"). The documents are long paragraphs. Some models were trained to treat the two sides differently, and they need to be told which side a text is on:
+
+| How the model is told | Example | Where you'll see it |
+| --- | --- | --- |
+| A text **prefix** you add yourself | `"query: refund time?"` and `"passage: Refunds take 5 to 7 days..."` | Many open-source models (the exact words differ per model) |
+| A **parameter** in the API call | a task type or input type of "query" or "document" | Some hosted embedding APIs |
+| **Nothing** | Embed both sides the same way | OpenAI's embedding models, and others |
+
+The rule: do exactly what the model's documentation says, the same way for every document and every query. Forgetting a prefix doesn't cause an error. The scores just quietly get worse, and you only notice when you measure retrieval.
+
+## Dimensions and size
+
+The number of numbers in each vector is its **dimensions**. Today's models produce from a few hundred to a few thousand. More dimensions can hold finer detail, but every vector costs storage and memory, and every search compares more numbers.
+
+The raw storage is simple to work out: **number of vectors × dimensions × bytes per number**. A normal number (a 32-bit float) takes 4 bytes:
+
+```js tab="JavaScript" tab-group="lang"
+// Raw storage for the vectors alone: count × dimensions × bytes per number.
+// 4 bytes = a normal 32-bit float. 2 bytes = a 16-bit "half" float.
+function storageGB(count, dimensions, bytesPerNumber) {
+    return (count * dimensions * bytesPerNumber) / 1e9;
+}
+
+const setups = [
+    [100_000, 1536, 4],
+    [1_000_000, 1536, 4],
+    [1_000_000, 512, 4],
+    [1_000_000, 1536, 2],
+    [10_000_000, 3072, 4],
+];
+
+for (const [count, dimensions, bytes] of setups) {
+    const gb = storageGB(count, dimensions, bytes).toFixed(2);
+    console.log(`${count.toLocaleString("en-US").padStart(10)} vectors x ${String(dimensions).padStart(4)} dims x ${bytes} bytes = ${gb.padStart(6)} GB`);
+}
+//    100,000 vectors x 1536 dims x 4 bytes =   0.61 GB
+//  1,000,000 vectors x 1536 dims x 4 bytes =   6.14 GB
+//  1,000,000 vectors x  512 dims x 4 bytes =   2.05 GB
+//  1,000,000 vectors x 1536 dims x 2 bytes =   3.07 GB
+// 10,000,000 vectors x 3072 dims x 4 bytes = 122.88 GB
+```
+
+```python tab="Python" tab-group="lang"
+# Raw storage for the vectors alone: count × dimensions × bytes per number.
+# 4 bytes = a normal 32-bit float. 2 bytes = a 16-bit "half" float.
+def storage_gb(count, dimensions, bytes_per_number):
+    return count * dimensions * bytes_per_number / 1e9
+
+
+setups = [
+    (100_000, 1536, 4),
+    (1_000_000, 1536, 4),
+    (1_000_000, 512, 4),
+    (1_000_000, 1536, 2),
+    (10_000_000, 3072, 4),
+]
+
+for count, dimensions, size in setups:
+    gb = f"{storage_gb(count, dimensions, size):.2f}"
+    print(f"{count:>10,} vectors x {dimensions:>4} dims x {size} bytes = {gb:>6} GB")
+#    100,000 vectors x 1536 dims x 4 bytes =   0.61 GB
+#  1,000,000 vectors x 1536 dims x 4 bytes =   6.14 GB
+#  1,000,000 vectors x  512 dims x 4 bytes =   2.05 GB
+#  1,000,000 vectors x 1536 dims x 2 bytes =   3.07 GB
+# 10,000,000 vectors x 3072 dims x 4 bytes = 122.88 GB
+```
+
+Two things to notice:
+
+- **The vectors are only part of it.** The search index (see [How Vector Search Stays Fast](./ann-indexes.mdx)) adds its own data on top, and fast search wants all of it in memory.
+- **Halving the bytes halves the bill.** Storing each number in 2 bytes instead of 4 usually loses very little search quality. Shrinking the vector itself is the other lever.
+
+### Shortening vectors
+
+Some models are trained so that the **first** numbers in the vector carry the most important meaning, and the later ones add finer detail. (The technique is called **Matryoshka** learning, after the Russian nesting dolls.) With these models you can keep only the first 512 numbers of a 1,536-number vector and still get good search, using a third of the storage.
+
+There are two ways to do it:
+
+- **Ask the API for fewer numbers.** Some embedding APIs, including OpenAI's newer models, take a `dimensions` setting and return a shorter vector that is already normalized.
+- **Cut it yourself.** Keep the first N numbers, then **normalize again**, because the shorter vector is no longer length 1.
+
+Either way, it's a trade: smaller and faster, but a little less precise. Measure the loss on your own retrieval eval before you commit. And only do it with models trained for it. Cutting other models' vectors throws meaning away.
+
+## Calling an embedding API
+
+With the OpenAI SDK, embeddings have their own endpoint, separate from the Responses API you use for chat. The setup is the same as in [Your First API Call](../llm-apis/first-api-call.mdx): the SDK reads your key from `OPENAI_API_KEY`. The model name comes from an environment variable too, `OPENAI_EMBEDDING_MODEL`, so you can change it without touching code.
+
+```js tab="JavaScript" tab-group="lang" noRun
+import OpenAI from "openai";
+
+const client = new OpenAI(); // reads OPENAI_API_KEY, and OPENAI_BASE_URL if you set it
+const model = process.env.OPENAI_EMBEDDING_MODEL; // for example "text-embedding-3-small"
+
+const texts = [
+    "How do I reset my password?",
+    "I forgot my login",
+    "Best chocolate cake recipe",
+];
+
+const response = await client.embeddings.create({
+    model,
+    input: texts, // a list of texts: one request, one vector each
+    dimensions: 512, // optional: shorter vectors, on models that support it
+});
+
+const vectors = response.data.map((item) => item.embedding);
+console.log("vectors:", vectors.length, "numbers each:", vectors[0].length);
+
+// The vectors come back with length 1, so the dot product is the cosine similarity.
+const dot = (a, b) => a.reduce((sum, x, i) => sum + x * b[i], 0);
+console.log("password vs login:", dot(vectors[0], vectors[1]).toFixed(2));
+console.log("password vs cake: ", dot(vectors[0], vectors[2]).toFixed(2));
+console.log("tokens used:", response.usage.total_tokens);
+// Example output (yours will differ):
+// vectors: 3 numbers each: 512
+// password vs login: 0.63
+// password vs cake:  0.08
+// tokens used: 16
+```
+
+```python tab="Python" tab-group="lang"
+import os
+from openai import OpenAI
+
+client = OpenAI()  # reads OPENAI_API_KEY, and OPENAI_BASE_URL if you set it
+model = os.environ["OPENAI_EMBEDDING_MODEL"]  # for example "text-embedding-3-small"
+
+texts = [
+    "How do I reset my password?",
+    "I forgot my login",
+    "Best chocolate cake recipe",
+]
+
+response = client.embeddings.create(
+    model=model,
+    input=texts,  # a list of texts: one request, one vector each
+    dimensions=512,  # optional: shorter vectors, on models that support it
+)
+
+vectors = [item.embedding for item in response.data]
+print("vectors:", len(vectors), "numbers each:", len(vectors[0]))
+
+
+# The vectors come back with length 1, so the dot product is the cosine similarity.
+def dot(a, b):
+    return sum(x * y for x, y in zip(a, b))
+
+
+print("password vs login:", f"{dot(vectors[0], vectors[1]):.2f}")
+print("password vs cake: ", f"{dot(vectors[0], vectors[2]):.2f}")
+print("tokens used:", response.usage.total_tokens)
+# Example output (yours will differ):
+# vectors: 3 numbers each: 512
+# password vs login: 0.63
+# password vs cake:  0.08
+# tokens used: 16
+```
+
+What comes back: a list `data` with one item per input, each holding its `embedding` and the `index` of the input it belongs to, plus `usage`, the tokens you pay for. Every model also has a **maximum input length** per text. A chunk longer than that is rejected or cut off, which is one more reason to [chunk](../rag/chunking.mdx) documents first.
+
+### Embedding many texts: batching
+
+Indexing a knowledge base means embedding thousands of chunks. Send them in **batches**, a list per request, instead of one request per chunk:
+
+```js tab="JavaScript" tab-group="lang" noRun
+import OpenAI from "openai";
+
+const client = new OpenAI();
+const model = process.env.OPENAI_EMBEDDING_MODEL;
+
+// Embed any number of texts, one batch per request, keeping them in order.
+async function embedAll(texts, batchSize = 100) {
+    const vectors = [];
+    for (let start = 0; start < texts.length; start += batchSize) {
+        const batch = texts.slice(start, start + batchSize);
+        const response = await client.embeddings.create({ model, input: batch });
+        // Each item says which input it belongs to. Sort by it, to be safe.
+        const items = [...response.data].sort((a, b) => a.index - b.index);
+        vectors.push(...items.map((item) => item.embedding));
+    }
+    return vectors;
+}
+
+const chunks = Array.from({ length: 250 }, (_, i) => `Chunk number ${i} of the handbook`);
+const vectors = await embedAll(chunks);
+console.log(`${vectors.length} vectors from ${Math.ceil(chunks.length / 100)} requests`);
+// 250 vectors from 3 requests
+```
+
+```python tab="Python" tab-group="lang"
+import os
+from openai import OpenAI
+
+client = OpenAI()
+model = os.environ["OPENAI_EMBEDDING_MODEL"]
+
+
+# Embed any number of texts, one batch per request, keeping them in order.
+def embed_all(texts, batch_size=100):
+    vectors = []
+    for start in range(0, len(texts), batch_size):
+        batch = texts[start:start + batch_size]
+        response = client.embeddings.create(model=model, input=batch)
+        # Each item says which input it belongs to. Sort by it, to be safe.
+        items = sorted(response.data, key=lambda item: item.index)
+        vectors.extend(item.embedding for item in items)
+    return vectors
+
+
+chunks = [f"Chunk number {i} of the handbook" for i in range(250)]
+vectors = embed_all(chunks)
+print(f"{len(vectors)} vectors from {-(-len(chunks) // 100)} requests")
+# 250 vectors from 3 requests
+```
+
+A few habits make indexing cheap and safe:
+
+- **Skip unchanged text.** Store a hash of each chunk's text next to its vector, and only re-embed chunks whose hash changed. [Vector Databases](./vector-databases.mdx) shows the table for it.
+- **Expect rate limits.** A big indexing job will hit them. Retry with backoff, as in [Rate Limits, Errors and Retries](../llm-apis/errors-and-retries.mdx).
+- **Save the model name** with every vector, so you always know which "map" it belongs to.
+
+### What it costs
+
+Embedding is priced per **input token**, and it's usually much cheaper than generating text. You pay in two places: **once per chunk** when you index, and **once per query** when someone searches. Queries are short, so the indexing bill is usually the bigger one, and it comes back in full whenever you **re-embed everything**. Work that can wait, like a nightly re-index, can often go through a provider's batch API at a lower price.
+
+## Embedding text, images and code
+
+| What you embed | What to know |
+| --- | --- |
+| **Text** | The common case: questions, paragraphs, product descriptions, tickets |
+| **Code** | General text models work, but models trained on code usually search code better. Embedding a function together with its name and comments helps |
+| **Images** | **Multimodal** embedding models put images and text on the **same map**, so the text "red running shoes" lands near photos of red running shoes. That's how you search photos with words |
+| **Other kinds** | Some models also embed audio, video or whole PDF pages. Check what the model supports |
+
+The rule from the intro lesson still holds: only compare vectors from the **same model**. A text vector from one model and an image vector from another live on different maps.
+
+## Which embedding model to use
+
+There's no single best model. Choose in three steps:
+
+1. **Shortlist with a public leaderboard.** The best known is **MTEB**, the Massive Text Embedding Benchmark. Look at the **retrieval** scores for **your language**, not the overall average, because a high average can hide a weak retrieval score. Treat it as a shortlist, not an answer: your documents are not the benchmark's documents.
+2. **Check the practical fit:**
+
+   | Question | Why it matters |
+   | --- | --- |
+   | Does it handle your languages? | Many models are much weaker outside English |
+   | How long can each input be? | It limits your chunk size |
+   | How many dimensions? Can you shorten them? | Storage, memory and search speed |
+   | Hosted API, or an open model you run yourself? | Privacy, cost at volume, and who runs the servers |
+   | Query and document prefixes? | Extra steps you must never forget |
+
+3. **Test the finalists on your own data.** Take 50 to 100 real questions, mark the chunk that answers each one, embed your documents with each candidate, and measure **recall@k**: how often the right chunk lands in the top k. Pick the cheapest model that's good enough. See [Evaluating RAG and Agents](../evals/rag-agent-evals.mdx).
+
+## Changing the model means re-embedding everything
+
+Vectors from two models can't be compared, so a new embedding model means **every** stored vector must be made again. The same is true if you change the `dimensions` setting, the prefixes, or how you chunk. Do it without downtime:
+
+1. **Store the model name** with every vector, so mixed vectors are easy to spot.
+2. **Build a new index next to the old one**, and fill it in the background.
+3. **Run your retrieval eval** on the new index. Keep the old one if the new one isn't better.
+4. **Switch searches** to the new index, all at once. Never search across both: a query embedded with the new model compared against old vectors gives meaningless scores.
+5. **Delete the old index.**
+
+## In the interview
+
+Expect "What are embeddings?" and "How are they generated?", usually inside a RAG question. The crisp answers are in [Embeddings and Vector Databases](../../ai-interviews/questions/embeddings-and-vector-databases.mdx#what-are-embeddings), with the details on [how they're generated](../../ai-interviews/questions/embeddings-and-vector-databases.mdx#how-are-text-embeddings-generated). How embeddings and vector search work together is [Common Interview Questions #5](../../ai-interviews/common-questions.mdx#q5).
+
+<Callout title="Remember this" type="success">
+  - An **embedding model** returns **one vector per text**. It never writes text. Don't use a chat model's vectors for search.
+  - Text → tokens → transformer → **pooling** (often averaging) → **normalize** to length 1.
+  - It learns with **contrastive training**: matching pairs pulled together, the rest of the batch pushed apart. It learns only the kind of "similar" its training pairs showed it.
+  - Some models need **query and document prefixes** or a task type. Forgetting them fails silently.
+  - Storage = **vectors × dimensions × bytes**. Shrink it with fewer dimensions (on models trained for it) or 2-byte numbers.
+  - **Batch** your API calls, skip unchanged chunks by **hash**, and store the **model name** with every vector.
+  - Choose a model: leaderboard shortlist → practical fit → **recall@k on your own data**.
+  - A new model means **re-embedding everything** into a new index, then switching over.
+</Callout>

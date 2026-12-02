@@ -2,9 +2,459 @@
 title: "Conversations and Memory"
 description: "The API forgets everything, so your code sends the whole chat each time."
 icon: MessagesSquare
-planned: true
 ---
 
-- APIs are stateless
-- Sending the chat history
-- Trimming and summarizing long chats
+A chat app feels like talking to someone who remembers you. The API underneath remembers nothing. Every request starts from zero, so a "conversation" is something **your code** builds: it keeps the messages, sends them back on every turn, and decides what to keep when the chat gets long. This lesson builds that, shows the option to let the provider keep the conversation for you, and ends with the pattern real apps use: recent messages, a running summary, and facts saved on the side.
+
+## The API is stateless
+
+**Stateless** means each request is handled on its own, with no memory of earlier ones. You met this in [The Context Window](../how-llms-work/context-window.mdx#the-model-remembers-nothing-between-calls). Here it is in code. Two separate requests:
+
+```js tab="JavaScript" tab-group="lang" noRun
+import OpenAI from "openai";
+
+const client = new OpenAI();
+const model = process.env.OPENAI_MODEL;
+
+const first = await client.responses.create({ model, input: "Hi! My name is Sam." });
+console.log(first.output_text);
+
+const second = await client.responses.create({ model, input: "What's my name?" });
+console.log(second.output_text);
+// Example output (yours will differ):
+// Nice to meet you, Sam!
+// I don't know your name. You haven't told me yet.
+```
+
+```python tab="Python" tab-group="lang"
+import os
+
+from openai import OpenAI
+
+client = OpenAI()
+model = os.environ["OPENAI_MODEL"]
+
+first = client.responses.create(model=model, input="Hi! My name is Sam.")
+print(first.output_text)
+
+second = client.responses.create(model=model, input="What's my name?")
+print(second.output_text)
+# Example output (yours will differ):
+# Nice to meet you, Sam!
+# I don't know your name. You haven't told me yet.
+```
+
+The second request contains only "What's my name?". The model never saw the first one, so it can't know. This isn't a weakness of one provider. It's how every LLM API works: the model only knows what's in the current request.
+
+## Sending the chat history
+
+The fix: keep a list of every message, and send the whole list each time. After each answer, add the model's reply to the list too, as an `assistant` message.
+
+```js tab="JavaScript" tab-group="lang" noRun
+import OpenAI from "openai";
+
+const client = new OpenAI();
+const model = process.env.OPENAI_MODEL;
+const instructions = "You are a friendly assistant. Keep answers short.";
+
+const history = []; // the whole conversation, kept by your app
+
+async function ask(question) {
+    history.push({ role: "user", content: question });
+
+    const response = await client.responses.create({
+        model,
+        instructions,      // sent again on every turn
+        input: history,    // the whole conversation so far
+    });
+
+    history.push({ role: "assistant", content: response.output_text });
+    return response.output_text;
+}
+
+console.log(await ask("Hi! My name is Sam."));
+console.log(await ask("What's my name?"));
+console.log(`History now holds ${history.length} messages.`);
+// Example output (yours will differ):
+// Nice to meet you, Sam!
+// Your name is Sam.
+// History now holds 4 messages.
+```
+
+```python tab="Python" tab-group="lang"
+import os
+
+from openai import OpenAI
+
+client = OpenAI()
+model = os.environ["OPENAI_MODEL"]
+instructions = "You are a friendly assistant. Keep answers short."
+
+history = []  # the whole conversation, kept by your app
+
+
+def ask(question):
+    history.append({"role": "user", "content": question})
+
+    response = client.responses.create(
+        model=model,
+        instructions=instructions,  # sent again on every turn
+        input=history,              # the whole conversation so far
+    )
+
+    history.append({"role": "assistant", "content": response.output_text})
+    return response.output_text
+
+
+print(ask("Hi! My name is Sam."))
+print(ask("What's my name?"))
+print(f"History now holds {len(history)} messages.")
+# Example output (yours will differ):
+# Nice to meet you, Sam!
+# Your name is Sam.
+# History now holds 4 messages.
+```
+
+On each turn, the request grows:
+
+| Turn | What your app sends |
+| --- | --- |
+| 1 | instructions + "Hi! My name is Sam." |
+| 2 | instructions + "Hi! My name is Sam." + "Nice to meet you, Sam!" + "What's my name?" |
+| 3 | instructions + all four messages so far + the new question |
+
+In a real app, `history` lives in your **database**, not in a variable, so the chat survives restarts and works across servers. Each turn: load the messages, add the new one, call the model, save the reply.
+
+Two details are easy to get wrong:
+
+- **Save the assistant's replies, not just the user's questions.** Without them, the model sees a list of questions with no answers, and loses track of what it already said.
+- **Keep the history in order, without gaps.** If you drop a question but keep its answer, the model reads an answer to nothing.
+
+As you saw in [The Context Window](../how-llms-work/context-window.mdx#the-model-remembers-nothing-between-calls), this re-sending is why long chats get expensive: every turn pays for all the turns before it. [Prompt caching](./prompt-caching.mdx) softens that, because each request starts with the same text as the last one.
+
+## Letting the server keep the conversation
+
+The Responses API can also keep the conversation **on the provider's side**, so you only send the new message. There are two ways.
+
+**1. `previous_response_id`: continue from the last response.** Every response has an `id`. Pass it to the next request, and the provider puts the earlier turns in front of your new input:
+
+```js tab="JavaScript" tab-group="lang" noRun
+import OpenAI from "openai";
+
+const client = new OpenAI();
+const model = process.env.OPENAI_MODEL;
+const instructions = "You are a friendly assistant. Keep answers short.";
+
+const first = await client.responses.create({
+    model,
+    instructions,
+    input: "Hi! My name is Sam.",
+});
+
+const second = await client.responses.create({
+    model,
+    instructions,                    // not carried over: send it again
+    previous_response_id: first.id,  // "continue from this response"
+    input: "What's my name?",        // only the new message
+});
+
+console.log(second.output_text);
+// Example output (yours will differ):
+// Your name is Sam.
+```
+
+```python tab="Python" tab-group="lang"
+import os
+
+from openai import OpenAI
+
+client = OpenAI()
+model = os.environ["OPENAI_MODEL"]
+instructions = "You are a friendly assistant. Keep answers short."
+
+first = client.responses.create(
+    model=model,
+    instructions=instructions,
+    input="Hi! My name is Sam.",
+)
+
+second = client.responses.create(
+    model=model,
+    instructions=instructions,         # not carried over: send it again
+    previous_response_id=first.id,     # "continue from this response"
+    input="What's my name?",           # only the new message
+)
+
+print(second.output_text)
+# Example output (yours will differ):
+# Your name is Sam.
+```
+
+**2. A conversation object.** Create a conversation once, save its ID with the chat in your database, and pass it on every request. Each request's input and output are added to it automatically, and it lasts across sessions and devices:
+
+```js tab="JavaScript" tab-group="lang" noRun
+import OpenAI from "openai";
+
+const client = new OpenAI();
+const model = process.env.OPENAI_MODEL;
+
+// Create the conversation once, and save its id with the chat in your database.
+const conversation = await client.conversations.create();
+
+await client.responses.create({ model, conversation: conversation.id, input: "Hi! My name is Sam." });
+const reply = await client.responses.create({ model, conversation: conversation.id, input: "What's my name?" });
+
+console.log(reply.output_text);
+// Example output (yours will differ):
+// Your name is Sam.
+```
+
+```python tab="Python" tab-group="lang"
+import os
+
+from openai import OpenAI
+
+client = OpenAI()
+model = os.environ["OPENAI_MODEL"]
+
+# Create the conversation once, and save its id with the chat in your database.
+conversation = client.conversations.create()
+
+client.responses.create(model=model, conversation=conversation.id, input="Hi! My name is Sam.")
+reply = client.responses.create(model=model, conversation=conversation.id, input="What's my name?")
+
+print(reply.output_text)
+# Example output (yours will differ):
+# Your name is Sam.
+```
+
+It looks like the model now remembers. It doesn't. The provider stores the messages and puts them back into the request for you. The model still reads the whole history on every call, it still has to fit in the [context window](../how-llms-work/context-window.mdx), and **you're still billed for all of those input tokens**. You save typing, not tokens.
+
+This only works because responses are **stored**. The `store` setting is on by default, and OpenAI keeps stored responses for at least 30 days. Set `store: false` when you don't want that, and then you have to send the history yourself.
+
+### Which should you use?
+
+| | You send the history | `previous_response_id` | Conversation object |
+| --- | --- | --- | --- |
+| Who keeps the messages | Your database | The provider | The provider |
+| Cost per turn | Every earlier token | Every earlier token | Every earlier token |
+| Control | Full: you can trim, summarize, edit or delete any message | Low: it replays the chain | Some: you can list and delete items |
+| Privacy | The data stays in your systems | Stored by the provider for a while | Stored by the provider |
+| Works with other providers | Yes, everywhere | Only where supported | Only where supported |
+
+A good default for a product: **keep the history in your own database and send it yourself.** You need the messages anyway, to show the chat to the user, and you get full control over trimming, privacy and switching providers. For example, Ollama accepts the Responses API, but without server-side state. The server-side options are handy for prototypes, and for long agent runs inside one provider, where the provider can also carry along its hidden reasoning between steps.
+
+## Trimming and summarizing long chats
+
+A chat can't grow forever. Each turn costs more, gets slower, and eventually overflows the window. The [Context Window](../how-llms-work/context-window.mdx#counting-the-budget) lesson built a budget calculator that keeps the newest messages and drops the oldest. Dropping is simple, but it loses things: by message 40, the user's name from message 1 is gone.
+
+Real apps combine three pieces:
+
+1. **Recent messages, word for word.** The last few turns, where the details matter most.
+2. **A running summary** of everything older. When messages fall out of the recent window, a small, cheap model folds them into a short summary, which is sent in their place.
+3. **Pinned facts**, saved separately: the user's name, their order number, their preferences. These are added to the instructions on every request, so they can never be trimmed away.
+
+```mermaid
+flowchart LR
+  DB[("Your database:<br/>messages, summary, facts")]:::db --> Build["Build the request"]:::service
+  Build --> Req["instructions + facts<br/>summary of older turns<br/>newest messages<br/>new question"]:::client
+  Req --> API["Model API"]:::external
+  API --> Save["Save the reply,<br/>update summary and facts"]:::service --> DB
+```
+
+Here is the pattern as runnable code. The summarizer and the fact extractor are simple stand-ins. In a real app, both are usually calls to a small model:
+
+```js tab="JavaScript" tab-group="lang"
+const KEEP_RECENT = 4; // the newest messages, kept word for word
+
+const facts = {};   // long-term facts, kept for the whole chat
+let summary = "";   // a short summary of the older messages
+let recent = [];    // the newest messages
+
+// A stand-in for a call to a small, cheap model that writes the summary.
+// It just keeps what the user said. A real summary would be shorter and smarter.
+function summarize(oldSummary, messages) {
+    const lines = messages.filter((m) => m.role === "user").map((m) => `user said: ${m.content}`);
+    return [oldSummary, ...lines].filter(Boolean).join(" ");
+}
+
+// A stand-in for fact extraction. Real apps often ask a model to do this too.
+function extractFacts(message) {
+    const name = message.content.match(/my name is (\w+)/i);
+    if (name) facts.name = name[1];
+    const order = message.content.match(/order ([A-Z]-\d+)/);
+    if (order) facts.order = order[1];
+}
+
+function remember(message) {
+    if (message.role === "user") extractFacts(message);
+    recent.push(message);
+    if (recent.length > KEEP_RECENT) {
+        const old = recent.slice(0, recent.length - KEEP_RECENT);
+        recent = recent.slice(-KEEP_RECENT);
+        summary = summarize(summary, old);
+    }
+}
+
+function buildRequest(question) {
+    const factLines = Object.entries(facts).map(([key, value]) => `- ${key}: ${value}`);
+    const instructions = ["You are a support assistant.", "Known facts:", ...factLines].join("\n");
+    const input = [];
+    if (summary) input.push({ role: "developer", content: `Summary of earlier messages: ${summary}` });
+    input.push(...recent, { role: "user", content: question });
+    return { instructions, input };
+}
+
+const chat = [
+    { role: "user", content: "Hi, my name is Sam." },
+    { role: "assistant", content: "Hi Sam! How can I help?" },
+    { role: "user", content: "My order A-1042 hasn't arrived." },
+    { role: "assistant", content: "Sorry to hear that. Let me check order A-1042." },
+    { role: "user", content: "It was due on Monday." },
+    { role: "assistant", content: "Thanks. It's stuck at the warehouse." },
+];
+chat.forEach(remember);
+
+const request = buildRequest("Can I get a refund instead?");
+console.log("Instructions:");
+console.log(request.instructions);
+console.log("Input:");
+for (const m of request.input) console.log(`${m.role}: ${m.content}`);
+// Instructions:
+// You are a support assistant.
+// Known facts:
+// - name: Sam
+// - order: A-1042
+// Input:
+// developer: Summary of earlier messages: user said: Hi, my name is Sam.
+// user: My order A-1042 hasn't arrived.
+// assistant: Sorry to hear that. Let me check order A-1042.
+// user: It was due on Monday.
+// assistant: Thanks. It's stuck at the warehouse.
+// user: Can I get a refund instead?
+```
+
+```python tab="Python" tab-group="lang"
+import re
+
+KEEP_RECENT = 4  # the newest messages, kept word for word
+
+facts = {}    # long-term facts, kept for the whole chat
+summary = ""  # a short summary of the older messages
+recent = []   # the newest messages
+
+
+# A stand-in for a call to a small, cheap model that writes the summary.
+# It just keeps what the user said. A real summary would be shorter and smarter.
+def summarize(old_summary, messages):
+    lines = [f"user said: {m['content']}" for m in messages if m["role"] == "user"]
+    return " ".join(part for part in [old_summary, *lines] if part)
+
+
+# A stand-in for fact extraction. Real apps often ask a model to do this too.
+def extract_facts(message):
+    name = re.search(r"my name is (\w+)", message["content"], re.IGNORECASE)
+    if name:
+        facts["name"] = name.group(1)
+    order = re.search(r"order ([A-Z]-\d+)", message["content"])
+    if order:
+        facts["order"] = order.group(1)
+
+
+def remember(message):
+    global recent, summary
+    if message["role"] == "user":
+        extract_facts(message)
+    recent.append(message)
+    if len(recent) > KEEP_RECENT:
+        old = recent[: len(recent) - KEEP_RECENT]
+        recent = recent[-KEEP_RECENT:]
+        summary = summarize(summary, old)
+
+
+def build_request(question):
+    fact_lines = [f"- {key}: {value}" for key, value in facts.items()]
+    instructions = "\n".join(["You are a support assistant.", "Known facts:", *fact_lines])
+    input_messages = []
+    if summary:
+        input_messages.append({"role": "developer", "content": f"Summary of earlier messages: {summary}"})
+    input_messages += [*recent, {"role": "user", "content": question}]
+    return {"instructions": instructions, "input": input_messages}
+
+
+chat = [
+    {"role": "user", "content": "Hi, my name is Sam."},
+    {"role": "assistant", "content": "Hi Sam! How can I help?"},
+    {"role": "user", "content": "My order A-1042 hasn't arrived."},
+    {"role": "assistant", "content": "Sorry to hear that. Let me check order A-1042."},
+    {"role": "user", "content": "It was due on Monday."},
+    {"role": "assistant", "content": "Thanks. It's stuck at the warehouse."},
+]
+for message in chat:
+    remember(message)
+
+request = build_request("Can I get a refund instead?")
+print("Instructions:")
+print(request["instructions"])
+print("Input:")
+for m in request["input"]:
+    print(f"{m['role']}: {m['content']}")
+# Instructions:
+# You are a support assistant.
+# Known facts:
+# - name: Sam
+# - order: A-1042
+# Input:
+# developer: Summary of earlier messages: user said: Hi, my name is Sam.
+# user: My order A-1042 hasn't arrived.
+# assistant: Sorry to hear that. Let me check order A-1042.
+# user: It was due on Monday.
+# assistant: Thanks. It's stuck at the warehouse.
+# user: Can I get a refund instead?
+```
+
+The first two messages have left the recent window, but nothing important is lost. "Sam" and "A-1042" are pinned facts, and the summary keeps the gist. The model can answer the refund question knowing who's asking and about which order.
+
+In a real app, the summary comes from a short call to a small model, with a prompt like this:
+
+```text
+Update the summary of this support chat with the new messages.
+Keep: what the customer wants, decisions made, open questions, and any IDs or dates.
+Drop: greetings and small talk. Use at most 100 words.
+
+Current summary: {summary}
+New messages: {messages}
+```
+
+The rules that make this work:
+
+| Rule | Why |
+| --- | --- |
+| Summarize **in batches**, for example every 10 messages, not on every turn | Each summary is an extra model call, and the summary should change rarely so [prompt caching](./prompt-caching.mdx) keeps working |
+| Keep IDs, numbers, dates and decisions **exactly** | Summaries lose detail. Pinned facts must not |
+| Let users see and correct saved facts | A wrong fact repeats on every turn until someone fixes it |
+| Store the full history anyway | For showing the chat, for debugging, and for building a better summary later |
+
+Facts that should outlive one chat, like "prefers short answers" or "uses Python", belong in long-term memory that's searched and added when relevant. That's covered in [Memory for Agents](../agents/agent-memory.mdx).
+
+## Other providers
+
+Every major LLM API is stateless at its core, so "send the history yourself" works everywhere:
+
+| Provider | Conversation handling |
+| --- | --- |
+| **Anthropic** (Claude) | Send the full `messages` list on every request. The system prompt goes in its own `system` field |
+| **Google** (Gemini) | Send the full `contents` list. Its SDKs also have a chat helper that keeps the list for you, in your program's memory |
+| **Ollama** (local) | Send the full history. Its Responses API has no `previous_response_id` or conversations |
+
+## In the interview
+
+Two questions build on this lesson: "what happens when a prompt exceeds the context window?" ([Common Interview Questions #2](../../ai-interviews/common-questions.mdx#q2)) and "[how do you manage long prompts](../../ai-interviews/questions/prompting.mdx#how-do-you-manage-long-prompts) and long chats?". The strong answer always includes the same three pieces: recent turns word for word, a running summary, and pinned facts.
+
+<Callout title="Remember this" type="success">
+  - LLM APIs are **stateless**. The model only knows what's in the current request.
+  - A conversation is **your app's list of messages**, sent again on every turn, with the assistant's replies included, in order, with no gaps.
+  - The Responses API can keep the chain on the server (`previous_response_id`, or a **conversation** object). It saves sending, **not tokens**: you're still billed for the whole history. It needs stored responses (`store` is on by default).
+  - For products, a good default is **your own database**: full control, privacy and portability.
+  - Long chats: **recent messages** word for word + a **running summary** of older turns + **pinned facts** in the instructions.
+</Callout>

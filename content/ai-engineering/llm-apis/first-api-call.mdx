@@ -2,10 +2,484 @@
 title: "Your First API Call"
 description: "Send a message to a model from code and read its reply."
 icon: Send
-planned: true
 ---
 
-- API keys, and keeping them secret
-- Messages and roles
-- The system prompt
-- What comes back: text, usage and the stop reason
+Everything so far happened inside the model. Now you start building. An AI app talks to a model the same way it talks to any web service: it sends an **HTTP request** and gets back **JSON**. This lesson sends the first request, explains every part of it, and sets up the conventions the rest of this track uses. Once this one call makes sense, streaming, JSON output, tools and agents are all small additions to it.
+
+## What you need first
+
+### An API key
+
+An **API key** is a long secret string, like `sk-proj-...`, that proves a request comes from your account. You create one in the provider's dashboard. Treat it like a **password that spends money**: anyone who has it can run requests on your bill.
+
+| Do | Don't |
+| --- | --- |
+| Keep it in an **environment variable** | Paste it into your code |
+| Keep it on your **server** | Put it in browser JavaScript or a mobile app, where anyone can read it |
+| Add `.env` files to `.gitignore` | Commit it to Git, even to a private repo |
+| Use a separate key per project, and delete keys you don't use | Share one key across everything |
+
+The browser rule matters most. Any JavaScript you send to a browser can be read by its user. So a web app never calls the model from the browser. The browser calls **your server**, and your server calls the model. The [Streaming Responses](./streaming.mdx) lesson builds exactly this.
+
+### The SDK and three environment variables
+
+An **SDK** (software development kit) is a library that wraps the HTTP calls in normal functions. This track uses OpenAI's official SDK, which exists for both languages:
+
+```bash
+npm install openai   # JavaScript (Node.js 22 or newer)
+pip install openai   # Python (3.10 or newer)
+```
+
+Every example in this track reads its settings from three environment variables:
+
+| Variable | What it holds | Who reads it |
+| --- | --- | --- |
+| `OPENAI_API_KEY` | Your secret key | The SDK, automatically |
+| `OPENAI_MODEL` | The model to use: a current small model from the provider's model list | Our code |
+| `OPENAI_BASE_URL` | Optional. Sends the same requests to a different server, like a model on your own laptop | The SDK, automatically |
+
+Why read the model name from a variable? **Model names change every few months.** Old models are retired, and new ones arrive. Keeping the name out of the code means the examples keep working: you update one setting, not every file. The same goes for the base URL: set it to `http://localhost:11434/v1`, and the same code talks to a model running on your own machine instead. See [Running Models on Your Own Machine](./open-models-locally.mdx).
+
+Set them in your terminal before running the examples:
+
+```bash
+# macOS and Linux
+export OPENAI_API_KEY="sk-..."
+export OPENAI_MODEL="..."   # a current small model from the provider's model list
+
+# Windows PowerShell
+$env:OPENAI_API_KEY = "sk-..."
+$env:OPENAI_MODEL = "..."
+```
+
+## Your first request
+
+Save this as `first.mjs` and run `node first.mjs`, or save the Python version as `first.py` and run `python first.py`:
+
+```js tab="JavaScript" tab-group="lang" noRun
+import OpenAI from "openai";
+
+const client = new OpenAI(); // reads OPENAI_API_KEY (and OPENAI_BASE_URL, if set)
+
+const response = await client.responses.create({
+    model: process.env.OPENAI_MODEL,
+    input: "Explain what an API is in one sentence.",
+});
+
+console.log(response.output_text);
+// Example output (yours will differ):
+// An API is a set of rules that lets one program ask another program to do something or share data.
+```
+
+```python tab="Python" tab-group="lang"
+import os
+
+from openai import OpenAI
+
+client = OpenAI()  # reads OPENAI_API_KEY (and OPENAI_BASE_URL, if set)
+
+response = client.responses.create(
+    model=os.environ["OPENAI_MODEL"],
+    input="Explain what an API is in one sentence.",
+)
+
+print(response.output_text)
+# Example output (yours will differ):
+# An API is a set of rules that lets one program ask another program to do something or share data.
+```
+
+That's a complete AI app. Three things happen:
+
+1. `new OpenAI()` creates a **client**: an object that knows your key and where to send requests.
+2. `client.responses.create(...)` sends one request to OpenAI's **Responses API**, the endpoint for generating text.
+3. `response.output_text` is the model's reply as one string.
+
+Under the hood, the SDK sends a plain HTTPS request. There's no magic, and any language that can make an HTTP request can call a model:
+
+```http
+POST https://api.openai.com/v1/responses
+Authorization: Bearer sk-...
+Content-Type: application/json
+
+{ "model": "...", "input": "Explain what an API is in one sentence." }
+```
+
+```mermaid
+flowchart LR
+  Code["Your code"]:::client --> SDK["SDK"]:::service -->|"HTTPS + key"| API["Provider's API"]:::lb --> Model["The model"]:::external
+  Model -->|"tokens"| API -->|"JSON"| SDK --> Code
+```
+
+Run the same script twice, and you'll likely get two different sentences. That's the [sampling](../how-llms-work/sampling-and-temperature.mdx) you met earlier, not a bug.
+
+## Messages and roles
+
+`input` can be a plain string, as above. It can also be a **list of messages**, each with a **role** that says who is speaking:
+
+| Role | Who it is | Example |
+| --- | --- | --- |
+| `user` | The person using your app | "What is an API?" |
+| `assistant` | The model's earlier replies | "An API is..." |
+| `developer` (or `system`) | You, the app's developer: standing rules for the model | "Answer in at most two sentences." |
+
+Developer and system messages carry **more authority** than user messages. If they conflict, the model is trained to follow the developer. That's what lets an app set rules that a user's message shouldn't override. It's a strong habit, not a guarantee: see [Prompt Injection](../prompting/prompt-injection.mdx).
+
+```js tab="JavaScript" tab-group="lang" noRun
+import OpenAI from "openai";
+
+const client = new OpenAI();
+
+const response = await client.responses.create({
+    model: process.env.OPENAI_MODEL,
+    input: [
+        { role: "developer", content: "You are a patient teacher for beginners. Answer in at most two sentences." },
+        { role: "user", content: "What is an API?" },
+    ],
+});
+
+console.log(response.output_text);
+// Example output (yours will differ):
+// An API is a set of rules that lets one program ask another for data or actions.
+```
+
+```python tab="Python" tab-group="lang"
+import os
+
+from openai import OpenAI
+
+client = OpenAI()
+
+response = client.responses.create(
+    model=os.environ["OPENAI_MODEL"],
+    input=[
+        {"role": "developer", "content": "You are a patient teacher for beginners. Answer in at most two sentences."},
+        {"role": "user", "content": "What is an API?"},
+    ],
+)
+
+print(response.output_text)
+# Example output (yours will differ):
+# An API is a set of rules that lets one program ask another for data or actions.
+```
+
+Remember from [What Is an LLM?](../how-llms-work/what-is-an-llm.mdx#a-chat-is-still-just-text) that the model only ever sees one long text. The API turns this list into that text, with markers that show who said what. Roles are how you tell the model which parts are rules, which are questions, and which are its own earlier answers.
+
+## The system prompt: `instructions`
+
+The standing rules for your app are called the **system prompt**. In the Responses API, the simplest place for them is the `instructions` parameter:
+
+```js tab="JavaScript" tab-group="lang" noRun
+import OpenAI from "openai";
+
+const client = new OpenAI();
+
+const response = await client.responses.create({
+    model: process.env.OPENAI_MODEL,
+    instructions: "You are a patient teacher for beginners. Answer in at most two sentences.",
+    input: "What is an API?",
+});
+
+console.log(response.output_text);
+// Example output (yours will differ):
+// An API is a set of rules that lets one program ask another for data or actions. Your code
+// sends a request, and the other side sends back a response.
+```
+
+```python tab="Python" tab-group="lang"
+import os
+
+from openai import OpenAI
+
+client = OpenAI()
+
+response = client.responses.create(
+    model=os.environ["OPENAI_MODEL"],
+    instructions="You are a patient teacher for beginners. Answer in at most two sentences.",
+    input="What is an API?",
+)
+
+print(response.output_text)
+# Example output (yours will differ):
+# An API is a set of rules that lets one program ask another for data or actions. Your code
+# sends a request, and the other side sends back a response.
+```
+
+`instructions` works like a developer message placed before everything else, and it takes priority over the `input`. Two practical points:
+
+- **Send it on every request.** When you continue a conversation on the server (the next lesson), the previous `instructions` are **not** carried over. That's on purpose: you can change them between turns.
+- **Keep it fixed and first.** The same instructions at the start of every request let [prompt caching](./prompt-caching.mdx) make them cheaper.
+
+What to write in it is a skill of its own. See [System Prompts](../prompting/system-prompts.mdx).
+
+## What comes back
+
+The SDK gives you `output_text` as a shortcut, but the full response holds much more. Trimmed, it looks like this:
+
+```json
+{
+  "id": "resp_123",
+  "object": "response",
+  "status": "completed",
+  "model": "...",
+  "output": [
+    {
+      "type": "message",
+      "role": "assistant",
+      "content": [
+        { "type": "output_text", "text": "An API is a set of rules that lets one program..." }
+      ]
+    }
+  ],
+  "incomplete_details": null,
+  "usage": {
+    "input_tokens": 14,
+    "input_tokens_details": { "cached_tokens": 0 },
+    "output_tokens": 22,
+    "output_tokens_details": { "reasoning_tokens": 0 },
+    "total_tokens": 36
+  }
+}
+```
+
+| Field | What it tells you |
+| --- | --- |
+| `id` | A unique ID for this response. Log it: it's how you find a request later |
+| `output` | A **list of items**. A plain answer is one `message`. Later you'll also see reasoning items and [tool calls](../agents/tool-calling.mdx) here |
+| `output_text` | Not sent by the API: the SDK builds it by joining the text of every message in `output` |
+| `usage` | The tokens you're billed for. **Reasoning tokens** from [reasoning models](../how-llms-work/reasoning-models.mdx) are counted in `output_tokens`, even though you don't see them. **Cached tokens** are the cheaper ones from [prompt caching](./prompt-caching.mdx) |
+| `status` | Whether the answer finished. This is the **stop reason** |
+| `incomplete_details` | Why it didn't finish, when it didn't |
+
+### The stop reason
+
+Always check whether the answer is complete before you trust it:
+
+| `status` | `incomplete_details.reason` | Meaning | What to do |
+| --- | --- | --- | --- |
+| `completed` | (none) | The model finished on its own | Use the answer |
+| `incomplete` | `max_output_tokens` | It hit your output limit, so the answer is **cut off** | Raise the limit, or ask for something shorter |
+| `incomplete` | `content_filter` | The provider's safety filter stopped it | Show a safe fallback message |
+| `failed` | (see `error`) | Something went wrong on the provider's side | Retry, or fall back. See [Rate Limits, Errors and Retries](./errors-and-retries.mdx) |
+
+You set the output limit with `max_output_tokens`. Here it's set too low on purpose:
+
+```js tab="JavaScript" tab-group="lang" noRun
+import OpenAI from "openai";
+
+const client = new OpenAI();
+
+const response = await client.responses.create({
+    model: process.env.OPENAI_MODEL,
+    input: "Explain what an API is in one sentence.",
+    max_output_tokens: 16,
+});
+
+console.log("status:", response.status);
+console.log("why:", response.incomplete_details);
+console.log("text:", response.output_text);
+// Example output (yours will differ):
+// status: incomplete
+// why: { reason: 'max_output_tokens' }
+// text: An API is a set of rules that lets one program ask
+```
+
+```python tab="Python" tab-group="lang"
+import os
+
+from openai import OpenAI
+
+client = OpenAI()
+
+response = client.responses.create(
+    model=os.environ["OPENAI_MODEL"],
+    input="Explain what an API is in one sentence.",
+    max_output_tokens=16,
+)
+
+print("status:", response.status)
+print("why:", response.incomplete_details)
+print("text:", response.output_text)
+# Example output (yours will differ):
+# status: incomplete
+# why: IncompleteDetails(reason='max_output_tokens')
+# text: An API is a set of rules that lets one program ask
+```
+
+The trap: a cut-off answer still comes back with a normal HTTP 200, and `output_text` still holds text. If your code only reads `output_text`, it happily shows half a sentence, or tries to parse half a JSON object. With reasoning models, the hidden thinking counts toward `max_output_tokens` too, so a low limit can be used up before any visible answer is written.
+
+Here is the whole idea in code you can run: what `output_text` does for you, plus the status check. It works on a sample response, so it needs no key:
+
+```js tab="JavaScript" tab-group="lang"
+// A response, shaped like what the Responses API sends back (trimmed).
+const response = {
+    id: "resp_123",
+    status: "incomplete",
+    incomplete_details: { reason: "max_output_tokens" },
+    output: [
+        {
+            type: "message",
+            role: "assistant",
+            content: [{ type: "output_text", text: "An API is a set of rules that lets one program ask" }],
+        },
+    ],
+    usage: { input_tokens: 14, output_tokens: 16, total_tokens: 30 },
+};
+
+// What the SDK's output_text does for you: join the text of every message in the output.
+function outputText(response) {
+    const parts = [];
+    for (const item of response.output) {
+        if (item.type !== "message") continue; // skip reasoning items, tool calls, ...
+        for (const part of item.content) {
+            if (part.type === "output_text") parts.push(part.text);
+        }
+    }
+    return parts.join("");
+}
+
+function describe(response) {
+    console.log(`Text: ${outputText(response)}`);
+    console.log(`Tokens: ${response.usage.input_tokens} in, ${response.usage.output_tokens} out`);
+    if (response.status === "incomplete") {
+        console.log(`Warning: the answer was cut short (${response.incomplete_details.reason}).`);
+    } else if (response.status === "failed") {
+        console.log("Error: the model failed to answer.");
+    }
+}
+
+describe(response);
+// Text: An API is a set of rules that lets one program ask
+// Tokens: 14 in, 16 out
+// Warning: the answer was cut short (max_output_tokens).
+```
+
+```python tab="Python" tab-group="lang"
+# A response, shaped like what the Responses API sends back (trimmed).
+response = {
+    "id": "resp_123",
+    "status": "incomplete",
+    "incomplete_details": {"reason": "max_output_tokens"},
+    "output": [
+        {
+            "type": "message",
+            "role": "assistant",
+            "content": [{"type": "output_text", "text": "An API is a set of rules that lets one program ask"}],
+        },
+    ],
+    "usage": {"input_tokens": 14, "output_tokens": 16, "total_tokens": 30},
+}
+
+
+# What the SDK's output_text does for you: join the text of every message in the output.
+def output_text(response):
+    parts = []
+    for item in response["output"]:
+        if item["type"] != "message":
+            continue  # skip reasoning items, tool calls, ...
+        for part in item["content"]:
+            if part["type"] == "output_text":
+                parts.append(part["text"])
+    return "".join(parts)
+
+
+def describe(response):
+    print(f"Text: {output_text(response)}")
+    print(f"Tokens: {response['usage']['input_tokens']} in, {response['usage']['output_tokens']} out")
+    if response["status"] == "incomplete":
+        print(f"Warning: the answer was cut short ({response['incomplete_details']['reason']}).")
+    elif response["status"] == "failed":
+        print("Error: the model failed to answer.")
+
+
+describe(response)
+# Text: An API is a set of rules that lets one program ask
+# Tokens: 14 in, 16 out
+# Warning: the answer was cut short (max_output_tokens).
+```
+
+## Responses vs Chat Completions
+
+You'll meet two request formats, often in the same week. The **Responses API**, used in this track, is OpenAI's newer API and the one it recommends for new projects. The older **Chat Completions API** is still supported, and it's what most older tutorials and many "OpenAI-compatible" servers use. Here is the same request in Chat Completions:
+
+```js tab="JavaScript" tab-group="lang" noRun
+import OpenAI from "openai";
+
+const client = new OpenAI();
+
+const completion = await client.chat.completions.create({
+    model: process.env.OPENAI_MODEL,
+    messages: [
+        { role: "system", content: "You are a patient teacher for beginners." },
+        { role: "user", content: "Explain what an API is in one sentence." },
+    ],
+});
+
+console.log(completion.choices[0].message.content);
+console.log(completion.choices[0].finish_reason);
+// Example output (yours will differ):
+// An API is a set of rules that lets one program ask another program to do something or share data.
+// stop
+```
+
+```python tab="Python" tab-group="lang"
+import os
+
+from openai import OpenAI
+
+client = OpenAI()
+
+completion = client.chat.completions.create(
+    model=os.environ["OPENAI_MODEL"],
+    messages=[
+        {"role": "system", "content": "You are a patient teacher for beginners."},
+        {"role": "user", "content": "Explain what an API is in one sentence."},
+    ],
+)
+
+print(completion.choices[0].message.content)
+print(completion.choices[0].finish_reason)
+# Example output (yours will differ):
+# An API is a set of rules that lets one program ask another program to do something or share data.
+# stop
+```
+
+| | Responses API | Chat Completions API |
+| --- | --- | --- |
+| Endpoint | `/v1/responses` | `/v1/chat/completions` |
+| You send | `input` (a string or messages), plus `instructions` | `messages` |
+| The text is in | `response.output_text` | `completion.choices[0].message.content` |
+| Stop reason | `status` and `incomplete_details` | `finish_reason`: `stop`, `length`, ... |
+| Can keep the conversation on the server | Yes, optionally ([next lesson](./conversations.mdx)) | No |
+| Output | A list of typed items: messages, reasoning, tool calls | One message per choice |
+
+Which one you meet depends on where you are:
+
+- **Responses** gets new features first. On OpenAI's newest models, some features, like tool calling with reasoning, only work there. It's also the base of **Open Responses**, an open specification published in early 2026 and supported by tools such as Ollama, vLLM, OpenRouter and Hugging Face.
+- **Chat Completions** is everywhere in existing code and tutorials, and many providers offer it as their "OpenAI-compatible" API.
+
+The ideas are identical. If you understand one, reading the other takes five minutes.
+
+## Other providers
+
+Every major provider works the same way: send messages, get text and token usage back. The details differ:
+
+| Provider | What's different |
+| --- | --- |
+| **Anthropic** (Claude) | Its own Messages API. The system prompt is a separate `system` field, `max_tokens` is required, the reply is a list of content blocks, and the stop reason is `stop_reason` (for example `end_turn` or `max_tokens`) |
+| **Google** (Gemini) | Its own API, where the model's role is called `model` and the system prompt is a separate `systemInstruction`. It also offers an OpenAI-compatible endpoint in the Chat Completions format |
+| **Ollama** (models on your machine) | Accepts the OpenAI formats, including a Responses API without server-side conversation state. Set `OPENAI_BASE_URL` to `http://localhost:11434/v1`. The key can be any text |
+
+Each provider's own SDK is the most complete way to use its models. The OpenAI SDK with a different base URL is the quickest way to try many models with one set of code.
+
+## In the interview
+
+API details rarely come up as questions of their own, but they sit under many answers: the [system prompt vs the user prompt](../../ai-interviews/questions/prompting.mdx#system-prompt-vs-user-prompt), [tokens and context windows](../../ai-interviews/questions/llm-fundamentals.mdx#what-are-tokens-and-context-windows), and keeping keys on the server. If an interviewer asks you to sketch an AI feature, start from this request and response.
+
+<Callout title="Remember this" type="success">
+  - Calling a model is an **HTTP request with JSON**. The SDK just wraps it.
+  - The API key is a **password that spends money**: environment variables only, and **never in the browser**. The browser calls your server; your server calls the model.
+  - This track reads `OPENAI_API_KEY`, `OPENAI_MODEL` and, optionally, `OPENAI_BASE_URL` from the environment, because **model names change often**.
+  - Roles: **user** (the person), **assistant** (the model), **developer/system** (your rules, higher priority). In the Responses API, `instructions` holds the system prompt. **Send it on every request.**
+  - The response has the text (`output_text`), **usage** (what you pay for) and **status**. Check for `incomplete`: a cut-off answer still returns HTTP 200.
+  - **Responses** is OpenAI's recommended API and the base of Open Responses. **Chat Completions** is the older format you'll still see everywhere.
+</Callout>

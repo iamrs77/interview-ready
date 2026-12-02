@@ -2,9 +2,485 @@
 title: "Agentic RAG and GraphRAG"
 description: "Letting an agent decide what to search, and searching connections."
 icon: Share2
-planned: true
 ---
 
-- Agentic RAG: search as a tool
-- GraphRAG: following connections
-- When the extra work is worth it
+The RAG in this section so far searches once, then answers. That handles most questions people ask about documents, like "What's the refund window?". But two kinds of questions break it: questions that need several lookups in a row, and questions about a whole collection at once. This lesson covers the two big upgrades for them, **agentic RAG** and **GraphRAG**, plus a few cheaper tricks. Above all, it covers **when** each one is worth its cost. "Start simple" matters more here than anywhere else in RAG.
+
+## Where one search isn't enough
+
+### Questions that need several lookups
+
+"Who leads the team that owns the billing service?"
+
+The facts are in two different documents:
+
+- "The billing service is owned by the Payments team."
+- "Priya Shah leads Payments."
+
+A search for the whole question finds the first one easily: it shares "billing", "service" and "team" with the question. The second one shares **no** words with the question. It doesn't mention billing at all, so it ranks low and never reaches the prompt. To find it, you need the answer to the first lookup ("Payments") to write the second search.
+
+This is a **multi-hop** question: each hop needs the answer from the hop before. One search can't do it, because you don't know what to search for second until you've read the first result.
+
+### Big-picture questions
+
+"What are the main complaints in last quarter's support tickets?"
+
+No chunk contains this answer. It's spread across thousands of tickets. Basic RAG fetches the 5 chunks most similar to the question, which is just a small, random-looking sample. The model writes a confident summary of 5 tickets, and calls it the main complaints. These are called **global** questions, because they're about the whole collection.
+
+### Which questions need what
+
+| Kind of question | Example | Why one search fails | Upgrade |
+| --- | --- | --- | --- |
+| **A single fact** | "What's the refund window?" | It doesn't: basic RAG works | None needed |
+| **Multi-hop** | "Who leads the team that owns billing?" | The second fact doesn't match the question | Agentic RAG, or GraphRAG |
+| **Comparison** | "How do plan A's limits compare with plan B's?" | Needs two separate searches | Splitting the question, or agentic RAG |
+| **Global** | "What are the main complaints this quarter?" | The answer is spread over everything | GraphRAG global search, or summaries |
+| **Several sources** | "Is my order late?" | The answer is in a database, not the docs | An agent with one tool per source |
+
+## Agentic RAG: search as a tool
+
+In basic RAG, **your code** decides to search, once, before calling the model. In **agentic RAG**, you give the model a search **tool** and let it decide: whether to search at all, what to search for, and whether to search again after reading the results.
+
+Think of two librarians. The first hands you the 5 books that best match your question and leaves. The second reads them, notices that the answer points to another book, and goes to fetch that one too. Agentic RAG is the second librarian.
+
+```mermaid
+flowchart LR
+  Q["Question"]:::client --> M["Model"]:::service
+  M -->|"search_docs(query)"| S[("Search index")]:::db
+  S -->|"results"| M
+  M -->|"has enough"| A["Answer with sources"]:::client
+```
+
+This is the agent loop from the [Tools and Agents](../agents/tool-calling.mdx) section, with search as the only tool. If tool calling is new to you, read [Tool Calling](../agents/tool-calling.mdx) and [The Agent Loop](../agents/agent-loop.mdx) first. Here's how it plays out with the Responses API:
+
+1. You send the question and a **tool description**: a name, what it does, and a JSON Schema for its arguments.
+2. If the model wants to search, its output contains a **`function_call`** item instead of text: the tool's name, its arguments as JSON, and a `call_id`.
+3. Your code runs the search and sends the results back as a **`function_call_output`** item, with the same `call_id`, next to the model's call.
+4. Repeat until the model answers with text, or you hit a step limit.
+
+```js tab="JavaScript" tab-group="lang" noRun
+import OpenAI from "openai";
+
+const client = new OpenAI();
+const model = process.env.OPENAI_MODEL;
+
+// A tiny document store. In a real app, this is your hybrid search from Section 5.
+const docs = [
+    "The billing service is owned by the Payments team.",
+    "Priya Shah leads the Payments team.",
+    "The search service is owned by the Discovery team.",
+];
+
+function searchDocs(query) {
+    const terms = query.toLowerCase().split(/\W+/).filter((w) => w.length > 2);
+    const hits = docs.filter((doc) => terms.some((term) => doc.toLowerCase().includes(term)));
+    return hits.length > 0 ? hits.join("\n") : "No results.";
+}
+
+// The search tool, described for the model.
+const tools = [
+    {
+        type: "function",
+        name: "search_docs",
+        description:
+            "Search the company docs. Use a short keyword query. " +
+            "If the results don't answer the question, search again with a new query.",
+        parameters: {
+            type: "object",
+            properties: {
+                query: { type: "string", description: "What to search for, like 'billing service owner'" },
+            },
+            required: ["query"],
+            additionalProperties: false,
+        },
+        strict: true,
+    },
+];
+
+async function answer(question, maxSteps = 5) {
+    const input = [{ role: "user", content: question }];
+
+    for (let step = 1; step <= maxSteps; step++) {
+        const response = await client.responses.create({
+            model,
+            instructions: "Answer only from the docs. Search as many times as you need. If the docs don't say, say so.",
+            input,
+            tools,
+        });
+
+        const calls = response.output.filter((item) => item.type === "function_call");
+        if (calls.length === 0) {
+            return response.output_text; // no more searches: this is the answer
+        }
+
+        input.push(...response.output); // keep the model's tool calls in the history
+        for (const call of calls) {
+            const { query } = JSON.parse(call.arguments);
+            console.log(`search_docs("${query}")`);
+            input.push({ type: "function_call_output", call_id: call.call_id, output: searchDocs(query) });
+        }
+    }
+    return "Stopped: too many searches.";
+}
+
+console.log(await answer("Who leads the team that owns the billing service?"));
+// Example output (yours will differ):
+// search_docs("billing service owner")
+// search_docs("Payments team lead")
+// Priya Shah leads the Payments team, which owns the billing service.
+```
+
+```python tab="Python" tab-group="lang"
+import json
+import os
+import re
+
+from openai import OpenAI
+
+client = OpenAI()
+model = os.environ["OPENAI_MODEL"]
+
+# A tiny document store. In a real app, this is your hybrid search from Section 5.
+docs = [
+    "The billing service is owned by the Payments team.",
+    "Priya Shah leads the Payments team.",
+    "The search service is owned by the Discovery team.",
+]
+
+
+def search_docs(query):
+    terms = [w for w in re.split(r"\W+", query.lower()) if len(w) > 2]
+    hits = [doc for doc in docs if any(term in doc.lower() for term in terms)]
+    return "\n".join(hits) if hits else "No results."
+
+
+# The search tool, described for the model.
+tools = [
+    {
+        "type": "function",
+        "name": "search_docs",
+        "description": (
+            "Search the company docs. Use a short keyword query. "
+            "If the results don't answer the question, search again with a new query."
+        ),
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "query": {"type": "string", "description": "What to search for, like 'billing service owner'"},
+            },
+            "required": ["query"],
+            "additionalProperties": False,
+        },
+        "strict": True,
+    }
+]
+
+
+def answer(question, max_steps=5):
+    input_items = [{"role": "user", "content": question}]
+
+    for _ in range(max_steps):
+        response = client.responses.create(
+            model=model,
+            instructions="Answer only from the docs. Search as many times as you need. If the docs don't say, say so.",
+            input=input_items,
+            tools=tools,
+        )
+
+        calls = [item for item in response.output if item.type == "function_call"]
+        if not calls:
+            return response.output_text  # no more searches: this is the answer
+
+        input_items += response.output  # keep the model's tool calls in the history
+        for call in calls:
+            query = json.loads(call.arguments)["query"]
+            print(f'search_docs("{query}")')
+            input_items.append({"type": "function_call_output", "call_id": call.call_id, "output": search_docs(query)})
+
+    return "Stopped: too many searches."
+
+
+print(answer("Who leads the team that owns the billing service?"))
+# Example output (yours will differ):
+# search_docs("billing service owner")
+# search_docs("Payments team lead")
+# Priya Shah leads the Payments team, which owns the billing service.
+```
+
+What to notice:
+
+- **Two searches.** The second query, "Payments team lead", uses a word the model only learned from the first result. That's the multi-hop step one search couldn't do.
+- **The call and its result travel together.** The code adds everything in `response.output` to the history, then a `function_call_output` with the matching `call_id`. Send a result without its call, and the API rejects the request. Passing back all of `response.output` also keeps any reasoning items, which reasoning models use to carry on their work.
+- **`strict: true`** makes the model's arguments match the schema exactly, so `JSON.parse(call.arguments).query` is always there.
+- **A step limit.** Without `maxSteps`, a confused model can search forever.
+
+### What it costs
+
+| | Basic RAG | Agentic RAG |
+| --- | --- | --- |
+| Model calls per question | 1 | Often 2 to 6 |
+| Speed | One model call after the search | Several model calls in a row: much slower |
+| Cost | Lowest | A multiple of basic RAG |
+| Predictability | The same steps every time | The model picks the steps, so they vary |
+| Testing | Check retrieval and the answer | Also check the searches it chose |
+
+It also has its own failure modes:
+
+- **It searches for the wrong thing**, or rephrases the same failed search again and again. Good tool descriptions and a step limit help.
+- **It skips searching** and answers from memory. Tell it to search before answering factual questions. For questions that always need the docs, force at least one search with `tool_choice: "required"` on the first call.
+- **It stops too early**, after one search that looked good enough. Your evals should include multi-hop questions to catch this.
+
+### The middle ground: a fixed two-step workflow
+
+Before reaching for an agent, try a **workflow**: fixed steps that your code controls.
+
+1. Ask the model once to split the question into simple sub-questions.
+2. Search for each sub-question, in your code.
+3. Answer from all the results together.
+
+This handles comparisons, and many multi-hop questions, with a fixed number of calls, and it's easy to test. It struggles only when the second search depends on the first answer, like the Payments example. Use an agent when you really can't predict the steps. See [Workflows vs Agents](../agents/workflows-vs-agents.mdx).
+
+## GraphRAG: following connections
+
+Agentic RAG finds connections at **question** time, by searching again and again. **GraphRAG** finds them at **indexing** time, and stores them.
+
+While indexing, an LLM reads every chunk and pulls out:
+
+- **Entities:** the things the text is about, like people, teams, services and products.
+- **Relations** between them, like "is owned by" and "leads".
+
+Together they form a **knowledge graph**: a network of things and the links between them. Every link remembers the chunk it came from.
+
+```mermaid
+flowchart LR
+  Billing["billing service"]:::service -->|"is owned by"| Payments["Payments team"]:::client
+  Priya["Priya Shah"]:::client -->|"leads"| Payments
+  Billing -->|"sends"| Invoices["invoices"]:::storage
+  Search["search service"]:::service -->|"is owned by"| Discovery["Discovery team"]:::client
+```
+
+Now "Who leads the team that owns the billing service?" is a walk through the graph: start at "billing service", follow "is owned by" to "Payments team", then follow "leads" back to "Priya Shah". The search follows links instead of matching words.
+
+GraphRAG systems answer questions in two main ways:
+
+- **Local search**, for specific questions: find the entities the question names, follow their links for a hop or two, and send the chunks behind those links to the model.
+- **Global search**, for big-picture questions: explained below.
+
+### Try it: a question that needs two hops
+
+This toy runs both kinds of search on the same four chunks. Plain chunk search ranks chunks by shared words and keeps the top 2. Graph search starts from the entity the question names, and walks two hops:
+
+```js tab="JavaScript" tab-group="lang"
+const chunks = {
+    d1: "The billing service is owned by the Payments team.",
+    d2: "Priya Shah leads Payments.",
+    d3: "The billing service sends invoices every month.",
+    d4: "The search service is owned by the Discovery team.",
+};
+const question = "Who manages the team that owns the billing service?";
+
+// 1. Plain chunk search: rank the chunks by shared words, and keep the top 2.
+const STOP = new Set(["the", "is", "by", "who", "that", "every"]);
+const words = (text) => text.toLowerCase().replace(/[^a-z\s]/g, "").split(/\s+/).filter((w) => w && !STOP.has(w));
+const asked = new Set(words(question));
+const top2 = Object.keys(chunks)
+    .map((id) => ({ id, score: words(chunks[id]).filter((w) => asked.has(w)).length }))
+    .sort((a, b) => b.score - a.score)
+    .slice(0, 2)
+    .map((hit) => hit.id);
+console.log("Plain search, top 2:", top2.join(", "));
+console.log("  Found the manager's chunk (d2)?", top2.includes("d2") ? "yes" : "no");
+
+// 2. A knowledge graph: facts pulled out of each chunk, with the chunk they came from.
+// In GraphRAG, an LLM extracts these when indexing. "Payments" was matched
+// to the "Payments team" entity: merging names is part of that job.
+const edges = [
+    { from: "billing service", rel: "is owned by", to: "Payments team", source: "d1" },
+    { from: "Priya Shah", rel: "leads", to: "Payments team", source: "d2" },
+    { from: "billing service", rel: "sends", to: "invoices", source: "d3" },
+    { from: "search service", rel: "is owned by", to: "Discovery team", source: "d4" },
+];
+
+// Start from the entities the question names, and follow the edges for 2 hops.
+const entities = [...new Set(edges.flatMap((edge) => [edge.from, edge.to]))];
+let frontier = entities.filter((name) => question.toLowerCase().includes(name.toLowerCase()));
+const walked = [];
+for (let hop = 1; hop <= 2; hop++) {
+    const next = [];
+    for (const edge of edges) {
+        if (walked.includes(edge)) continue;
+        if (frontier.includes(edge.from) || frontier.includes(edge.to)) {
+            walked.push(edge);
+            console.log(`hop ${hop}: ${edge.from} --${edge.rel}--> ${edge.to} [${edge.source}]`);
+            next.push(frontier.includes(edge.from) ? edge.to : edge.from);
+        }
+    }
+    frontier = next;
+}
+const sources = walked.map((edge) => edge.source);
+console.log("Graph search, chunks:", sources.join(", "));
+console.log("  Found the manager's chunk (d2)?", sources.includes("d2") ? "yes" : "no");
+// Plain search, top 2: d1, d3
+//   Found the manager's chunk (d2)? no
+// hop 1: billing service --is owned by--> Payments team [d1]
+// hop 1: billing service --sends--> invoices [d3]
+// hop 2: Priya Shah --leads--> Payments team [d2]
+// Graph search, chunks: d1, d3, d2
+//   Found the manager's chunk (d2)? yes
+```
+
+```python tab="Python" tab-group="lang"
+import re
+
+chunks = {
+    "d1": "The billing service is owned by the Payments team.",
+    "d2": "Priya Shah leads Payments.",
+    "d3": "The billing service sends invoices every month.",
+    "d4": "The search service is owned by the Discovery team.",
+}
+question = "Who manages the team that owns the billing service?"
+
+# 1. Plain chunk search: rank the chunks by shared words, and keep the top 2.
+STOP = {"the", "is", "by", "who", "that", "every"}
+
+
+def words(text):
+    return [w for w in re.sub(r"[^a-z\s]", "", text.lower()).split() if w not in STOP]
+
+
+asked = set(words(question))
+scores = [(chunk_id, sum(w in asked for w in words(text))) for chunk_id, text in chunks.items()]
+top2 = [chunk_id for chunk_id, _ in sorted(scores, key=lambda pair: -pair[1])[:2]]
+print("Plain search, top 2:", ", ".join(top2))
+print("  Found the manager's chunk (d2)?", "yes" if "d2" in top2 else "no")
+
+# 2. A knowledge graph: facts pulled out of each chunk, with the chunk they came from.
+# In GraphRAG, an LLM extracts these when indexing. "Payments" was matched
+# to the "Payments team" entity: merging names is part of that job.
+edges = [
+    {"from": "billing service", "rel": "is owned by", "to": "Payments team", "source": "d1"},
+    {"from": "Priya Shah", "rel": "leads", "to": "Payments team", "source": "d2"},
+    {"from": "billing service", "rel": "sends", "to": "invoices", "source": "d3"},
+    {"from": "search service", "rel": "is owned by", "to": "Discovery team", "source": "d4"},
+]
+
+# Start from the entities the question names, and follow the edges for 2 hops.
+entities = list(dict.fromkeys(name for edge in edges for name in (edge["from"], edge["to"])))
+frontier = [name for name in entities if name.lower() in question.lower()]
+walked = []
+for hop in (1, 2):
+    next_frontier = []
+    for edge in edges:
+        if edge in walked:
+            continue
+        if edge["from"] in frontier or edge["to"] in frontier:
+            walked.append(edge)
+            print(f"hop {hop}: {edge['from']} --{edge['rel']}--> {edge['to']} [{edge['source']}]")
+            next_frontier.append(edge["to"] if edge["from"] in frontier else edge["from"])
+    frontier = next_frontier
+
+sources = [edge["source"] for edge in walked]
+print("Graph search, chunks:", ", ".join(sources))
+print("  Found the manager's chunk (d2)?", "yes" if "d2" in sources else "no")
+# Plain search, top 2: d1, d3
+#   Found the manager's chunk (d2)? no
+# hop 1: billing service --is owned by--> Payments team [d1]
+# hop 1: billing service --sends--> invoices [d3]
+# hop 2: Priya Shah --leads--> Payments team [d2]
+# Graph search, chunks: d1, d3, d2
+#   Found the manager's chunk (d2)? yes
+```
+
+Plain search picks d1 and d3, the two chunks that mention billing. d2, "Priya Shah leads Payments.", shares no words with the question, so it never makes the cut. The model would have to say "I don't know who leads it". The graph walk reaches Priya Shah in two hops, and brings d2 into the prompt.
+
+The toy hides the hard part. The graph was written by hand. A real GraphRAG system asks an LLM to extract entities and relations from every chunk, and to decide that "Payments" and "Payments team" are the same thing. That's called **entity resolution**. When extraction misses a relation, or merges two different things, the graph sends the model the wrong facts, confidently. Most GraphRAG errors start there.
+
+### Global search: community summaries
+
+For big-picture questions, GraphRAG adds one more step at indexing time:
+
+1. **Find communities:** groups of entities that are densely linked to each other, like everything around payments, or everything around search.
+2. **Summarize each community:** an LLM writes a short report on each group, using its entities, relations and source chunks.
+
+A global question is then answered in two rounds, a pattern called **map-reduce**:
+
+1. **Map:** ask the question of every community summary, and get a partial answer from each. "In the payments group, the main complaints were double charges and slow refunds."
+2. **Reduce:** combine the partial answers into one final answer, keeping the points that come up most.
+
+Because every community gets a say, the answer covers the whole collection, not just the 5 chunks closest to the question.
+
+### What it costs
+
+- **Indexing is expensive.** Every chunk needs an LLM call to extract entities and relations, and every community needs a summary. That's far more work than embedding each chunk once.
+- **Keeping it fresh is harder.** When a document changes, its facts, and the summaries built on them, need updating too.
+- **Extraction errors turn into confident wrong answers**, as described above.
+
+Cheaper variants exist. Microsoft Research's LazyGraphRAG, for example, postpones most of the LLM work until a question arrives, which brings indexing cost close to plain vector RAG. The idea is still the same: use the connections between things, not only how similar the text looks.
+
+GraphRAG fits data that is really **about connections**: org charts, which service depends on which, legal documents that cross-reference each other, investigations, research. It's a poor fit for FAQ-style lookups, where plain RAG already works.
+
+## Cheaper upgrades to try first
+
+Before agents or graphs, a few smaller changes fix many of the same problems.
+
+### Contextual retrieval
+
+A chunk often makes no sense on its own. "Revenue grew 3% over the previous quarter." Whose revenue? Which quarter? Its embedding is vague, and keyword search can't match "ACME".
+
+**Contextual retrieval** fixes this while indexing. For each chunk, ask an LLM to write one or two sentences that place it in its document, and add them to the front of the chunk before you embed it and add it to the keyword index:
+
+```text
+<document>
+{the whole document}
+</document>
+
+Here is a chunk from that document:
+<chunk>
+{the chunk}
+</chunk>
+
+Write one or two sentences that place this chunk in the document, to help search find it.
+Reply with only those sentences.
+```
+
+The chunk becomes "From ACME's report for the second quarter of 2026, on revenue: Revenue grew 3% over the previous quarter." Anthropic, who described the method, reported on their test sets that adding this context cut failed retrievals by 35% with embeddings alone, by 49% when the keyword index used it too, and by 67% with reranking on top.
+
+It costs one LLM call per chunk while indexing. That's affordable because every chunk of a document sends the same long document first, so [prompt caching](../llm-apis/prompt-caching.mdx) makes those calls cheap.
+
+### Small-to-big retrieval
+
+Small chunks match questions precisely, but often cut the answer short. Big chunks keep the context, but match loosely. **Small-to-big retrieval** gets both: search over small chunks, then send the model the bigger **parent** section each hit belongs to. Store the parent's ID on every small chunk. It fixes many answers that are split across chunks, without making the search fuzzier.
+
+### Rewriting and splitting the question
+
+Rewriting a follow-up into a full question, searching with a few rephrasings, and splitting a two-part question into two searches are all covered in [Better Retrieval](./better-retrieval.mdx). They're cheap, and often enough.
+
+## When the extra work is worth it
+
+| Your problem | Try first | Then | Only if still needed |
+| --- | --- | --- | --- |
+| Most questions ask for a single fact | Basic RAG, hybrid search, reranking | Contextual retrieval | Nothing more |
+| Chunks lose their meaning out of context | Contextual retrieval | Small-to-big retrieval | |
+| Comparisons and two-part questions | Split the question in a workflow | Agentic RAG | |
+| Multi-hop questions | Agentic RAG with a step limit | GraphRAG local search, if your data is mostly relations | |
+| Big-picture questions over many documents | Summaries in a map-reduce workflow | GraphRAG global search | |
+| Answers live in several systems | A router workflow | Agentic RAG, with one tool per source | |
+
+Three rules go with the table:
+
+1. **Measure first.** Label the questions in your eval set by kind. If only 3% are multi-hop, don't rebuild your system for them.
+2. **Every step up costs** latency, money and moving parts. Make each upgrade prove itself on the eval set.
+3. **Keep the basic pipeline** as your baseline, and as the fallback when the fancy path fails.
+
+## In the interview
+
+Advanced RAG usually comes up as a follow-up: "What if the question needs two lookups?" A strong answer: "I'd start with plain RAG, hybrid search and reranking, and measure. For multi-hop questions, I'd first try splitting the question in a fixed workflow, then agentic RAG, with search as a tool and a step limit. GraphRAG only if the data is really about relationships, because the indexing is expensive." See [How do you improve retrieval accuracy?](../../ai-interviews/questions/rag.mdx#how-do-you-improve-retrieval-accuracy), [What is an AI agent?](../../ai-interviews/questions/agents.mdx#what-is-an-ai-agent) and [Workflow or agent?](../../ai-interviews/questions/agents.mdx#workflow-or-agent-how-do-you-choose).
+
+<Callout title="Remember this" type="success">
+  - One search fails on **multi-hop** questions (the second lookup depends on the first answer) and on **global** questions (the answer is spread over everything).
+  - **Agentic RAG** = search as a tool. The model decides what to search and when to search again. It handles multi-hop questions, but costs more calls, more time and less predictability. Always use a **step limit**.
+  - In the Responses API, the model returns a **`function_call`**. You send back a **`function_call_output`** with the same **`call_id`**, alongside the call.
+  - **GraphRAG** extracts entities and relations into a graph while indexing. **Local search** follows links for multi-hop questions. **Global search** maps over community summaries, then reduces.
+  - GraphRAG's costs are expensive indexing, harder updates and extraction errors. It fits data that's **about connections**.
+  - Try cheaper fixes first: **contextual retrieval**, **small-to-big** retrieval, and **splitting the question** in a workflow. Measure each upgrade on the eval set.
+</Callout>

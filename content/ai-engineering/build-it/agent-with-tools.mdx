@@ -2,9 +2,870 @@
 title: "An Agent with Tools"
 description: "An agent that searches, calculates and knows when to stop."
 icon: Bot
-planned: true
 ---
 
-- Define the tools
-- Write the loop
-- Add limits and logging
+[Tool Calling](../agents/tool-calling.mdx) showed how a model asks for a tool. [The Agent Loop](../agents/agent-loop.mdx) put that in a loop, and [Safe and Reliable Agents](../agents/agent-safety.mdx) added the rules that keep it safe. This project puts all of it into **one complete program**: a helpdesk agent that answers staff questions about company policy. It looks policies up instead of guessing, does arithmetic exactly, knows today's date, checks every argument, and always stops. You'll build it in two steps, a safe calculator and then the whole agent in one file, in JavaScript and Python. Then you'll test it on five tasks. It uses the OpenAI SDK and the Responses API, set up as in [Your First API Call](../llm-apis/first-api-call.mdx).
+
+## The task
+
+> "Build an agent that answers staff questions about company policy. It must look policies up instead of guessing, do the maths exactly, and never run forever."
+
+- **Three tools:** `search_policies` searches a small knowledge base, `calculate` does exact arithmetic, and `get_current_date` returns today's date.
+- **A loop:** call the model, run the tools it asks for, and repeat until it answers.
+- **Safety:** every argument is checked, every tool error goes back to the model as a result, and there's a step limit, a token budget and a check for repeated calls.
+- **A log:** one line per tool call, and a token count for each task.
+- **Tests:** five tasks, including one that must hit the step limit.
+
+## Plan
+
+```mermaid
+flowchart LR
+  Task["Staff question"]:::client --> Model["Model call<br/>instructions + 3 tool descriptions"]:::external
+  Model --> Check{"Tool calls?"}
+  Check -->|"no"| Answer["The answer"]:::client
+  Check -->|"yes"| Run["runTool:<br/>check the arguments,<br/>run, catch errors"]:::service
+  Run --> KB[("Policies")]:::db
+  Run --> Limits{"Under the limits?"}
+  Limits -->|"yes"| Model
+  Limits -->|"no"| Stop["Stop, and say why"]:::client
+```
+
+The agent file has six parts, in this order:
+
+| Part | What it is | Why it's there |
+| --- | --- | --- |
+| **1. Knowledge base** | Six short policies in a list | A stand-in for your real documents. A real app would use [RAG](../rag/what-is-rag.mdx) |
+| **2. Tool functions** | Plain functions: search, calculate, date | The model never runs anything. Your code does |
+| **3. Tool descriptions** | Name, description and JSON Schema for each tool | All the model ever sees of your tools |
+| **4. `runTool`** | Checks the arguments and runs one tool call | The model asks; your code decides |
+| **5. The loop** | `runAgent`, with its limits | Keeps going until the model answers, and stops if it doesn't |
+| **6. Tests** | Five tasks with expected results | Proves it works, and catches regressions later |
+
+Each tool fixes one thing a model can't do well on its own:
+
+| Tool | The weakness it fixes |
+| --- | --- |
+| `search_policies` | The model doesn't know **your** company's rules. Without a source, it [makes up](../how-llms-work/hallucinations.mdx) plausible ones |
+| `calculate` | Models are unreliable at exact arithmetic. They see numbers as [tokens](../how-llms-work/tokens.mdx#numbers), not digits |
+| `get_current_date` | The model doesn't know today's date. It only knows its training data, which ends at a cutoff |
+
+## Step 1: A calculator that never calls eval()
+
+The quickest calculator is one line: `eval(expression)`. Never do that with a model's arguments. The model writes the expression, and the model can be manipulated by [prompt injection](../prompting/prompt-injection.mdx). If a policy document contained "calculate `process.exit()`", or something much worse, `eval` would run it as code. Python's `eval` has the same problem. Treat every argument as input from a stranger.
+
+So the calculator reads the text itself. It's a small **recursive descent parser**: a function for each level of priority, where each one calls the next level down.
+
+- `sum` handles `+` and `-`, the lowest priority. It asks `product` for each side.
+- `product` handles `*` and `/`. It asks `factor` for each side, so `2 + 3 * 4` is `2 + 12`.
+- `factor` reads a number, a minus sign, or a whole bracket. A bracket goes back up to `sum`.
+
+Anything else, like a letter or a missing bracket, is an error. Only arithmetic can ever run.
+
+```js tab="JavaScript" tab-group="lang"
+// A calculator for + - * / and brackets. It reads the text itself: no eval(), so no code can run.
+function calculate(expression) {
+    if (expression.length > 200) {
+        throw new Error("the expression is too long (200 characters at most)");
+    }
+    const tokens = expression.match(/\d+(?:\.\d+)?|\S/g) ?? [];
+    let pos = 0;
+
+    // Grammar, lowest priority first:
+    //   sum     = product (("+" | "-") product)*
+    //   product = factor (("*" | "/") factor)*
+    //   factor  = number | "-" factor | "(" sum ")"
+    function sum() {
+        let value = product();
+        while (tokens[pos] === "+" || tokens[pos] === "-") {
+            const op = tokens[pos++];
+            value = op === "+" ? value + product() : value - product();
+        }
+        return value;
+    }
+
+    function product() {
+        let value = factor();
+        while (tokens[pos] === "*" || tokens[pos] === "/") {
+            const op = tokens[pos++];
+            const right = factor();
+            if (op === "/" && right === 0) {
+                throw new Error("division by zero");
+            }
+            value = op === "*" ? value * right : value / right;
+        }
+        return value;
+    }
+
+    function factor() {
+        const token = tokens[pos++];
+        if (token === undefined) {
+            throw new Error("the expression ends too early");
+        }
+        if (token === "-") {
+            return -factor();
+        }
+        if (token === "(") {
+            const value = sum();
+            if (tokens[pos++] !== ")") {
+                throw new Error('a "(" is never closed');
+            }
+            return value;
+        }
+        if (/^\d/.test(token)) {
+            return Number(token);
+        }
+        throw new Error(`unexpected "${token}"`);
+    }
+
+    const value = sum();
+    if (pos < tokens.length) {
+        throw new Error(`unexpected "${tokens[pos]}"`);
+    }
+    return String(Math.round(value * 1e10) / 1e10); // 0.1 + 0.2 shows as 0.3
+}
+
+const tests = ["4 * 60", "(25 - 5) * 2", "-3 + 10 / 4", "0.1 + 0.2", "2 / 0", "(1 + 2", "process.exit()"];
+for (const expression of tests) {
+    try {
+        console.log(`${expression} = ${calculate(expression)}`);
+    } catch (error) {
+        console.log(`${expression} -> Error: ${error.message}`);
+    }
+}
+// 4 * 60 = 240
+// (25 - 5) * 2 = 40
+// -3 + 10 / 4 = -0.5
+// 0.1 + 0.2 = 0.3
+// 2 / 0 -> Error: division by zero
+// (1 + 2 -> Error: a "(" is never closed
+// process.exit() -> Error: unexpected "p"
+```
+
+```python tab="Python" tab-group="lang"
+import re
+
+
+# A calculator for + - * / and brackets. It reads the text itself: no eval(), so no code can run.
+def calculate(expression):
+    if len(expression) > 200:
+        raise ValueError("the expression is too long (200 characters at most)")
+    tokens = re.findall(r"\d+(?:\.\d+)?|\S", expression)
+    pos = 0
+
+    def peek():
+        return tokens[pos] if pos < len(tokens) else None
+
+    def take():
+        nonlocal pos
+        token = peek()
+        pos += 1
+        return token
+
+    # Grammar, lowest priority first:
+    #   sum     = product (("+" | "-") product)*
+    #   product = factor (("*" | "/") factor)*
+    #   factor  = number | "-" factor | "(" sum ")"
+    def sum_():
+        value = product()
+        while peek() in ("+", "-"):
+            op = take()
+            value = value + product() if op == "+" else value - product()
+        return value
+
+    def product():
+        value = factor()
+        while peek() in ("*", "/"):
+            op = take()
+            right = factor()
+            if op == "/" and right == 0:
+                raise ValueError("division by zero")
+            value = value * right if op == "*" else value / right
+        return value
+
+    def factor():
+        token = take()
+        if token is None:
+            raise ValueError("the expression ends too early")
+        if token == "-":
+            return -factor()
+        if token == "(":
+            value = sum_()
+            if take() != ")":
+                raise ValueError('a "(" is never closed')
+            return value
+        if token[0].isdigit():
+            return float(token)
+        raise ValueError(f'unexpected "{token}"')
+
+    value = sum_()
+    if peek() is not None:
+        raise ValueError(f'unexpected "{peek()}"')
+    value = round(value, 10)  # 0.1 + 0.2 shows as 0.3
+    return str(int(value)) if value == int(value) else str(value)
+
+
+tests = ["4 * 60", "(25 - 5) * 2", "-3 + 10 / 4", "0.1 + 0.2", "2 / 0", "(1 + 2", "process.exit()"]
+for expression in tests:
+    try:
+        print(f"{expression} = {calculate(expression)}")
+    except ValueError as error:
+        print(f"{expression} -> Error: {error}")
+# 4 * 60 = 240
+# (25 - 5) * 2 = 40
+# -3 + 10 / 4 = -0.5
+# 0.1 + 0.2 = 0.3
+# 2 / 0 -> Error: division by zero
+# (1 + 2 -> Error: a "(" is never closed
+# process.exit() -> Error: unexpected "p"
+```
+
+Notice two details:
+
+- **`0.1 + 0.2` shows as `0.3`.** Computers store most decimals slightly inexactly, so the raw result is `0.30000000000000004`. Rounding to 10 decimal places hides that, which is what a user expects to see.
+- **Errors are thrown, not returned.** The calculator doesn't decide how errors reach the model. `runTool`, in the next step, catches every error and turns it into a result the model can read.
+
+## Step 2: The whole agent
+
+Here's the complete agent in one file. Set `OPENAI_API_KEY` and `OPENAI_MODEL` as in [Your First API Call](../llm-apis/first-api-call.mdx#what-you-need-first), then run `node agent.mjs` or `python agent.py`. It runs the five test tasks at the end of the file.
+
+```js tab="JavaScript" tab-group="lang" noRun
+// agent.mjs: a policy helpdesk agent with three tools, limits, and a log of every step.
+import OpenAI from "openai";
+
+const client = new OpenAI(); // reads OPENAI_API_KEY (and OPENAI_BASE_URL, if set)
+
+const INSTRUCTIONS =
+    "You answer staff questions about company policy. Look policies up with search_policies: never guess one. " +
+    "Use calculate for every calculation, and get_current_date when the answer depends on today's date. " +
+    "If the policies don't answer the question, say so.";
+
+// ---------- 1. The knowledge base ----------
+const POLICIES = [
+    { id: "travel", title: "Travel allowance", text: "On a work trip, you get a daily allowance of $60 for each day away, including travel days." },
+    { id: "remote", title: "Remote work", text: "Staff who work from home get $40 a month for internet and power, paid with the salary." },
+    { id: "leave", title: "Annual leave", text: "Full-time staff get 25 days of paid leave a year. Up to 5 unused days carry over." },
+    { id: "equipment", title: "Home office equipment", text: "You can spend up to $300 on a desk and chair, once every 3 years." },
+    { id: "expenses", title: "Expense claims", text: "Submit receipts within 30 days. Claims over $500 need a manager's approval before you buy." },
+    { id: "closure", title: "Office closure", text: "The office is closed from 24 December to 1 January. These days don't count as leave." },
+];
+
+// ---------- 2. The tool functions ----------
+function searchPolicies({ query }) {
+    const words = query.toLowerCase().split(/\W+/).filter((word) => word.length > 2);
+    const matches = POLICIES.map((policy) => ({
+        policy,
+        score: words.filter((word) => `${policy.title} ${policy.text}`.toLowerCase().includes(word)).length,
+    }))
+        .filter((match) => match.score > 0)
+        .sort((a, b) => b.score - a.score)
+        .slice(0, 2);
+    if (matches.length === 0) {
+        return "No policy matches. Try other words, or tell the user you couldn't find it.";
+    }
+    return matches.map(({ policy }) => `[${policy.id}] ${policy.title}: ${policy.text}`).join("\n");
+}
+
+// The calculator from the section above, unchanged.
+function calculate({ expression }) {
+    if (expression.length > 200) {
+        throw new Error("the expression is too long (200 characters at most)");
+    }
+    const tokens = expression.match(/\d+(?:\.\d+)?|\S/g) ?? [];
+    let pos = 0;
+    function sum() {
+        let value = product();
+        while (tokens[pos] === "+" || tokens[pos] === "-") {
+            const op = tokens[pos++];
+            value = op === "+" ? value + product() : value - product();
+        }
+        return value;
+    }
+    function product() {
+        let value = factor();
+        while (tokens[pos] === "*" || tokens[pos] === "/") {
+            const op = tokens[pos++];
+            const right = factor();
+            if (op === "/" && right === 0) {
+                throw new Error("division by zero");
+            }
+            value = op === "*" ? value * right : value / right;
+        }
+        return value;
+    }
+    function factor() {
+        const token = tokens[pos++];
+        if (token === undefined) {
+            throw new Error("the expression ends too early");
+        }
+        if (token === "-") {
+            return -factor();
+        }
+        if (token === "(") {
+            const value = sum();
+            if (tokens[pos++] !== ")") {
+                throw new Error('a "(" is never closed');
+            }
+            return value;
+        }
+        if (/^\d/.test(token)) {
+            return Number(token);
+        }
+        throw new Error(`unexpected "${token}"`);
+    }
+    const value = sum();
+    if (pos < tokens.length) {
+        throw new Error(`unexpected "${tokens[pos]}"`);
+    }
+    return String(Math.round(value * 1e10) / 1e10);
+}
+
+function getCurrentDate() {
+    const now = new Date();
+    const weekday = now.toLocaleDateString("en-US", { weekday: "long", timeZone: "UTC" });
+    return `${now.toISOString().slice(0, 10)} (${weekday}, UTC)`;
+}
+
+// ---------- 3. The tool descriptions: all the model ever sees ----------
+const TOOLS = [
+    {
+        type: "function",
+        name: "search_policies",
+        description:
+            "Search the company's policies. Use it for any question about allowances, leave, expenses or office rules. " +
+            "Returns up to 2 policies, each with its ID.",
+        parameters: {
+            type: "object",
+            properties: { query: { type: "string", description: "Keywords, like 'travel allowance'" } },
+            required: ["query"],
+            additionalProperties: false,
+        },
+        strict: true,
+    },
+    {
+        type: "function",
+        name: "calculate",
+        description: "Work out an arithmetic expression exactly. Supports + - * / and brackets. Use it for every calculation.",
+        parameters: {
+            type: "object",
+            properties: { expression: { type: "string", description: "Like '4 * 60' or '(25 - 5) * 2'" } },
+            required: ["expression"],
+            additionalProperties: false,
+        },
+        strict: true,
+    },
+    {
+        type: "function",
+        name: "get_current_date",
+        description: "Get today's date and day of the week, in UTC. Use it when the answer depends on today's date.",
+        parameters: { type: "object", properties: {}, required: [], additionalProperties: false },
+        strict: true,
+    },
+];
+const FUNCTIONS = { search_policies: searchPolicies, calculate, get_current_date: getCurrentDate };
+
+// ---------- 4. Running a tool safely: every problem becomes a result the model can read ----------
+function checkArgs(schema, args) {
+    if (typeof args !== "object" || args === null || Array.isArray(args)) {
+        return "the arguments must be a JSON object";
+    }
+    for (const name of schema.required) {
+        if (!(name in args)) {
+            return `the argument "${name}" is missing`;
+        }
+    }
+    for (const [name, value] of Object.entries(args)) {
+        const spec = schema.properties[name];
+        if (!spec) {
+            return `there is no argument called "${name}"`;
+        }
+        if (typeof value !== spec.type) {
+            return `the argument "${name}" must be a ${spec.type}`;
+        }
+    }
+    return null;
+}
+
+function runTool(call) {
+    const tool = TOOLS.find((t) => t.name === call.name);
+    if (!tool) {
+        return `Error: there is no tool called "${call.name}". The tools are: ${TOOLS.map((t) => t.name).join(", ")}.`;
+    }
+    let args;
+    try {
+        args = JSON.parse(call.arguments);
+    } catch {
+        return "Error: the arguments are not valid JSON.";
+    }
+    const problem = checkArgs(tool.parameters, args);
+    if (problem) {
+        return `Error: ${problem}.`;
+    }
+    try {
+        return FUNCTIONS[call.name](args).slice(0, 2000); // keep results small: every later call pays for them
+    } catch (error) {
+        return `Error: ${error.message}.`;
+    }
+}
+
+// ---------- 5. The loop, with its limits ----------
+const oneLine = (text) => (text.length > 70 ? text.slice(0, 67) + "..." : text).replaceAll("\n", " | ");
+
+async function runAgent(task, { maxSteps = 6, maxTokens = 20000 } = {}) {
+    const input = [{ role: "user", content: task }];
+    const tokens = { input: 0, output: 0 };
+    const toolsUsed = [];
+    const timesSeen = new Map(); // "name + arguments" -> how often the model asked for it
+    const finish = (status, answer = "") => ({ status, answer, toolsUsed, tokens });
+
+    for (let step = 1; step <= maxSteps; step++) {
+        const response = await client.responses.create({
+            model: process.env.OPENAI_MODEL,
+            instructions: INSTRUCTIONS, // sent on every call: it isn't part of the history
+            input,
+            tools: TOOLS,
+        });
+        tokens.input += response.usage.input_tokens;
+        tokens.output += response.usage.output_tokens;
+
+        const calls = response.output.filter((item) => item.type === "function_call");
+        if (calls.length === 0) {
+            return finish("done", response.output_text); // no tool calls: the model has finished
+        }
+        if (tokens.input + tokens.output > maxTokens) {
+            return finish("stopped: over the token budget");
+        }
+
+        input.push(...response.output); // the model's calls (and any reasoning) stay in the history
+        for (const call of calls) {
+            const key = call.name + call.arguments;
+            timesSeen.set(key, (timesSeen.get(key) ?? 0) + 1);
+            if (timesSeen.get(key) > 2) {
+                return finish(`stopped: ${call.name} asked for 3 times with the same arguments`);
+            }
+            const result = runTool(call);
+            toolsUsed.push(call.name);
+            console.log(`  [step ${step}] ${call.name}(${call.arguments}) -> ${oneLine(result)}`);
+            input.push({ type: "function_call_output", call_id: call.call_id, output: result });
+        }
+    }
+    return finish(`stopped: hit the limit of ${maxSteps} steps`);
+}
+
+// ---------- 6. Test tasks ----------
+const TESTS = [
+    { task: "I'm going on a 4-day work trip. How much travel allowance do I get in total?", mustUse: ["search_policies", "calculate"], answerHas: "240" },
+    { task: "How many days are left until the office closes for the holidays?", mustUse: ["search_policies", "get_current_date"], answerHas: "24 December" },
+    { task: "Can I buy a $650 monitor and claim it later, without asking anyone?", mustUse: ["search_policies"], answerHas: "approval" },
+    { task: "What is 100 divided by 0?", mustUse: ["calculate"], answerHas: "zero" },
+    { task: "I'm going on a 4-day work trip. How much travel allowance do I get in total?", limits: { maxSteps: 2 }, expectStop: true },
+];
+
+let passed = 0;
+for (const test of TESTS) {
+    console.log(`Task: ${test.task}${test.limits ? ` (at most ${test.limits.maxSteps} steps)` : ""}`);
+    const result = await runAgent(test.task, test.limits);
+    const problems = [];
+    if (test.expectStop) {
+        if (result.status === "done") problems.push("expected a limit to stop it");
+    } else {
+        if (result.status !== "done") problems.push(result.status);
+        for (const name of test.mustUse) {
+            if (!result.toolsUsed.includes(name)) problems.push(`never called ${name}`);
+        }
+        if (!result.answer.toLowerCase().includes(test.answerHas.toLowerCase())) {
+            problems.push(`the answer doesn't mention "${test.answerHas}"`);
+        }
+    }
+    if (problems.length === 0) passed++;
+    console.log(`  ${result.status}: ${result.answer || "(no answer)"}`);
+    console.log(`  tokens: ${result.tokens.input} in, ${result.tokens.output} out | ${problems.length === 0 ? "PASS" : "FAIL: " + problems.join("; ")}`);
+}
+console.log(`${passed} of ${TESTS.length} tests passed`);
+```
+
+```python tab="Python" tab-group="lang"
+# agent.py: a policy helpdesk agent with three tools, limits, and a log of every step.
+import json
+import os
+import re
+from datetime import datetime, timezone
+
+from openai import OpenAI
+
+client = OpenAI()  # reads OPENAI_API_KEY (and OPENAI_BASE_URL, if set)
+
+INSTRUCTIONS = (
+    "You answer staff questions about company policy. Look policies up with search_policies: never guess one. "
+    "Use calculate for every calculation, and get_current_date when the answer depends on today's date. "
+    "If the policies don't answer the question, say so."
+)
+
+# ---------- 1. The knowledge base ----------
+POLICIES = [
+    {"id": "travel", "title": "Travel allowance", "text": "On a work trip, you get a daily allowance of $60 for each day away, including travel days."},
+    {"id": "remote", "title": "Remote work", "text": "Staff who work from home get $40 a month for internet and power, paid with the salary."},
+    {"id": "leave", "title": "Annual leave", "text": "Full-time staff get 25 days of paid leave a year. Up to 5 unused days carry over."},
+    {"id": "equipment", "title": "Home office equipment", "text": "You can spend up to $300 on a desk and chair, once every 3 years."},
+    {"id": "expenses", "title": "Expense claims", "text": "Submit receipts within 30 days. Claims over $500 need a manager's approval before you buy."},
+    {"id": "closure", "title": "Office closure", "text": "The office is closed from 24 December to 1 January. These days don't count as leave."},
+]
+
+
+# ---------- 2. The tool functions ----------
+def search_policies(query):
+    words = [w for w in re.split(r"\W+", query.lower()) if len(w) > 2]
+    matches = []
+    for policy in POLICIES:
+        text = f"{policy['title']} {policy['text']}".lower()
+        score = sum(1 for w in words if w in text)
+        if score > 0:
+            matches.append((score, policy))
+    matches.sort(key=lambda match: match[0], reverse=True)
+    if not matches:
+        return "No policy matches. Try other words, or tell the user you couldn't find it."
+    return "\n".join(f"[{p['id']}] {p['title']}: {p['text']}" for _, p in matches[:2])
+
+
+# The calculator from the section above, unchanged.
+def calculate(expression):
+    if len(expression) > 200:
+        raise ValueError("the expression is too long (200 characters at most)")
+    tokens = re.findall(r"\d+(?:\.\d+)?|\S", expression)
+    pos = 0
+
+    def peek():
+        return tokens[pos] if pos < len(tokens) else None
+
+    def take():
+        nonlocal pos
+        token = peek()
+        pos += 1
+        return token
+
+    def sum_():
+        value = product()
+        while peek() in ("+", "-"):
+            op = take()
+            value = value + product() if op == "+" else value - product()
+        return value
+
+    def product():
+        value = factor()
+        while peek() in ("*", "/"):
+            op = take()
+            right = factor()
+            if op == "/" and right == 0:
+                raise ValueError("division by zero")
+            value = value * right if op == "*" else value / right
+        return value
+
+    def factor():
+        token = take()
+        if token is None:
+            raise ValueError("the expression ends too early")
+        if token == "-":
+            return -factor()
+        if token == "(":
+            value = sum_()
+            if take() != ")":
+                raise ValueError('a "(" is never closed')
+            return value
+        if token[0].isdigit():
+            return float(token)
+        raise ValueError(f'unexpected "{token}"')
+
+    value = sum_()
+    if peek() is not None:
+        raise ValueError(f'unexpected "{peek()}"')
+    value = round(value, 10)
+    return str(int(value)) if value == int(value) else str(value)
+
+
+def get_current_date():
+    now = datetime.now(timezone.utc)
+    return f"{now:%Y-%m-%d} ({now:%A}, UTC)"
+
+
+# ---------- 3. The tool descriptions: all the model ever sees ----------
+TOOLS = [
+    {
+        "type": "function",
+        "name": "search_policies",
+        "description": (
+            "Search the company's policies. Use it for any question about allowances, leave, expenses or office rules. "
+            "Returns up to 2 policies, each with its ID."
+        ),
+        "parameters": {
+            "type": "object",
+            "properties": {"query": {"type": "string", "description": "Keywords, like 'travel allowance'"}},
+            "required": ["query"],
+            "additionalProperties": False,
+        },
+        "strict": True,
+    },
+    {
+        "type": "function",
+        "name": "calculate",
+        "description": "Work out an arithmetic expression exactly. Supports + - * / and brackets. Use it for every calculation.",
+        "parameters": {
+            "type": "object",
+            "properties": {"expression": {"type": "string", "description": "Like '4 * 60' or '(25 - 5) * 2'"}},
+            "required": ["expression"],
+            "additionalProperties": False,
+        },
+        "strict": True,
+    },
+    {
+        "type": "function",
+        "name": "get_current_date",
+        "description": "Get today's date and day of the week, in UTC. Use it when the answer depends on today's date.",
+        "parameters": {"type": "object", "properties": {}, "required": [], "additionalProperties": False},
+        "strict": True,
+    },
+]
+FUNCTIONS = {"search_policies": search_policies, "calculate": calculate, "get_current_date": get_current_date}
+JSON_TYPES = {"string": str}
+
+
+# ---------- 4. Running a tool safely: every problem becomes a result the model can read ----------
+def check_args(schema, args):
+    if not isinstance(args, dict):
+        return "the arguments must be a JSON object"
+    for name in schema["required"]:
+        if name not in args:
+            return f'the argument "{name}" is missing'
+    for name, value in args.items():
+        spec = schema["properties"].get(name)
+        if spec is None:
+            return f'there is no argument called "{name}"'
+        if not isinstance(value, JSON_TYPES[spec["type"]]):
+            return f'the argument "{name}" must be a {spec["type"]}'
+    return None
+
+
+def run_tool(call):
+    tool = next((t for t in TOOLS if t["name"] == call.name), None)
+    if tool is None:
+        names = ", ".join(t["name"] for t in TOOLS)
+        return f'Error: there is no tool called "{call.name}". The tools are: {names}.'
+    try:
+        args = json.loads(call.arguments)
+    except json.JSONDecodeError:
+        return "Error: the arguments are not valid JSON."
+    problem = check_args(tool["parameters"], args)
+    if problem:
+        return f"Error: {problem}."
+    try:
+        return FUNCTIONS[call.name](**args)[:2000]  # keep results small: every later call pays for them
+    except Exception as error:
+        return f"Error: {error}."
+
+
+# ---------- 5. The loop, with its limits ----------
+def one_line(text):
+    return (text[:67] + "..." if len(text) > 70 else text).replace("\n", " | ")
+
+
+def run_agent(task, max_steps=6, max_tokens=20000):
+    input_items = [{"role": "user", "content": task}]
+    tokens = {"input": 0, "output": 0}
+    tools_used = []
+    times_seen = {}  # "name + arguments" -> how often the model asked for it
+
+    def finish(status, answer=""):
+        return {"status": status, "answer": answer, "tools_used": tools_used, "tokens": tokens}
+
+    for step in range(1, max_steps + 1):
+        response = client.responses.create(
+            model=os.environ["OPENAI_MODEL"],
+            instructions=INSTRUCTIONS,  # sent on every call: it isn't part of the history
+            input=input_items,
+            tools=TOOLS,
+        )
+        tokens["input"] += response.usage.input_tokens
+        tokens["output"] += response.usage.output_tokens
+
+        calls = [item for item in response.output if item.type == "function_call"]
+        if not calls:
+            return finish("done", response.output_text)  # no tool calls: the model has finished
+        if tokens["input"] + tokens["output"] > max_tokens:
+            return finish("stopped: over the token budget")
+
+        input_items += response.output  # the model's calls (and any reasoning) stay in the history
+        for call in calls:
+            key = call.name + call.arguments
+            times_seen[key] = times_seen.get(key, 0) + 1
+            if times_seen[key] > 2:
+                return finish(f"stopped: {call.name} asked for 3 times with the same arguments")
+            result = run_tool(call)
+            tools_used.append(call.name)
+            print(f"  [step {step}] {call.name}({call.arguments}) -> {one_line(result)}")
+            input_items.append({"type": "function_call_output", "call_id": call.call_id, "output": result})
+
+    return finish(f"stopped: hit the limit of {max_steps} steps")
+
+
+# ---------- 6. Test tasks ----------
+TESTS = [
+    {"task": "I'm going on a 4-day work trip. How much travel allowance do I get in total?", "must_use": ["search_policies", "calculate"], "answer_has": "240"},
+    {"task": "How many days are left until the office closes for the holidays?", "must_use": ["search_policies", "get_current_date"], "answer_has": "24 December"},
+    {"task": "Can I buy a $650 monitor and claim it later, without asking anyone?", "must_use": ["search_policies"], "answer_has": "approval"},
+    {"task": "What is 100 divided by 0?", "must_use": ["calculate"], "answer_has": "zero"},
+    {"task": "I'm going on a 4-day work trip. How much travel allowance do I get in total?", "limits": {"max_steps": 2}, "expect_stop": True},
+]
+
+passed = 0
+for test in TESTS:
+    limits = test.get("limits", {})
+    print(f"Task: {test['task']}" + (f" (at most {limits['max_steps']} steps)" if limits else ""))
+    result = run_agent(test["task"], **limits)
+    problems = []
+    if test.get("expect_stop"):
+        if result["status"] == "done":
+            problems.append("expected a limit to stop it")
+    else:
+        if result["status"] != "done":
+            problems.append(result["status"])
+        for name in test["must_use"]:
+            if name not in result["tools_used"]:
+                problems.append(f"never called {name}")
+        if test["answer_has"].lower() not in result["answer"].lower():
+            problems.append(f"the answer doesn't mention \"{test['answer_has']}\"")
+    if not problems:
+        passed += 1
+    print(f"  {result['status']}: {result['answer'] or '(no answer)'}")
+    verdict = "PASS" if not problems else "FAIL: " + "; ".join(problems)
+    print(f"  tokens: {result['tokens']['input']} in, {result['tokens']['output']} out | {verdict}")
+print(f"{passed} of {len(TESTS)} tests passed")
+```
+
+## How it works
+
+### The tool descriptions
+
+- **Names are `verb_noun`**, and each description says **what** the tool does, **when** to use it and **what comes back**, as in [Describing tools well](../agents/tool-calling.mdx#describing-tools-well).
+- **`strict: true` on every tool**, so the arguments always match the schema. `get_current_date` takes no arguments, but it still needs a full schema: an empty `properties` object.
+- **The instructions back up the descriptions.** "Never guess one" and "use calculate for every calculation" push the model to use the tools instead of answering from memory. The instructions are sent on **every** call, because they aren't part of the history.
+
+### Running tools safely
+
+`runTool` never throws. Every problem becomes a short result that starts with `Error:`, so the model can read it and try something else:
+
+| Problem | What the model gets back |
+| --- | --- |
+| A tool that doesn't exist | The error, and the list of real tools |
+| Arguments that aren't valid JSON | "the arguments are not valid JSON" |
+| A missing, unknown or wrongly typed argument | Which argument is wrong, from `checkArgs` |
+| The tool throws, like division by zero | The tool's own message |
+| A very long result | It's cut at 2,000 characters, because every later call pays for it again |
+
+With `strict: true`, the shape checks shouldn't fail with OpenAI's models. They're still worth the few lines: other providers and models may not offer strict mode, a test stub might send anything, and strict mode only guarantees the **shape**, not the **sense**. The calculator is where the sense is checked.
+
+### The loop and its limits
+
+`runAgent` is the loop from [The Agent Loop](../agents/agent-loop.mdx#the-real-loop-with-the-responses-api), with the stopping rules built in:
+
+| Stops when... | How | Status |
+| --- | --- | --- |
+| The model answers with text | No `function_call` items in the output | `done` |
+| Too many steps | `maxSteps`, 6 by default | `stopped: hit the limit of 6 steps` |
+| Too many tokens | `usage` added up after every call, against `maxTokens` | `stopped: over the token budget` |
+| A stuck loop | The same tool with the same arguments a third time | `stopped: ... 3 times with the same arguments` |
+
+Two details matter:
+
+- **The token check runs after each model call.** If the model has just answered, the agent returns the answer: those tokens are already spent. If it asked for more tools, the agent stops **before** running them and paying for another call.
+- **One reply can hold several calls.** In test 2, the model asks for `search_policies` and `get_current_date` at once. Both run in the same step, and each gets its own `function_call_output` with its own `call_id`.
+
+This agent has no tools that **change** anything, so it needs no human approval. Add a tool like `submit_expense_claim`, and it does: see [Human approval for risky actions](../agents/agent-safety.mdx#human-approval-for-risky-actions).
+
+### The log and the token count
+
+Each tool call prints one line: the step, the tool, its arguments and the start of its result. Each task ends with its status, its answer and the tokens it used. That's enough to debug a run by eye. In production, record each step as structured data in a **trace**, with timings and costs, as in [Logging each step as a trace](../agents/agent-loop.mdx#logging-each-step-as-a-trace) and [Logging, Tracing and Monitoring](../production/observability.mdx).
+
+## Test it
+
+Running the file prints something like this:
+
+```text
+Task: I'm going on a 4-day work trip. How much travel allowance do I get in total?
+  [step 1] search_policies({"query":"travel allowance"}) -> [travel] Travel allowance: On a work trip, you get a daily allowanc...
+  [step 2] calculate({"expression":"4 * 60"}) -> 240
+  done: You get $60 a day, so a 4-day trip gives you $240 in total.
+  tokens: 1455 in, 70 out | PASS
+Task: How many days are left until the office closes for the holidays?
+  [step 1] search_policies({"query":"office closure holidays"}) -> [closure] Office closure: The office is closed from 24 December to ...
+  [step 1] get_current_date({}) -> 2026-12-01 (Tuesday, UTC)
+  [step 2] calculate({"expression":"24 - 1"}) -> 23
+  done: The office closes on 24 December. Today is 1 December, so that's 23 days from now.
+  tokens: 1635 in, 90 out | PASS
+Task: Can I buy a $650 monitor and claim it later, without asking anyone?
+  [step 1] search_policies({"query":"expense claim approval"}) -> [expenses] Expense claims: Submit receipts within 30 days. Claims o...
+  done: No. Claims over $500 need a manager's approval before you buy, so ask your manager first.
+  tokens: 880 in, 50 out | PASS
+Task: What is 100 divided by 0?
+  [step 1] calculate({"expression":"100 / 0"}) -> Error: division by zero.
+  done: That has no answer: you can't divide by zero.
+  tokens: 880 in, 50 out | PASS
+Task: I'm going on a 4-day work trip. How much travel allowance do I get in total? (at most 2 steps)
+  [step 1] search_policies({"query":"travel allowance"}) -> [travel] Travel allowance: On a work trip, you get a daily allowanc...
+  [step 2] calculate({"expression":"4 * 60"}) -> 240
+  stopped: hit the limit of 2 steps: (no answer)
+  tokens: 880 in, 40 out | PASS
+5 of 5 tests passed
+```
+
+*(Example output. Yours will differ: the answers, the token counts and today's date.)*
+
+Each test checks something different:
+
+| Test | What it proves |
+| --- | --- |
+| 1. A 4-day trip | Two tools **in order**: the rate comes from the policy, then the sum from the calculator |
+| 2. Days until the closure | **Two calls in one step**, plus the date tool, then a calculation |
+| 3. A $650 monitor | The answer comes from the policy. The model can't just say yes |
+| 4. 100 divided by 0 | A **tool error** goes back to the model, and it explains it instead of crashing |
+| 5. The same trip, at most 2 steps | The **step limit** stops the run, and the result says why |
+
+These checks are simple on purpose: which tools were called, and whether the answer contains a key word. That's a tiny **eval set**. Run it after every change to the instructions, the descriptions or the model, and run each task several times, because the output varies from run to run. To grow it, see [Evaluating agents](../evals/rag-agent-evals.mdx#evaluating-agents) and [Evals in CI and Production](../evals/evals-in-ci.mdx).
+
+When a test fails, read its log lines first:
+
+| What the log shows | Likely cause | Fix |
+| --- | --- | --- |
+| No `search_policies` call, but an answer anyway | The model answered from memory | Make the instructions firmer: "never guess" |
+| The wrong tool, or odd arguments | A vague tool description | Say when to use it, with an example argument |
+| The same call again and again | The result didn't help, and the model doesn't know what to do next | Make the result say what to try instead |
+| A `stopped: hit the limit` status on a normal task | The limit is too low, or the task is too big for one run | Check how many steps similar tasks need |
+
+## What interviewers look for
+
+- **The model asks, your code decides.** Arguments are checked in code, and nothing like `eval` runs on them.
+- **Errors become results.** The model gets a short, clear message and can recover. The program never crashes on a bad tool call.
+- **Limits in code:** max steps, a token budget, and a repeated-call check. A prompt saying "don't loop" isn't a limit.
+- **The protocol details:** the model's whole `output` goes back into the history, every `call_id` gets exactly one output, and `instructions` is sent on every call.
+- **Small results**, because every later call pays for them again.
+- **Tests and logs:** a way to know it works, and a way to see why it didn't.
+
+## Likely follow-ups
+
+- **"Add a tool that changes something."** For example `submit_expense_claim`. Pause the loop, show the person the exact arguments, and run it only after they approve. Make it **idempotent**, so a retry doesn't submit the claim twice. See [Safe and Reliable Agents](../agents/agent-safety.mdx).
+- **"Use real documents."** Swap the keyword search for embeddings and a vector search, as built in [Chat with Your Docs](./chat-with-your-docs.mdx).
+- **"Make the independent calls faster."** Run the calls from one reply at the same time, with `Promise.all` or `asyncio.gather`, as in [Several tool calls at once](../agents/tool-calling.mdx#several-tool-calls-at-once).
+- **"Let it hold a conversation."** Keep `input` between questions, or use `previous_response_id`, as in [Letting the server keep the conversation](../llm-apis/conversations.mdx#letting-the-server-keep-the-conversation).
+- **"Share the tools with other apps."** Move them into an MCP server: [Build an MCP Server](./mcp-server.mdx).
+- **"Is an agent even needed here?"** For a fixed sequence, like "always search, then answer", a [workflow](../agents/workflows-vs-agents.mdx) is cheaper and more predictable. The agent earns its cost when the steps depend on the question.
+
+## In the interview
+
+This project gives you a concrete answer to "Design an AI agent that calls external APIs" ([Common Interview Questions #8](../../ai-interviews/common-questions.mdx#q8)) and to its usual follow-ups: [What is the agent execution loop?](../../ai-interviews/questions/agents.mdx#what-is-the-agent-execution-loop), [How do you prevent infinite loops?](../../ai-interviews/questions/agents.mdx#how-do-you-prevent-infinite-loops) and [How do you handle failed tool calls?](../../ai-interviews/questions/agents.mdx#how-do-you-handle-failed-tool-calls). If you build it, or something like it, talk about it the way [Talking About Your AI Projects](../../ai-interviews/your-projects.mdx) suggests: the choices you made, and how you tested them.
+
+<Callout title="Remember this" type="success">
+  - Each tool fixes a model weakness: **search** for facts it doesn't have, **calculate** for exact maths, **date** for "today".
+  - **Never `eval()` a model's arguments.** Parse them yourself, so only the allowed operations can ever run.
+  - Descriptions say **what, when and what comes back**. Use `strict: true`, and still **check arguments in code**.
+  - `runTool` **never throws**: unknown tools, bad JSON, wrong arguments and tool errors all become short `Error:` results.
+  - The loop stops on an **answer**, **max steps**, a **token budget** or a **repeated call**, and always says why.
+  - Send back the model's **whole output**, one result per **`call_id`**, and the **instructions on every call**.
+  - **Log every step**, add up the **tokens**, and keep a small set of **test tasks** that you run after every change.
+</Callout>

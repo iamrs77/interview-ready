@@ -2,10 +2,518 @@
 title: "Structured Output"
 description: "Getting JSON you can trust out of a model."
 icon: Braces
-planned: true
 ---
 
-- Asking for JSON
-- Schemas and strict modes
-- Validating with Zod and Pydantic
-- What to do when the output is wrong
+A person reads a model's answer. Code can't. When your app needs to **do** something with the answer, like save a support ticket, fill in a form or call a function, it needs data in a fixed shape, usually **JSON**. Getting reliable JSON out of a model that was built to write free text takes three things: asking the right way, letting the API enforce a shape, and checking the result in your own code. This lesson covers all three, from the weakest method to the strongest.
+
+## The goal: a ticket your code can use
+
+Throughout this lesson, the job is the same. A customer writes:
+
+```text
+Hi, I was charged twice for order A-1042. Please fix this today!
+```
+
+and the app needs a support ticket like this:
+
+```json
+{
+  "title": "Customer charged twice for order A-1042",
+  "priority": "high",
+  "order_id": "A-1042"
+}
+```
+
+The code that saves this ticket expects exactly three fields: `title`, a piece of text; `priority`, one of `low`, `medium` or `high`; and `order_id`, either an ID like `A-1042` or `null`. Anything else breaks it.
+
+There are three levels of control, and each one fixes more problems than the one before:
+
+| Level | How | Guarantees valid JSON? | Guarantees your fields and types? |
+| --- | --- | --- | --- |
+| 1. Ask in the prompt | Describe the JSON in the instructions | No | No |
+| 2. JSON mode | An API setting | Yes | No |
+| 3. Structured outputs | Give the API a schema, in strict mode | Yes | Yes |
+
+## Level 1: ask for JSON in the prompt
+
+The simplest way is to ask: "Reply with only JSON, with the fields title, priority and order_id." Good models get it right most of the time. But "most of the time" means some replies, out of thousands, look like this:
+
+| What came back | What breaks |
+| --- | --- |
+| `Sure! Here is the ticket: {"title": ...}` | Extra text before the JSON, so parsing fails |
+| ```` ```json {"title": ...} ``` ```` | The JSON is wrapped in a Markdown code fence |
+| `{"title": "Charged twice", "priority": "urgent"}` | `urgent` isn't an allowed value, and `order_id` is missing |
+| `{"title": "Charged twice", "priority": "high",` | The answer was cut off halfway |
+
+Each of these crashes the code that saves the ticket. You could patch each one, by stripping fences or searching for the first `{`, but you would be chasing new failures forever. Use the API settings instead.
+
+## Level 2: JSON mode
+
+**JSON mode** is an API setting that makes the model's reply always **parse as valid JSON**. In the Responses API, you set it in the `text.format` option:
+
+```json
+{ "text": { "format": { "type": "json_object" } } }
+```
+
+The model can no longer add chatty text or a code fence. But JSON mode only promises that the reply is **some** JSON. It doesn't know your fields. `{"title": "Charged twice", "priority": "urgent"}` is perfectly valid JSON, and still wrong for your app. You still have to describe the fields in the prompt, and still have to check them in code.
+
+JSON mode is the fallback for when a schema isn't possible. Most of the time, go one level higher.
+
+## Level 3: structured outputs with a schema
+
+With **structured outputs**, you give the API a **JSON Schema**: a description, written in JSON, of exactly what the reply must look like. Here's the schema for our ticket:
+
+```json
+{
+  "type": "object",
+  "properties": {
+    "title": { "type": "string" },
+    "priority": { "type": "string", "enum": ["low", "medium", "high"] },
+    "order_id": { "type": ["string", "null"] }
+  },
+  "required": ["title", "priority", "order_id"],
+  "additionalProperties": false
+}
+```
+
+Read it as: "an object with three fields; `title` is text; `priority` is one of three words; `order_id` is text or `null`; all three must be present; no other fields allowed."
+
+In **strict mode**, the provider forces the model to follow it. It does this while the model writes. At every step, it only lets the model pick tokens that keep the reply valid against the schema. So the model **can't** write `"urgent"`, because after `"priority": "`, only tokens that start `low`, `medium` or `high` are allowed. This is called **constrained decoding**.
+
+Here's the full call. It needs the setup from [Your First API Call](./first-api-call.mdx): the `openai` package, your `OPENAI_API_KEY`, and the model name in `OPENAI_MODEL`.
+
+```js tab="JavaScript" tab-group="lang" noRun
+import OpenAI from "openai";
+
+const client = new OpenAI(); // reads OPENAI_API_KEY, and OPENAI_BASE_URL if it's set
+
+const response = await client.responses.create({
+    model: process.env.OPENAI_MODEL,
+    instructions: "Turn the customer's message into a support ticket.",
+    input: "Hi, I was charged twice for order A-1042. Please fix this today!",
+    text: {
+        format: {
+            type: "json_schema",
+            name: "ticket",
+            strict: true,
+            schema: {
+                type: "object",
+                properties: {
+                    title: { type: "string" },
+                    priority: { type: "string", enum: ["low", "medium", "high"] },
+                    order_id: { type: ["string", "null"] },
+                },
+                required: ["title", "priority", "order_id"],
+                additionalProperties: false,
+            },
+        },
+    },
+});
+
+const ticket = JSON.parse(response.output_text);
+console.log(ticket);
+// Example output (yours will differ):
+// {
+//   title: 'Customer charged twice for order A-1042',
+//   priority: 'high',
+//   order_id: 'A-1042'
+// }
+```
+
+```python tab="Python" tab-group="lang"
+import json
+import os
+
+from openai import OpenAI
+
+client = OpenAI()  # reads OPENAI_API_KEY, and OPENAI_BASE_URL if it's set
+
+response = client.responses.create(
+    model=os.environ["OPENAI_MODEL"],
+    instructions="Turn the customer's message into a support ticket.",
+    input="Hi, I was charged twice for order A-1042. Please fix this today!",
+    text={
+        "format": {
+            "type": "json_schema",
+            "name": "ticket",
+            "strict": True,
+            "schema": {
+                "type": "object",
+                "properties": {
+                    "title": {"type": "string"},
+                    "priority": {"type": "string", "enum": ["low", "medium", "high"]},
+                    "order_id": {"type": ["string", "null"]},
+                },
+                "required": ["title", "priority", "order_id"],
+                "additionalProperties": False,
+            },
+        }
+    },
+)
+
+ticket = json.loads(response.output_text)
+print(ticket)
+# Example output (yours will differ):
+# {'title': 'Customer charged twice for order A-1042', 'priority': 'high', 'order_id': 'A-1042'}
+```
+
+### The rules of strict mode
+
+Strict mode supports most of JSON Schema, but not all of it, and it adds two rules you'll hit straight away:
+
+- **Every field must be listed in `required`.** For a field that may be missing, allow `null` instead: `"type": ["string", "null"]`. The model then writes `"order_id": null` when there's no order.
+- **`additionalProperties` must be `false`.** The model can't invent extra fields.
+
+If your schema breaks a rule, the API rejects the request with an error that says which part. You find out the first time you call it, not in production.
+
+## Let the SDK build the schema: Zod and Pydantic
+
+Writing JSON Schema by hand is tiring, and it can drift away from the types your code actually uses. Both SDKs can build the schema from a type you already have, and parse the reply back into it:
+
+- In JavaScript, you describe the shape with **Zod**, a validation library, and pass it through the SDK's `zodTextFormat` helper.
+- In Python, you describe it with a **Pydantic** model, and pass the class as `text_format`.
+
+Then you call `responses.parse` instead of `responses.create`, and the parsed object is waiting in `output_parsed`:
+
+```js tab="JavaScript" tab-group="lang" noRun
+import OpenAI from "openai";
+import { zodTextFormat } from "openai/helpers/zod";
+import { z } from "zod"; // npm install openai zod
+
+const Ticket = z.object({
+    title: z.string(),
+    priority: z.enum(["low", "medium", "high"]),
+    order_id: z.string().nullable(), // "may be missing" is written as "may be null"
+});
+
+const client = new OpenAI();
+
+const response = await client.responses.parse({
+    model: process.env.OPENAI_MODEL,
+    instructions: "Turn the customer's message into a support ticket.",
+    input: "Hi, I was charged twice for order A-1042. Please fix this today!",
+    text: { format: zodTextFormat(Ticket, "ticket") },
+});
+
+const ticket = response.output_parsed; // already parsed and checked against Ticket
+console.log(ticket.priority, ticket.order_id);
+// Example output (yours will differ):
+// high A-1042
+```
+
+```python tab="Python" tab-group="lang"
+import os
+from typing import Literal
+
+from openai import OpenAI
+from pydantic import BaseModel  # pip install openai pydantic
+
+
+class Ticket(BaseModel):
+    title: str
+    priority: Literal["low", "medium", "high"]
+    order_id: str | None  # "may be missing" is written as "may be None"
+
+
+client = OpenAI()
+
+response = client.responses.parse(
+    model=os.environ["OPENAI_MODEL"],
+    instructions="Turn the customer's message into a support ticket.",
+    input="Hi, I was charged twice for order A-1042. Please fix this today!",
+    text_format=Ticket,
+)
+
+ticket = response.output_parsed  # a Ticket object, already checked
+print(ticket.priority, ticket.order_id)
+# Example output (yours will differ):
+# high A-1042
+```
+
+This is the version to use in real code. The type is defined **once**: it builds the schema sent to the API, and it checks and types the reply that comes back.
+
+## What can still go wrong
+
+Strict mode guarantees the **shape** of a **finished** answer. Three things are still your job:
+
+| Problem | What you see | What to do |
+| --- | --- | --- |
+| **The model refused** | Instead of JSON, the output holds a `refusal` item with a short explanation | Check for it, and handle it like any "can't do that" case |
+| **The answer was cut off** | `response.status` is `"incomplete"`, and `incomplete_details.reason` says why, for example `max_output_tokens` | The JSON is unfinished. Raise the limit, or ask for less |
+| **The shape is right, but the values are wrong** | `"order_id": "A-9999"`, an order that doesn't exist | Check the values that matter in your own code |
+
+Check the first two before you parse:
+
+```js tab="JavaScript" tab-group="lang" noRun
+// 1. Was the answer cut off?
+if (response.status === "incomplete") {
+    console.log("Cut off:", response.incomplete_details.reason);
+}
+
+// 2. Did the model refuse?
+const refusal = response.output
+    .flatMap((item) => item.content ?? [])
+    .find((part) => part.type === "refusal");
+if (refusal) {
+    console.log("Refused:", refusal.refusal);
+}
+// Example output, for an answer that hit the token limit:
+// Cut off: max_output_tokens
+```
+
+```python tab="Python" tab-group="lang"
+# 1. Was the answer cut off?
+if response.status == "incomplete":
+    print("Cut off:", response.incomplete_details.reason)
+
+# 2. Did the model refuse?
+for item in response.output:
+    for part in getattr(item, "content", None) or []:
+        if part.type == "refusal":
+            print("Refused:", part.refusal)
+# Example output, for an answer that hit the token limit:
+# Cut off: max_output_tokens
+```
+
+With `responses.parse`, the SDKs differ on a cut-off answer. The JavaScript SDK returns the response with `output_parsed` set to `null`, so the check above works. The Python SDK tries to parse the half-written JSON straight away and raises `pydantic.ValidationError`, so wrap the call in `try`. [A Structured Data Extractor](../build-it/data-extractor.mdx) handles both.
+
+## Validate the values that matter
+
+A schema checks **types**. It can't check **facts** or your business rules: that the order ID matches your format, that the order exists, that a date isn't in the past, that a refund isn't bigger than the payment. Those checks belong in your code, every time.
+
+Here is a validator with no libraries at all, so you can run it right here. It returns a list of problems, and an empty list means the reply is good. It checks five replies, each like one you'll meet in real life:
+
+```js tab="JavaScript" tab-group="lang"
+const FIELDS = ["title", "priority", "order_id"];
+const PRIORITIES = ["low", "medium", "high"];
+
+// Returns a list of problems. An empty list means the reply is good.
+function validateTicket(reply) {
+    let ticket;
+    try {
+        ticket = JSON.parse(reply);
+    } catch {
+        return ["the reply is not valid JSON"];
+    }
+    if (typeof ticket !== "object" || ticket === null || Array.isArray(ticket)) {
+        return ["the reply must be a JSON object"];
+    }
+    const missing = FIELDS.filter((field) => !(field in ticket));
+    if (missing.length > 0) {
+        return [`missing fields: ${missing.join(", ")}`];
+    }
+
+    const problems = [];
+    if (typeof ticket.title !== "string" || ticket.title.trim() === "") {
+        problems.push("title must be a non-empty string");
+    }
+    if (!PRIORITIES.includes(ticket.priority)) {
+        problems.push(`priority must be one of ${PRIORITIES.join(", ")}, not ${JSON.stringify(ticket.priority)}`);
+    }
+    // A business rule no schema knows about: our order IDs look like "A-1042".
+    if (ticket.order_id !== null && !/^A-\d+$/.test(String(ticket.order_id))) {
+        problems.push(`order_id must look like A-1042 or be null, not ${JSON.stringify(ticket.order_id)}`);
+    }
+    return problems;
+}
+
+const replies = [
+    '{"title": "Login page is down", "priority": "high", "order_id": null}',
+    '{"title": "Refund not received", "priority": "urgent", "order_id": "A-1042"}',
+    'Sure! Here is your ticket: {"title": "Charged twice"}',
+    '{"title": "Charged twice", "priority": "high"}',
+    '{"title": "", "priority": "low", "order_id": "1042"}',
+];
+
+for (const reply of replies) {
+    const problems = validateTicket(reply);
+    console.log(problems.length === 0 ? "OK" : "Invalid: " + problems.join("; "));
+}
+// OK
+// Invalid: priority must be one of low, medium, high, not "urgent"
+// Invalid: the reply is not valid JSON
+// Invalid: missing fields: order_id
+// Invalid: title must be a non-empty string; order_id must look like A-1042 or be null, not "1042"
+```
+
+```python tab="Python" tab-group="lang"
+import json
+import re
+
+FIELDS = ["title", "priority", "order_id"]
+PRIORITIES = ["low", "medium", "high"]
+
+
+# Returns a list of problems. An empty list means the reply is good.
+def validate_ticket(reply):
+    try:
+        ticket = json.loads(reply)
+    except json.JSONDecodeError:
+        return ["the reply is not valid JSON"]
+    if not isinstance(ticket, dict):
+        return ["the reply must be a JSON object"]
+    missing = [field for field in FIELDS if field not in ticket]
+    if missing:
+        return [f"missing fields: {', '.join(missing)}"]
+
+    problems = []
+    if not isinstance(ticket["title"], str) or ticket["title"].strip() == "":
+        problems.append("title must be a non-empty string")
+    if ticket["priority"] not in PRIORITIES:
+        problems.append(f"priority must be one of {', '.join(PRIORITIES)}, not {json.dumps(ticket['priority'])}")
+    # A business rule no schema knows about: our order IDs look like "A-1042".
+    order_id = ticket["order_id"]
+    if order_id is not None and not re.fullmatch(r"A-\d+", str(order_id)):
+        problems.append(f"order_id must look like A-1042 or be null, not {json.dumps(order_id)}")
+    return problems
+
+
+replies = [
+    '{"title": "Login page is down", "priority": "high", "order_id": null}',
+    '{"title": "Refund not received", "priority": "urgent", "order_id": "A-1042"}',
+    'Sure! Here is your ticket: {"title": "Charged twice"}',
+    '{"title": "Charged twice", "priority": "high"}',
+    '{"title": "", "priority": "low", "order_id": "1042"}',
+]
+
+for reply in replies:
+    problems = validate_ticket(reply)
+    print("OK" if not problems else "Invalid: " + "; ".join(problems))
+# OK
+# Invalid: priority must be one of low, medium, high, not "urgent"
+# Invalid: the reply is not valid JSON
+# Invalid: missing fields: order_id
+# Invalid: title must be a non-empty string; order_id must look like A-1042 or be null, not "1042"
+```
+
+With strict structured outputs, the first four kinds of failure can't happen anymore. The last check, the order ID format, still can. That's why the value checks stay even when the API enforces the schema. In real code, use Zod's `safeParse` or Pydantic's validation, and add your business rules to the same type.
+
+## When it's wrong: retry with the error
+
+When a reply fails your checks, don't just ask again with the same request: you'll often get the same mistake. Send the model **its own reply and exactly what was wrong with it**. Models are good at fixing a specific, named error.
+
+```mermaid
+flowchart LR
+  Ask["Call the model"]:::service --> Check{"Valid?"}
+  Check -->|"yes"| Use["Use the data"]:::client
+  Check -->|"no, attempts left"| Fix["Add its reply + the problems<br/>to the conversation"]:::service --> Ask
+  Check -->|"no, out of attempts"| Fallback["Give up safely:<br/>a person, a default, an error"]:::external
+```
+
+This loop uses JSON mode and the `validateTicket` function from above, so it shows the idea at any level:
+
+```js tab="JavaScript" tab-group="lang" noRun
+import OpenAI from "openai";
+
+const client = new OpenAI();
+
+async function getTicket(message, maxAttempts = 3) {
+    const input = [{ role: "user", content: message }];
+
+    for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+        const response = await client.responses.create({
+            model: process.env.OPENAI_MODEL,
+            instructions:
+                'Turn the message into a support ticket. Reply with only JSON: ' +
+                '{"title": string, "priority": "low" | "medium" | "high", "order_id": "A-1234" or null}',
+            input,
+            text: { format: { type: "json_object" } }, // JSON mode: always valid JSON
+        });
+
+        const problems = validateTicket(response.output_text);
+        if (problems.length === 0) {
+            return JSON.parse(response.output_text);
+        }
+        console.log(`Attempt ${attempt} was invalid: ${problems.join("; ")}`);
+
+        // Show the model its own reply, and exactly what was wrong with it.
+        input.push({ role: "assistant", content: response.output_text });
+        input.push({ role: "user", content: `That JSON is invalid: ${problems.join("; ")}. Reply again with the corrected JSON only.` });
+    }
+    throw new Error(`No valid ticket after ${maxAttempts} attempts`);
+}
+
+const ticket = await getTicket("Hi, I was charged twice for order A-1042. Please fix this today!");
+console.log(ticket);
+// Example output (yours will differ):
+// Attempt 1 was invalid: priority must be one of low, medium, high, not "urgent"
+// {
+//   title: 'Customer charged twice for order A-1042',
+//   priority: 'high',
+//   order_id: 'A-1042'
+// }
+```
+
+```python tab="Python" tab-group="lang"
+import json
+import os
+
+from openai import OpenAI
+
+client = OpenAI()
+
+
+def get_ticket(message, max_attempts=3):
+    input_items = [{"role": "user", "content": message}]
+
+    for attempt in range(1, max_attempts + 1):
+        response = client.responses.create(
+            model=os.environ["OPENAI_MODEL"],
+            instructions=(
+                "Turn the message into a support ticket. Reply with only JSON: "
+                '{"title": string, "priority": "low" | "medium" | "high", "order_id": "A-1234" or null}'
+            ),
+            input=input_items,
+            text={"format": {"type": "json_object"}},  # JSON mode: always valid JSON
+        )
+
+        problems = validate_ticket(response.output_text)
+        if not problems:
+            return json.loads(response.output_text)
+        print(f"Attempt {attempt} was invalid: {'; '.join(problems)}")
+
+        # Show the model its own reply, and exactly what was wrong with it.
+        input_items.append({"role": "assistant", "content": response.output_text})
+        input_items.append({"role": "user", "content": f"That JSON is invalid: {'; '.join(problems)}. Reply again with the corrected JSON only."})
+
+    raise RuntimeError(f"No valid ticket after {max_attempts} attempts")
+
+
+ticket = get_ticket("Hi, I was charged twice for order A-1042. Please fix this today!")
+print(ticket)
+# Example output (yours will differ):
+# Attempt 1 was invalid: priority must be one of low, medium, high, not "urgent"
+# {'title': 'Customer charged twice for order A-1042', 'priority': 'high', 'order_id': 'A-1042'}
+```
+
+Three rules for the loop:
+
+- **Keep it short.** Two or three attempts. If it still fails, something bigger is wrong: an unclear prompt, or a task the model can't do.
+- **Always have a way out.** After the last attempt, send the case to a person, use a safe default, or show an error. Never loop forever.
+- **Count the retries.** Every retry costs tokens and time. If one prompt needs retries often, fix the prompt or the schema instead. Your [evals](../evals/why-evals.mdx) will show it.
+
+## Other providers
+
+The ideas are the same everywhere. Only the setting names change:
+
+| Provider | How you ask for schema-shaped JSON |
+| --- | --- |
+| **OpenAI, older Chat Completions API** | A `response_format` setting with a JSON schema, instead of `text.format` |
+| **Anthropic** | Schema-enforced structured outputs are supported. Older code often used a tool with an input schema to get the same effect |
+| **Google Gemini** | Set the response type to `application/json` and pass a JSON schema. Without the schema, it's only JSON mode |
+| **Ollama (local models)** | Its own API takes a JSON schema in a `format` setting. Its OpenAI-compatible endpoints take the OpenAI-style settings |
+
+Whichever you use, the last step never changes: **validate in your own code**.
+
+## In the interview
+
+"How do you get reliable JSON out of a model?" is a common question. The crisp answer, with the three levels and why you still validate, is in [Prompt Engineering](../../ai-interviews/questions/prompting.mdx#how-do-you-get-structured-output-and-json-responses).
+
+<Callout title="Remember this" type="success">
+  - Three levels: **ask in the prompt** (usually works), **JSON mode** (always valid JSON, any shape), **structured outputs** (a schema the model can't break, in strict mode).
+  - Strict mode works by **constrained decoding**: the model can only pick tokens that keep the reply valid. Every field is `required`; "optional" means "may be `null`".
+  - Define the type **once** with **Zod** or **Pydantic**, and use `responses.parse` to send the schema and get the parsed object back.
+  - Still check for a **refusal** and a **cut-off** answer (`status: "incomplete"`) before parsing.
+  - A schema checks **types**, not **facts**. Validate the values that matter in code.
+  - On a bad reply, **retry with the error message**, two or three times, then fall back safely.
+</Callout>

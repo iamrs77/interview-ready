@@ -2,9 +2,493 @@
 title: "Citations and Grounding"
 description: "Make answers point to their sources, and say \"I don't know\"."
 icon: Quote
-planned: true
 ---
 
-- Asking for citations
-- Checking the answer is in the sources
-- Letting the model say "I don't know"
+[Better retrieval](./better-retrieval.mdx) puts the right chunks in front of the model. This lesson is about the other half: making the answer **use** them. An answer is **grounded** when every claim in it is supported by the sources you gave the model. A **citation** is a pointer from a claim to the source that supports it. Together they turn "trust me" into "check for yourself": users can click through to the source, and your code can check the citations before anyone sees the answer. And when the sources don't cover the question, a grounded app says so, instead of letting the model improvise.
+
+## Number the sources
+
+The simplest way to get citations is to give every source a short **ID** in the prompt, and ask the model to write those IDs after each sentence:
+
+```text
+Answer the question using only the sources below.
+After each sentence, cite the sources that support it, like [1] or [1][3].
+Only cite a source if it really says what the sentence says.
+If the sources don't contain the answer, reply exactly:
+"I couldn't find this in the documents."
+
+<sources>
+<source id="1" title="Refund policy" updated="2026-03-01">
+Refunds are accepted within 30 days of delivery. Refunds go back to the original payment method.
+</source>
+<source id="2" title="Gift cards FAQ" updated="2025-11-12">
+Gift cards cannot be refunded.
+</source>
+</sources>
+
+Question: Can I get my money back for a gift card I bought last week?
+```
+
+A good answer:
+
+```text
+No. Gift cards can't be refunded [2].
+```
+
+Why short numbers, and not titles or links?
+
+- **They're easy for the model to write** and easy for your code to find with a simple pattern like `\[(\d+)\]`.
+- **Your code turns them into links.** The number `2` maps to the title, URL and date you already have. Never ask the model to write URLs: it can mistype them, or make up ones that look right.
+- **The extra details help the model choose.** Titles and dates in the source tags let it prefer the newest policy when two sources disagree.
+
+As with any long prompt, put the sources **before** the question. See [Managing long prompts](../prompting/good-prompts.mdx#managing-long-prompts).
+
+## Structured citations: claims, sources and quotes
+
+`[2]` after a sentence is fine to display, but it's hard to **check**. Which part of the sentence does it cover? Does source 2 really say that? You'd have to guess.
+
+A better format is **structured output**: ask the model for a list of **claims**, each with the source it relies on and a **quote**, the exact words copied from that source:
+
+```json
+{
+  "found": true,
+  "claims": [
+    {
+      "text": "Gift cards can't be refunded.",
+      "source_id": 2,
+      "quote": "Gift cards cannot be refunded."
+    }
+  ]
+}
+```
+
+- **`text`** is one short sentence of the answer, the part the user reads.
+- **`source_id`** says which source supports it.
+- **`quote`** is the evidence, copied word for word. This is what makes checking possible: your code can look for those exact words in the source.
+- **`found`** is the model's way to say "the sources don't answer this", without writing a sentence your code has to recognize.
+
+Asking for quotes also helps the model itself. Copying the supporting words before writing a claim keeps it reading the sources instead of remembering.
+
+With [structured outputs](../llm-apis/structured-output.mdx), the API guarantees the reply has this shape. Define it once with Zod or Pydantic:
+
+```js tab="JavaScript" tab-group="lang" noRun
+import OpenAI from "openai";
+import { zodTextFormat } from "openai/helpers/zod";
+import { z } from "zod"; // npm install openai zod
+
+// One claim = one sentence of the answer, the source that supports it,
+// and the exact words copied from that source.
+const Claim = z.object({
+    text: z.string(),
+    source_id: z.number(),
+    quote: z.string(),
+});
+const Answer = z.object({
+    found: z.boolean(), // false = the sources don't answer the question
+    claims: z.array(Claim),
+});
+
+const sources = [
+    "[1] Refund policy: Refunds are accepted within 30 days of delivery.",
+    "[2] Gift cards FAQ: Gift cards cannot be refunded.",
+];
+
+const client = new OpenAI();
+
+const response = await client.responses.parse({
+    model: process.env.OPENAI_MODEL,
+    instructions: [
+        "Answer the question using only the sources.",
+        "Split the answer into short claims. For each claim, give the id of the source",
+        "that supports it, and copy the exact words from that source as the quote.",
+        "If the sources don't answer the question, set found to false and return no claims.",
+    ].join("\n"),
+    input: `<sources>\n${sources.join("\n")}\n</sources>\n\nQuestion: Can I get a refund on a gift card?`,
+    text: { format: zodTextFormat(Answer, "answer") },
+});
+
+const answer = response.output_parsed;
+console.log("found:", answer.found);
+for (const claim of answer.claims) {
+    console.log(`[${claim.source_id}] ${claim.text}  ("${claim.quote}")`);
+}
+// Example output (yours will differ):
+// found: true
+// [2] Gift cards can't be refunded.  ("Gift cards cannot be refunded.")
+```
+
+```python tab="Python" tab-group="lang"
+import os
+
+from openai import OpenAI
+from pydantic import BaseModel  # pip install openai pydantic
+
+
+# One claim = one sentence of the answer, the source that supports it,
+# and the exact words copied from that source.
+class Claim(BaseModel):
+    text: str
+    source_id: int
+    quote: str
+
+
+class Answer(BaseModel):
+    found: bool  # False = the sources don't answer the question
+    claims: list[Claim]
+
+
+sources = [
+    "[1] Refund policy: Refunds are accepted within 30 days of delivery.",
+    "[2] Gift cards FAQ: Gift cards cannot be refunded.",
+]
+
+client = OpenAI()
+
+response = client.responses.parse(
+    model=os.environ["OPENAI_MODEL"],
+    instructions="\n".join([
+        "Answer the question using only the sources.",
+        "Split the answer into short claims. For each claim, give the id of the source",
+        "that supports it, and copy the exact words from that source as the quote.",
+        "If the sources don't answer the question, set found to false and return no claims.",
+    ]),
+    input="<sources>\n" + "\n".join(sources) + "\n</sources>\n\nQuestion: Can I get a refund on a gift card?",
+    text_format=Answer,
+)
+
+answer = response.output_parsed
+print("found:", answer.found)
+for claim in answer.claims:
+    print(f'[{claim.source_id}] {claim.text}  ("{claim.quote}")')
+# Example output (yours will differ):
+# found: True
+# [2] Gift cards can't be refunded.  ("Gift cards cannot be refunded.")
+```
+
+To show the answer, join the claims' `text` values and put each `source_id` after its sentence as `[2]`. One trade-off: the parsed object only exists once the whole reply has arrived, so you can't stream it word by word as easily as plain text. Many apps accept that for answers that must be checked. See [Streaming Responses](../llm-apis/streaming.mdx).
+
+Remember what structured outputs guarantee: the **shape**, not the **truth**. `source_id` will be a number, but it can be the wrong number. `quote` will be a string, but the model may have paraphrased it, or made it up. That's the next step.
+
+## Check the citations in code
+
+Here is what can go wrong with a citation, even in a well-formed reply:
+
+- **The source doesn't exist.** The model cites `[4]` when you only sent three sources.
+- **Wrong source.** The quote is real, but it's from source 3, and the claim cites source 2.
+- **The quote isn't in the source.** The model paraphrased it, or invented supporting words that sound right.
+- **The claim says more than its quote.** The quote is real, but the claim changes a number: "3 to 5 days" becomes "2 days".
+
+All four can be caught with plain code, no model needed. The [hallucinations lesson](../how-llms-work/hallucinations.mdx#a-tiny-citation-checker) built a checker that compares a sentence's words with its source. Structured quotes let you go further: check the exact evidence.
+
+```js tab="JavaScript" tab-group="lang"
+// The sources sent to the model, by id.
+const sources = {
+    1: "Refunds are accepted within 30 days of delivery. Refunds go back to the original payment method.",
+    2: "Standard shipping takes 3 to 5 business days. Express shipping takes 1 business day.",
+    3: "Gift cards cannot be refunded.",
+};
+
+// The model's structured answer: each claim with the source it cites and a quote from it.
+const reply = {
+    found: true,
+    claims: [
+        { text: "You can get a refund within 30 days of delivery.", source_id: 1,
+          quote: "Refunds are accepted within 30 days of delivery." },
+        { text: "Express shipping takes 1 business day.", source_id: 2,
+          quote: "Express shipping takes 1 business day" },
+        { text: "Refunds arrive in 5 to 7 days.", source_id: 1,
+          quote: "Refunds take 5 to 7 days." },
+        { text: "Gift cards can't be refunded.", source_id: 2,
+          quote: "Gift cards cannot be refunded." },
+        { text: "Store credit never expires.", source_id: 4,
+          quote: "Store credit never expires." },
+        { text: "Standard shipping takes 2 days.", source_id: 2,
+          quote: "Standard shipping takes 3 to 5 business days." },
+    ],
+};
+
+// Lowercase, and turn punctuation into spaces, so "days." and "days" match.
+const normalize = (text) => text.toLowerCase().replace(/[^a-z0-9]+/g, " ").trim();
+
+function checkClaim(claim) {
+    if (!(claim.source_id in sources)) {
+        return ["FLAG", `source ${claim.source_id} doesn't exist`];
+    }
+    const quote = normalize(claim.quote);
+    if (!normalize(sources[claim.source_id]).includes(quote)) {
+        // Maybe the quote is real, but the model cited the wrong source.
+        const realId = Object.keys(sources).find((id) => normalize(sources[id]).includes(quote));
+        return realId
+            ? ["FIX", `quote is in source ${realId}, not ${claim.source_id}`]
+            : ["FLAG", `quote not found in source ${claim.source_id}`];
+    }
+    // Every number in the claim must appear in its quote.
+    const quoteWords = quote.split(" ");
+    const missing = (claim.text.match(/\d+/g) ?? []).filter((n) => !quoteWords.includes(n));
+    if (missing.length > 0) {
+        return ["FLAG", `number ${missing.join(", ")} isn't in the quote`];
+    }
+    return ["OK", ""];
+}
+
+let passed = 0;
+for (const claim of reply.claims) {
+    const [status, why] = checkClaim(claim);
+    if (status === "OK") passed++;
+    console.log(`${status.padEnd(5)}[${claim.source_id}] ${claim.text}${why ? " -> " + why : ""}`);
+}
+console.log(`${passed} of ${reply.claims.length} claims pass.`);
+// OK   [1] You can get a refund within 30 days of delivery.
+// OK   [2] Express shipping takes 1 business day.
+// FLAG [1] Refunds arrive in 5 to 7 days. -> quote not found in source 1
+// FIX  [2] Gift cards can't be refunded. -> quote is in source 3, not 2
+// FLAG [4] Store credit never expires. -> source 4 doesn't exist
+// FLAG [2] Standard shipping takes 2 days. -> number 2 isn't in the quote
+// 2 of 6 claims pass.
+```
+
+```python tab="Python" tab-group="lang"
+import re
+
+# The sources sent to the model, by id.
+sources = {
+    1: "Refunds are accepted within 30 days of delivery. Refunds go back to the original payment method.",
+    2: "Standard shipping takes 3 to 5 business days. Express shipping takes 1 business day.",
+    3: "Gift cards cannot be refunded.",
+}
+
+# The model's structured answer: each claim with the source it cites and a quote from it.
+reply = {
+    "found": True,
+    "claims": [
+        {"text": "You can get a refund within 30 days of delivery.", "source_id": 1,
+         "quote": "Refunds are accepted within 30 days of delivery."},
+        {"text": "Express shipping takes 1 business day.", "source_id": 2,
+         "quote": "Express shipping takes 1 business day"},
+        {"text": "Refunds arrive in 5 to 7 days.", "source_id": 1,
+         "quote": "Refunds take 5 to 7 days."},
+        {"text": "Gift cards can't be refunded.", "source_id": 2,
+         "quote": "Gift cards cannot be refunded."},
+        {"text": "Store credit never expires.", "source_id": 4,
+         "quote": "Store credit never expires."},
+        {"text": "Standard shipping takes 2 days.", "source_id": 2,
+         "quote": "Standard shipping takes 3 to 5 business days."},
+    ],
+}
+
+
+# Lowercase, and turn punctuation into spaces, so "days." and "days" match.
+def normalize(text):
+    return re.sub(r"[^a-z0-9]+", " ", text.lower()).strip()
+
+
+def check_claim(claim):
+    if claim["source_id"] not in sources:
+        return "FLAG", f"source {claim['source_id']} doesn't exist"
+    quote = normalize(claim["quote"])
+    if quote not in normalize(sources[claim["source_id"]]):
+        # Maybe the quote is real, but the model cited the wrong source.
+        real_id = next((sid for sid, text in sources.items() if quote in normalize(text)), None)
+        if real_id is not None:
+            return "FIX", f"quote is in source {real_id}, not {claim['source_id']}"
+        return "FLAG", f"quote not found in source {claim['source_id']}"
+    # Every number in the claim must appear in its quote.
+    quote_words = quote.split(" ")
+    missing = [n for n in re.findall(r"\d+", claim["text"]) if n not in quote_words]
+    if missing:
+        return "FLAG", f"number {', '.join(missing)} isn't in the quote"
+    return "OK", ""
+
+
+passed = 0
+for claim in reply["claims"]:
+    status, why = check_claim(claim)
+    if status == "OK":
+        passed += 1
+    print(f"{status:<5}[{claim['source_id']}] {claim['text']}{' -> ' + why if why else ''}")
+print(f"{passed} of {len(reply['claims'])} claims pass.")
+# OK   [1] You can get a refund within 30 days of delivery.
+# OK   [2] Express shipping takes 1 business day.
+# FLAG [1] Refunds arrive in 5 to 7 days. -> quote not found in source 1
+# FIX  [2] Gift cards can't be refunded. -> quote is in source 3, not 2
+# FLAG [4] Store credit never expires. -> source 4 doesn't exist
+# FLAG [2] Standard shipping takes 2 days. -> number 2 isn't in the quote
+# 2 of 6 claims pass.
+```
+
+Each line shows one kind of failure:
+
+- The **second** claim passes even though its quote has no full stop. Normalizing punctuation and case means small copying differences don't cause false alarms.
+- The **third** claim's quote, "Refunds take 5 to 7 days", sounds like it belongs in a refund policy, but source 1 never says it. An invented quote is a strong sign of an invented claim.
+- The **fourth** is a real quote with the wrong ID. That's safe to **fix automatically**: the evidence exists, only the pointer was wrong.
+- The **fifth** cites a source that was never sent.
+- The **last** quote is real, but the claim changed "3 to 5" into "2". The number check catches it.
+
+What to do with the results:
+
+| Result | What to do |
+| --- | --- |
+| **OK** | Show it, with its source |
+| **FIX** | Correct the source ID in code, then show it |
+| **FLAG** | Don't show it as cited. Retry once, sending the errors back to the model (see [When it's wrong: retry with the error](../llm-apis/structured-output.mdx#when-its-wrong-retry-with-the-error)). If it still fails, drop that claim, or send the whole answer to a person when the stakes are high |
+
+Log every FLAG. A rising flag rate is an early warning that a prompt change, a model change or a retrieval change broke something.
+
+### What this checker can't see
+
+Matching words is not matching **meaning**. A claim can quote a real sentence, keep every number, and still twist what the source says. "Refunds are **not** accepted within 30 days", quoting "Refunds are accepted within 30 days of delivery", passes every check above. The hallucinations lesson shows this exact failure.
+
+To check meaning, you need a model: an [LLM judge](../evals/grading.mdx), or a smaller model trained to decide whether one text supports another. Ask it, for each claim: "Does this quote support this claim? Answer supported or not supported." That costs a call, so use the cheap code checks on everything, and the model check where mistakes are expensive.
+
+## Saying "I don't know"
+
+A grounded app needs a way to **not answer**. Without one, the model fills the gap from memory, which is exactly the hallucination that RAG was meant to stop. Build it in two layers.
+
+### Layer 1: before the model, a threshold on retrieval
+
+If even the best retrieved chunk is a weak match, don't call the model at all. Return "I couldn't find this in the documents." That saves a call, and the model never gets the chance to improvise.
+
+"Weak" means below a **threshold** on the best chunk's score: the reranker score if you have one, or the similarity score. But similarity scores aren't calibrated: a good threshold for one embedding model is wrong for another (see [Is it close enough? Thresholds](../embeddings-search/similarity.mdx#is-it-close-enough-thresholds)). So pick it with your eval set: include questions the documents **can** answer and questions they **can't**, and see what each threshold does:
+
+```js tab="JavaScript" tab-group="lang"
+// An eval set: each question's best retrieval score, and whether the documents
+// really answer it (checked by a person).
+const evalSet = [
+    { question: "How long do refunds take?", best: 0.71, answerable: true },
+    { question: "Can I return a gift card?", best: 0.64, answerable: true },
+    { question: "Do you ship to Canada?", best: 0.52, answerable: true },
+    { question: "Is express shipping tracked?", best: 0.47, answerable: true },
+    { question: "Can I change my delivery address?", best: 0.44, answerable: true },
+    { question: "What's a good chocolate cake recipe?", best: 0.21, answerable: false },
+    { question: "Do you ship to Mars?", best: 0.38, answerable: false },
+    { question: "Can I pay in bitcoin?", best: 0.49, answerable: false },
+];
+
+// Below the threshold, skip the model and say "I couldn't find this".
+for (const threshold of [0.35, 0.45, 0.55]) {
+    const refused = evalSet.filter((q) => q.answerable && q.best < threshold).length;
+    const letThrough = evalSet.filter((q) => !q.answerable && q.best >= threshold).length;
+    console.log(`threshold ${threshold}: wrongly refused ${refused}, let through ${letThrough}`);
+}
+// threshold 0.35: wrongly refused 0, let through 2
+// threshold 0.45: wrongly refused 1, let through 1
+// threshold 0.55: wrongly refused 3, let through 0
+```
+
+```python tab="Python" tab-group="lang"
+# An eval set: each question's best retrieval score, and whether the documents
+# really answer it (checked by a person).
+eval_set = [
+    {"question": "How long do refunds take?", "best": 0.71, "answerable": True},
+    {"question": "Can I return a gift card?", "best": 0.64, "answerable": True},
+    {"question": "Do you ship to Canada?", "best": 0.52, "answerable": True},
+    {"question": "Is express shipping tracked?", "best": 0.47, "answerable": True},
+    {"question": "Can I change my delivery address?", "best": 0.44, "answerable": True},
+    {"question": "What's a good chocolate cake recipe?", "best": 0.21, "answerable": False},
+    {"question": "Do you ship to Mars?", "best": 0.38, "answerable": False},
+    {"question": "Can I pay in bitcoin?", "best": 0.49, "answerable": False},
+]
+
+# Below the threshold, skip the model and say "I couldn't find this".
+for threshold in [0.35, 0.45, 0.55]:
+    refused = sum(1 for q in eval_set if q["answerable"] and q["best"] < threshold)
+    let_through = sum(1 for q in eval_set if not q["answerable"] and q["best"] >= threshold)
+    print(f"threshold {threshold}: wrongly refused {refused}, let through {let_through}")
+# threshold 0.35: wrongly refused 0, let through 2
+# threshold 0.45: wrongly refused 1, let through 1
+# threshold 0.55: wrongly refused 3, let through 0
+```
+
+No threshold gets both numbers to zero. "Can I pay in bitcoin?" scores **higher** than "Can I change my delivery address?", because the help center has plenty of pages about payment, none of which mention bitcoin. Retrieval scores measure "related", not "answers the question".
+
+So choose by which mistake costs more:
+
+- A **wrongly refused** question annoys a user who could have been helped.
+- A **let-through** question reaches the model with sources that don't answer it, and risks a made-up answer.
+
+A common choice is a **fairly low** threshold, which only skips the hopeless cases like the cake recipe, plus a second layer that catches the rest.
+
+### Layer 2: inside the model, permission and a format
+
+For questions that pass the threshold, the model decides. Make that easy:
+
+- **Give permission, and an exact form.** "If the sources don't answer the question, set `found` to false", or "reply exactly: I couldn't find this in the documents." A fixed form is easy for code to detect.
+- **Allow partial answers.** If the sources cover half the question, answer that half and say what's missing:
+
+```text
+The documents say the Pro plan includes free shipping [3],
+but they don't say anything about free returns.
+```
+
+- **Correct false premises.** For "Why does the Pro plan include free returns?", the right answer starts by saying the sources don't show that it does.
+
+And make "I don't know" **useful**. Don't stop at the refusal: link the closest documents that were found ("You might find this in: Returns FAQ"), or offer a way to ask a person.
+
+Track the **"I don't know" rate** in production. If it climbs, retrieval may have broken, or a prompt change made the model too cautious. If it's near zero on questions you know aren't covered, the model is improvising.
+
+## Showing sources in the UI
+
+Citations only build trust if people can **use** them. A rendered answer might look like this:
+
+```text
+No, gift cards can't be refunded [1]. You can return other items
+within 30 days of delivery [2].
+
+Sources
+[1] Gift cards FAQ · updated 12 Nov 2025
+    "Gift cards cannot be refunded."
+[2] Refund policy · updated 1 Mar 2026
+    "Refunds are accepted within 30 days of delivery."
+```
+
+Guidelines:
+
+- **Make each marker clickable.** It opens the source, ideally scrolled to the quoted passage and highlighted. The quote you asked for makes this easy.
+- **Show the title and the date.** Users judge an old policy differently from today's.
+- **Build every link in your code**, from the source ID. Never render a URL the model wrote.
+- **Only list the sources that were cited.** Ten "sources" under a two-sentence answer look thorough, but they hide which ones matter.
+- **Mark claims that failed the checks**, or leave them out. Don't show an unchecked claim with the same confidence as a checked one.
+- **Permissions are already handled**, if retrieval filtered by the user's access (see [Better Retrieval](./better-retrieval.mdx#metadata-filters-only-search-where-the-answer-can-be)). A user should never see a card for a document they can't open.
+
+## Measuring grounding
+
+The checks above also give you numbers to watch:
+
+| Metric | What it measures | Where you get it |
+| --- | --- | --- |
+| **Faithfulness** | Supported claims ÷ all claims | An LLM judge on the eval set, and on a daily sample of real answers |
+| **Citation pass rate** | Claims that pass the code checks ÷ all claims | Free, on **every** production answer |
+| **"I don't know" rate** | Answers that decline ÷ all answers | Free, on every answer |
+| **Correct refusals** | Unanswerable eval questions that got "I don't know" | The eval set, which should include questions the documents don't cover |
+
+Faithfulness is explained step by step in [Measuring hallucinations](../how-llms-work/hallucinations.mdx#measuring-hallucinations), and the full RAG metrics are in [Evaluating RAG and Agents](../evals/rag-agent-evals.mdx). Watch faithfulness and the "I don't know" rate **together**: a model that refuses everything has perfect faithfulness and is useless.
+
+## Putting it together
+
+```mermaid
+flowchart LR
+  Q["Question"]:::client --> R["Retrieve and rerank"]:::service
+  R -->|"best score below threshold"| IDK["'I couldn't find this'<br/>+ closest documents"]:::client
+  R -->|"good matches"| M["Model: numbered sources,<br/>structured claims + quotes"]:::external
+  M -->|"found = false"| IDK
+  M --> C["Check citations in code"]:::service
+  C -->|"all OK or fixed"| A["Answer + source cards"]:::client
+  C -->|"some flagged"| RT["Retry once with the errors"]:::service
+  RT -->|"still flagged"| D["Drop those claims,<br/>or send to a person"]:::service
+```
+
+Every step is cheap except the model call, and every step can be measured. When answers still go wrong, [Why RAG Fails](./rag-failures.mdx) shows how to find which step broke.
+
+## In the interview
+
+Citations and "I don't know" are how you answer "how do you handle hallucinations in a RAG app?". The crisp answers are in [Common Interview Questions #12](../../ai-interviews/common-questions.mdx#q12), [How do you measure hallucinations?](../../ai-interviews/questions/evals.mdx#how-do-you-measure-hallucinations) and the design version in [Citations and "I don't know"](../../ai-interviews/system-design/rag-chatbot.mdx#4-citations-and-i-dont-know).
+
+<Callout title="Remember this" type="success">
+  - **Grounded** = every claim is supported by the sources you sent. A **citation** points a claim at its source.
+  - Give each source a short **ID**, ask for `[n]` after each claim, and build the links **in your code**, never from model-written URLs.
+  - Better: **structured citations**, with claims, a source ID and an exact **quote** each. Structured outputs guarantee the shape, **not the truth**.
+  - **Check in code:** the source exists, the quote is really in it (or fix the ID), and the claim's numbers appear in the quote. Retry flagged claims once, then drop them or send to a person.
+  - Word checks can't see meaning. Use a **model check** where mistakes are expensive.
+  - **"I don't know" in two layers:** skip the model when the best score is below a threshold tuned on an eval set, then let the model set `found = false`. Make refusals useful.
+  - Track **faithfulness** together with the **"I don't know" rate** and the **citation pass rate**.
+</Callout>

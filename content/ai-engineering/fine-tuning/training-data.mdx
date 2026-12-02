@@ -2,9 +2,494 @@
 title: "Preparing Training Data"
 description: "What good training data looks like."
 icon: Table
-planned: true
 ---
 
-- The data format
-- Quality beats quantity
-- Holding data back to test with
+A fine-tuned model is a copy of its training data. It learns the answers in your examples, and also their length, their tone, their format and their **mistakes**. So when a fine-tuning project fails, the cause is usually the data, not the settings. This lesson covers what one training example looks like, the file format, what makes data good, how many examples you need, where they come from, how to check every line in code, and how to hold some data back so you can tell whether training worked. It assumes you've decided fine-tuning is worth it ([When to Fine-Tune](./when-to-fine-tune.mdx)). What happens to the data during training is in [How Fine-Tuning Works](./how-fine-tuning-works.mdx).
+
+## What one training example is
+
+For **supervised fine-tuning (SFT)**, every example is a small conversation: the input the model will see in production, and the **exact output you want** for it. "Supervised" means each example comes with the right answer, like a teacher's answer key.
+
+Here is one example for a model that sorts support tickets:
+
+| Role | Content | What it's for |
+| --- | --- | --- |
+| system | "Sort the ticket into one category." | The same instructions the app will send in production |
+| user | "I was charged twice this month." | A real input |
+| assistant | "billing" | **The answer the model must learn to give** |
+
+During training, the model reads the system and user messages, and it's graded only on the **assistant's part**: how likely it was to write "billing". Its weights are nudged so that next time, "billing" is a little more likely. After hundreds of examples like this, the right category becomes the most likely continuation. This is the same next-token training as in [How Models Are Trained](../how-llms-work/how-models-are-trained.mdx#stage-2-supervised-fine-tuning-sft-learning-to-answer), with your examples instead of a lab's.
+
+One thing follows from this: **the model learns everything about the assistant's message.** If half your answers end with "Hope this helps!", so will the model's. If some answers are wrong, it learns those too, just as confidently.
+
+## The file format: JSON Lines
+
+Training data is usually uploaded as a **JSONL** file, short for **JSON Lines**: a text file where **every line is one complete JSON object**, one example per line. Here are three lines of a training file:
+
+```json
+{"messages": [{"role": "system", "content": "Sort the ticket into one category."}, {"role": "user", "content": "I was charged twice this month."}, {"role": "assistant", "content": "billing"}]}
+{"messages": [{"role": "system", "content": "Sort the ticket into one category."}, {"role": "user", "content": "The app crashes when I open settings."}, {"role": "assistant", "content": "bug"}]}
+{"messages": [{"role": "system", "content": "Sort the ticket into one category."}, {"role": "user", "content": "Can I change the email on my account?"}, {"role": "assistant", "content": "account"}]}
+```
+
+Why one object per line, instead of one big JSON array? Because a file with 100,000 examples can be read, appended to and split **line by line**, without loading it all into memory. And one broken line doesn't break the rest of the file.
+
+Each line holds a `messages` list, in the same shape as the messages you send to a chat API ([Your First API Call](../llm-apis/first-api-call.mdx#messages-and-roles)). The rules:
+
+- **One whole example per line.** A line break inside an answer is written as `\n` inside the string, never as a real new line.
+- **The last message is the assistant's answer**: the output you want the model to learn.
+- **Use the system prompt you'll use in production.** It can be much shorter than the prompt you use today, because the rules you used to spell out in the prompt now go into the weights. That's one of the main wins of fine-tuning. But whatever prompt you train with, send the **same** one in production. A fine-tuned model that sees a different prompt behaves less predictably.
+- **Longer conversations are fine.** An example can have several user and assistant turns. Every assistant turn is usually learned from. Some tools let you mark earlier turns so they're skipped (often with a `weight` of 0).
+
+The same format can teach more than text. An assistant message can be a **tool call**, with the tool definitions included on the line, so the model learns when to call your tools and with which arguments. And if the assistant's content is a JSON string, the model learns to answer in your JSON shape.
+
+### Other formats you'll meet
+
+The `messages` shape has become the common one, but each place you can fine-tune has its own details:
+
+| Where you fine-tune | Format |
+| --- | --- |
+| **Open-weight models** with Hugging Face's **TRL** library, and the tools built on it | The same `messages` list. The trainer turns it into one long text using the model's own [chat template](../how-llms-work/what-is-an-llm.mdx#a-chat-is-still-just-text), and can be told to learn only from the assistant turns |
+| **Hosted fine-tuning services** for open models, like Together AI | JSONL with `messages`. Many train a small LoRA add-on by default instead of the whole model |
+| **Google Vertex AI** (Gemini models) | JSONL, but its own shape: a `contents` list with the roles `user` and `model`, the text inside `parts`, and a separate `systemInstruction` |
+| **OpenAI** | JSONL with `messages`, as above. OpenAI is winding down its self-serve fine-tuning: new organizations were blocked from May 2026, and no new training jobs can be started from December 15, 2026. Models already fine-tuned keep working until their base model is retired |
+| **Preference tuning** (DPO) on any of them | A prompt with two answers: the `chosen` one and the `rejected` one. See [DPO](../how-llms-work/how-models-are-trained.mdx#dpo-the-simpler-shortcut) |
+
+Converting between these is a few lines of code. Keep one master copy in the `messages` shape, and convert it when you upload.
+
+## Quality beats quantity
+
+Because the model copies what it sees, **a few hundred clean examples often beat thousands of messy ones**. "Clean" has a precise meaning. Good training data is:
+
+| Good data is... | Why | What going wrong looks like |
+| --- | --- | --- |
+| **Correct** | Wrong answers are learned as confidently as right ones | 5% of the labels are wrong, so the model is wrong in the same places |
+| **Consistent** | The same kind of input should get the same kind of output | Two agents label "charged after I cancelled" differently, so the model guesses |
+| **Like real inputs** | The model only learns the inputs it sees | Every example is a tidy one-line question, while real users write long, messy paragraphs with typos |
+| **Including hard cases and refusals** | It needs examples of edge cases, and of saying no | No example ever declines, so the model answers questions it should refuse |
+| **Balanced like production** | The mix of answers becomes the model's habits | 60% of the training answers are "I can't help with that", but only 5% should be, so the model refuses far too often |
+| **Answerable from the conversation** | An answer that uses facts not in the input teaches the model to invent facts | Replies mention order details the user never gave, so the model learns to [make things up](../how-llms-work/hallucinations.mdx) |
+| **In the production format** | The model learns one exact layout | Training inputs look different from what the app sends, so quality drops after launch |
+| **Free of personal data** | Models can memorize and repeat their training data | A customer's email address shows up in someone else's answer |
+| **Free of duplicates** | A repeated example counts several times, and pushes the model to memorize it | The model repeats one stock phrase word for word |
+
+### Consistency sets the ceiling
+
+If the people who labeled the data don't agree with each other, the model can't learn a rule, because there isn't one. A quick test: have two people label the same sample, and measure how often they agree.
+
+```js tab="JavaScript" tab-group="lang"
+// Two support agents labeled the same 10 tickets, without talking to each other.
+const tickets = [
+    { text: "I was charged twice this month.", a: "billing", b: "billing" },
+    { text: "The app crashes when I open settings.", a: "bug", b: "bug" },
+    { text: "Can I change the email on my account?", a: "account", b: "account" },
+    { text: "Refund my last order, it arrived broken.", a: "refund", b: "billing" },
+    { text: "How do I reset my password?", a: "account", b: "account" },
+    { text: "You charged me after I cancelled.", a: "billing", b: "refund" },
+    { text: "The export button does nothing.", a: "bug", b: "bug" },
+    { text: "Please delete my account.", a: "account", b: "account" },
+    { text: "My invoice shows the wrong company name.", a: "billing", b: "account" },
+    { text: "Where is my refund?", a: "refund", b: "refund" },
+];
+
+const agreed = tickets.filter((t) => t.a === t.b).length;
+const percent = Math.round((agreed / tickets.length) * 100);
+console.log(`Agreement: ${agreed} of ${tickets.length} (${percent}%)`);
+console.log("Disagreements:");
+for (const t of tickets) {
+    if (t.a !== t.b) console.log(`  "${t.text}" -> ${t.a} vs ${t.b}`);
+}
+// Agreement: 7 of 10 (70%)
+// Disagreements:
+//   "Refund my last order, it arrived broken." -> refund vs billing
+//   "You charged me after I cancelled." -> billing vs refund
+//   "My invoice shows the wrong company name." -> billing vs account
+```
+
+```python tab="Python" tab-group="lang"
+# Two support agents labeled the same 10 tickets, without talking to each other.
+tickets = [
+    {"text": "I was charged twice this month.", "a": "billing", "b": "billing"},
+    {"text": "The app crashes when I open settings.", "a": "bug", "b": "bug"},
+    {"text": "Can I change the email on my account?", "a": "account", "b": "account"},
+    {"text": "Refund my last order, it arrived broken.", "a": "refund", "b": "billing"},
+    {"text": "How do I reset my password?", "a": "account", "b": "account"},
+    {"text": "You charged me after I cancelled.", "a": "billing", "b": "refund"},
+    {"text": "The export button does nothing.", "a": "bug", "b": "bug"},
+    {"text": "Please delete my account.", "a": "account", "b": "account"},
+    {"text": "My invoice shows the wrong company name.", "a": "billing", "b": "account"},
+    {"text": "Where is my refund?", "a": "refund", "b": "refund"},
+]
+
+agreed = sum(1 for t in tickets if t["a"] == t["b"])
+percent = round(agreed / len(tickets) * 100)
+print(f"Agreement: {agreed} of {len(tickets)} ({percent}%)")
+print("Disagreements:")
+for t in tickets:
+    if t["a"] != t["b"]:
+        print(f'  "{t["text"]}" -> {t["a"]} vs {t["b"]}')
+# Agreement: 7 of 10 (70%)
+# Disagreements:
+#   "Refund my last order, it arrived broken." -> refund vs billing
+#   "You charged me after I cancelled." -> billing vs refund
+#   "My invoice shows the wrong company name." -> billing vs account
+```
+
+If your experts agree only 70% of the time, a model trained on their labels is unlikely to do much better than 70%. The disagreements show you what to fix. Here, nobody wrote down where "billing" ends and "refund" begins. So write a short **labeling guide** with rules for the confusing cases ("a wrong or extra charge is billing; asking for money back for an order is refund"), relabel, and measure again. Do this **before** you collect thousands of examples, not after.
+
+## How many examples?
+
+Fewer than most people expect, because the model already knows language. It only has to learn your task. That's **transfer learning**, from [How Models Are Trained](../how-llms-work/how-models-are-trained.mdx#transfer-learning-reusing-what-the-model-already-knows).
+
+Providers' own guidance gives a feel for it. OpenAI's fine-tuning guide sets a minimum of 10 examples, says improvements usually show up from 50 to 100, and recommends starting with 50 well-made ones. Google suggests 100 to 500 for tuning Gemini. As a rough starting point:
+
+| Task | Typical starting size |
+| --- | --- |
+| A fixed output format, or a few categories | 50 to a few hundred |
+| A tone or writing style | A few hundred |
+| Many categories, a narrow skill, or copying a big model ([distillation](./distillation.mdx)) | Thousands |
+
+Then grow the data on evidence, not on hope:
+
+- **Start small and measure.** Train on 50 to 100 excellent examples and compare the result with the base model on your test set. If 50 good examples change nothing, more of the same rarely helps. Rethink the task, the prompt or the data first.
+- **Grow by doubling.** Each doubling of the data tends to give a similar gain. To estimate the next one, train once on half your data and once on all of it. The difference is roughly what doubling again will add.
+- **Add examples where it fails.** When the test set shows a weak category, add examples of exactly that, not more of everything.
+
+Training time and cost grow with the **total tokens times the number of epochs** (full passes over the data), so long examples cost more to train on than short ones.
+
+## Where the data comes from
+
+| Source | Good for | Watch out for |
+| --- | --- | --- |
+| **Real inputs from your logs** | The real mix of questions, with real wording and typos | The logged outputs are only as good as whatever wrote them. Check or correct them, and remove personal data |
+| **Past human work** | Categories agents chose, replies support staff sent, summaries people wrote | Old rules, and people who disagreed with each other |
+| **Experts** | Writing or fixing answers for the hard cases | Their time is expensive. Use them for reviewing and for edge cases |
+| **A bigger model** | Volume, rare cases, other languages | Too clean, too alike, and it copies the big model's mistakes. Check the provider's terms too: some limit using their outputs to train other models |
+| **Written by you** | Refusals, edge cases, attempted [prompt injection](../prompting/prompt-injection.mdx) | Your writing is tidier than real users' |
+
+Data written by a model is called **synthetic data**. When a big model writes the answers for real inputs, and a small model is trained on them, that's **distillation**, the subject of the [next lesson](./distillation.mdx).
+
+A recipe many teams use:
+
+1. Take a few thousand **real inputs** from the logs, and remove personal data.
+2. Get an answer for each: from past human work, or from a strong model with a carefully written prompt.
+3. Have **experts review a sample**, fix what's wrong, and turn their fixes into rules for the rest.
+4. **Add hand-written cases** for the gaps: refusals, rare categories, tricky inputs.
+5. **Check every line in code**, and **split** the data, as below.
+
+## Check every line before you upload
+
+Fine-tuning services check the format when you upload, and reject a broken file. But a quick checker of your own finds the problems earlier, and can check things they don't, like duplicates. Here's a small one. It reports the first problem on each line:
+
+```js tab="JavaScript" tab-group="lang"
+// A training file: one JSON object per line. Some lines have problems.
+const file = `{"messages":[{"role":"system","content":"Sort the ticket into one category."},{"role":"user","content":"I was charged twice this month."},{"role":"assistant","content":"billing"}]}
+{"messages":[{"role":"system","content":"Sort the ticket into one category."},{"role":"user","content":"The app crashes when I open settings."},{"role":"assistant","content":"bug"}]}
+{"messages":[{"role":"system","content":"Sort the ticket into one category."},{"role":"user","content":"I was charged twice this month."},{"role":"assistant","content":"billing"}]}
+{"messages":[{"role":"system","content":"Sort the ticket into one category."},{"role":"user","content":"Where is my refund?"}]}
+{"messages":[{"role":"user","content":"Please delete my account."},{"role":"assistent","content":"account"}]}
+{"messages":[{"role":"system","content":"Sort the ticket into one category."},{"role":"user","content":""},{"role":"assistant","content":"bug"}]}
+{"messages":[{"role":"user","content":"How do I reset my password?"},{"role":"assistant","content":"account"}],}
+{"messages":[{"role":"system","content":"Sort the ticket into one category."},{"role":"user","content":"Hi, I have been trying to export my monthly report for three days now. Every time I press the export button the page freezes, then goes blank, and I lose all my filters. Please help."},{"role":"assistant","content":"bug"}]}`;
+
+const ROLES = ["system", "user", "assistant"];
+const MAX_TOKENS = 40; // tiny, for the demo. Real limits are thousands of tokens.
+
+// Rough rule for English: about 4 characters per token.
+const roughTokens = (messages) => Math.ceil(messages.reduce((sum, m) => sum + m.content.length, 0) / 4);
+
+// Returns the first problem with one line, or null if the line is fine.
+function findProblem(line, seen, lineNumber) {
+    let example;
+    try {
+        example = JSON.parse(line);
+    } catch {
+        return "not valid JSON";
+    }
+    const messages = example.messages;
+    if (!Array.isArray(messages) || messages.length === 0) return 'no "messages" list';
+    for (let i = 0; i < messages.length; i++) {
+        const m = messages[i];
+        if (!ROLES.includes(m.role)) return `message ${i + 1} has an unknown role "${m.role}"`;
+        if (typeof m.content !== "string" || m.content.trim() === "") return `message ${i + 1} is empty`;
+    }
+    if (messages[messages.length - 1].role !== "assistant") return "last message must be from the assistant";
+    const key = JSON.stringify(messages);
+    if (seen.has(key)) return `duplicate of line ${seen.get(key)}`;
+    seen.set(key, lineNumber);
+    const tokens = roughTokens(messages);
+    if (tokens > MAX_TOKENS) return `about ${tokens} tokens, over the ${MAX_TOKENS}-token limit`;
+    return null;
+}
+
+const lines = file.split("\n");
+const seen = new Map();
+let ok = 0;
+lines.forEach((line, i) => {
+    const problem = findProblem(line, seen, i + 1);
+    if (problem) console.log(`line ${i + 1}: ${problem}`);
+    else ok++;
+});
+console.log(`${ok} of ${lines.length} lines are OK`);
+// line 3: duplicate of line 1
+// line 4: last message must be from the assistant
+// line 5: message 2 has an unknown role "assistent"
+// line 6: message 2 is empty
+// line 7: not valid JSON
+// line 8: about 55 tokens, over the 40-token limit
+// 2 of 8 lines are OK
+```
+
+```python tab="Python" tab-group="lang"
+import json
+import math
+
+# A training file: one JSON object per line. Some lines have problems.
+file = """{"messages":[{"role":"system","content":"Sort the ticket into one category."},{"role":"user","content":"I was charged twice this month."},{"role":"assistant","content":"billing"}]}
+{"messages":[{"role":"system","content":"Sort the ticket into one category."},{"role":"user","content":"The app crashes when I open settings."},{"role":"assistant","content":"bug"}]}
+{"messages":[{"role":"system","content":"Sort the ticket into one category."},{"role":"user","content":"I was charged twice this month."},{"role":"assistant","content":"billing"}]}
+{"messages":[{"role":"system","content":"Sort the ticket into one category."},{"role":"user","content":"Where is my refund?"}]}
+{"messages":[{"role":"user","content":"Please delete my account."},{"role":"assistent","content":"account"}]}
+{"messages":[{"role":"system","content":"Sort the ticket into one category."},{"role":"user","content":""},{"role":"assistant","content":"bug"}]}
+{"messages":[{"role":"user","content":"How do I reset my password?"},{"role":"assistant","content":"account"}],}
+{"messages":[{"role":"system","content":"Sort the ticket into one category."},{"role":"user","content":"Hi, I have been trying to export my monthly report for three days now. Every time I press the export button the page freezes, then goes blank, and I lose all my filters. Please help."},{"role":"assistant","content":"bug"}]}"""
+
+ROLES = ["system", "user", "assistant"]
+MAX_TOKENS = 40  # tiny, for the demo. Real limits are thousands of tokens.
+
+
+# Rough rule for English: about 4 characters per token.
+def rough_tokens(messages):
+    return math.ceil(sum(len(m["content"]) for m in messages) / 4)
+
+
+# Returns the first problem with one line, or None if the line is fine.
+def find_problem(line, seen, line_number):
+    try:
+        example = json.loads(line)
+    except json.JSONDecodeError:
+        return "not valid JSON"
+    messages = example.get("messages")
+    if not isinstance(messages, list) or len(messages) == 0:
+        return 'no "messages" list'
+    for i, m in enumerate(messages):
+        if m.get("role") not in ROLES:
+            return f'message {i + 1} has an unknown role "{m.get("role")}"'
+        if not isinstance(m.get("content"), str) or m["content"].strip() == "":
+            return f"message {i + 1} is empty"
+    if messages[-1]["role"] != "assistant":
+        return "last message must be from the assistant"
+    key = json.dumps(messages)
+    if key in seen:
+        return f"duplicate of line {seen[key]}"
+    seen[key] = line_number
+    tokens = rough_tokens(messages)
+    if tokens > MAX_TOKENS:
+        return f"about {tokens} tokens, over the {MAX_TOKENS}-token limit"
+    return None
+
+
+lines = file.split("\n")
+seen = {}
+ok = 0
+for i, line in enumerate(lines):
+    problem = find_problem(line, seen, i + 1)
+    if problem:
+        print(f"line {i + 1}: {problem}")
+    else:
+        ok += 1
+print(f"{ok} of {len(lines)} lines are OK")
+# line 3: duplicate of line 1
+# line 4: last message must be from the assistant
+# line 5: message 2 has an unknown role "assistent"
+# line 6: message 2 is empty
+# line 7: not valid JSON
+# line 8: about 55 tokens, over the 40-token limit
+# 2 of 8 lines are OK
+```
+
+Each of these is a real, common mistake: a typo in a role, a trailing comma after hand-editing, an example whose answer got lost, the same example pasted twice. The length check uses the rough rule of [about 4 characters per token](../how-llms-work/tokens.mdx#counting-tokens). For the real limit, count with the model's own tokenizer.
+
+A checker proves the file is **well-formed**. It can't tell you whether the answers are **right**. For that, read a random sample of 50 or so lines yourself before every training run. It takes half an hour and catches problems no script will.
+
+## Holding data back to test with
+
+After training, you need to answer one question honestly: **is the fine-tuned model better than the base model with your best prompt?** You can only answer it on examples the model never trained on. So split the data **before** training, exactly as in [Overfitting and Test Sets](../ml-basics/overfitting.mdx#train-validation-and-test-sets):
+
+```mermaid
+flowchart LR
+  All[("All examples")]:::db --> Train["Training set<br/>about 80%<br/>the model learns from it"]:::service
+  All --> Val["Validation set<br/>about 10%<br/>watched during training"]:::service
+  All --> Test["Test set<br/>about 10%<br/>used once, at the end"]:::storage
+```
+
+- The **training set** is what the model learns from.
+- The **validation set** is uploaded with the job, as a separate file. The service reports the model's loss on it as training runs. If training loss keeps falling while validation loss starts rising, the model has started memorizing its examples instead of learning the task. Fewer epochs, or an earlier checkpoint, fixes it. See [Watching it happen during training](../ml-basics/overfitting.mdx#watching-it-happen-during-training).
+- The **test set** is for the final comparison: the fine-tuned model against the base model with your best prompt, on the same cases. Use it once.
+
+The test set can be your existing [eval set](../evals/eval-sets.mdx), as long as none of its cases are in the training data. If your data set is small, keep enough for a meaningful test anyway: 50 test cases tell you far more than 10.
+
+### How test data leaks into training
+
+**Leakage** means the model saw the test answers during training, so its test score is too good to be true. With training data, it happens in a few typical ways:
+
+- **The same customer or conversation on both sides.** One customer's 20 tickets are similar. If some are in training and some in test, the model is partly tested on things it has already seen.
+- **Near-duplicates.** "How do I reset my password?" in training, and "how do I reset my password??" in test.
+- **Fixing failures by copying them in.** An eval case fails, so someone adds it to the training data. Now it passes, and the score means nothing.
+- **Synthetic rewordings** generated from test cases.
+
+### Split by group, the same way every time
+
+A random shuffle gives a different split every run, so two training runs aren't comparable, and it scatters one customer's tickets across all three sets. A better way: put each **group**, here a customer, into a set chosen by a **hash** of its ID. The same ID always gives the same hash, so the split never changes, all of a customer's tickets stay together, and new data lands in a stable place. Then check for near-duplicates across sets:
+
+```js tab="JavaScript" tab-group="lang"
+// Labeled tickets. Some customers wrote more than one.
+const tickets = [
+    { customer: "cus_101", text: "I was charged twice this month." },
+    { customer: "cus_101", text: "Still no refund for the double charge." },
+    { customer: "cus_102", text: "How do I reset my password?" },
+    { customer: "cus_103", text: "how do I reset my password??" },
+    { customer: "cus_103", text: "Can I pay by invoice?" },
+    { customer: "cus_104", text: "The app crashes when I open settings." },
+    { customer: "cus_104", text: "Settings still crash after the update." },
+    { customer: "cus_105", text: "Can I change the email on my account?" },
+    { customer: "cus_106", text: "Where is my refund?" },
+    { customer: "cus_107", text: "The export button does nothing." },
+    { customer: "cus_117", text: "Please delete my account." },
+    { customer: "cus_117", text: "Is my data deleted too?" },
+];
+
+// FNV-1a: the same text always gives the same number.
+function hash(text) {
+    let h = 2166136261;
+    for (let i = 0; i < text.length; i++) {
+        h ^= text.charCodeAt(i);
+        h = Math.imul(h, 16777619) >>> 0;
+    }
+    return h;
+}
+
+// The customer's ID decides the set, so all of a customer's tickets land together,
+// and every run gives the same split.
+function setFor(customer) {
+    const bucket = hash(customer) % 10; // 0 to 9
+    if (bucket < 8) return "train"; // about 80%
+    if (bucket === 8) return "validation"; // about 10%
+    return "test"; // about 10%
+}
+
+const sets = { train: [], validation: [], test: [] };
+for (const t of tickets) sets[setFor(t.customer)].push(t);
+for (const [name, items] of Object.entries(sets)) {
+    console.log(`${name}: ${items.length} tickets`);
+}
+
+// Leak check: the same question, written slightly differently, in two sets.
+const normalize = (text) => text.toLowerCase().replace(/[^a-z0-9 ]/g, "").replace(/\s+/g, " ").trim();
+const firstSeen = new Map();
+for (const [name, items] of Object.entries(sets)) {
+    for (const t of items) {
+        const key = normalize(t.text);
+        const earlier = firstSeen.get(key);
+        if (earlier && earlier.set !== name) {
+            console.log(`leak: "${t.text}" (${name}) = "${earlier.text}" (${earlier.set})`);
+        } else if (!earlier) {
+            firstSeen.set(key, { set: name, text: t.text });
+        }
+    }
+}
+// train: 8 tickets
+// validation: 2 tickets
+// test: 2 tickets
+// leak: "how do I reset my password??" (test) = "How do I reset my password?" (train)
+```
+
+```python tab="Python" tab-group="lang"
+import re
+
+# Labeled tickets. Some customers wrote more than one.
+tickets = [
+    {"customer": "cus_101", "text": "I was charged twice this month."},
+    {"customer": "cus_101", "text": "Still no refund for the double charge."},
+    {"customer": "cus_102", "text": "How do I reset my password?"},
+    {"customer": "cus_103", "text": "how do I reset my password??"},
+    {"customer": "cus_103", "text": "Can I pay by invoice?"},
+    {"customer": "cus_104", "text": "The app crashes when I open settings."},
+    {"customer": "cus_104", "text": "Settings still crash after the update."},
+    {"customer": "cus_105", "text": "Can I change the email on my account?"},
+    {"customer": "cus_106", "text": "Where is my refund?"},
+    {"customer": "cus_107", "text": "The export button does nothing."},
+    {"customer": "cus_117", "text": "Please delete my account."},
+    {"customer": "cus_117", "text": "Is my data deleted too?"},
+]
+
+
+# FNV-1a: the same text always gives the same number.
+def hash_text(text):
+    h = 2166136261
+    for ch in text:
+        h ^= ord(ch)
+        h = (h * 16777619) & 0xFFFFFFFF
+    return h
+
+
+# The customer's ID decides the set, so all of a customer's tickets land together,
+# and every run gives the same split.
+def set_for(customer):
+    bucket = hash_text(customer) % 10  # 0 to 9
+    if bucket < 8:
+        return "train"  # about 80%
+    if bucket == 8:
+        return "validation"  # about 10%
+    return "test"  # about 10%
+
+
+sets = {"train": [], "validation": [], "test": []}
+for t in tickets:
+    sets[set_for(t["customer"])].append(t)
+for name, items in sets.items():
+    print(f"{name}: {len(items)} tickets")
+
+
+# Leak check: the same question, written slightly differently, in two sets.
+def normalize(text):
+    text = re.sub(r"[^a-z0-9 ]", "", text.lower())
+    return re.sub(r"\s+", " ", text).strip()
+
+
+first_seen = {}
+for name, items in sets.items():
+    for t in items:
+        key = normalize(t["text"])
+        earlier = first_seen.get(key)
+        if earlier and earlier["set"] != name:
+            print(f'leak: "{t["text"]}" ({name}) = "{earlier["text"]}" ({earlier["set"]})')
+        elif not earlier:
+            first_seen[key] = {"set": name, "text": t["text"]}
+# train: 8 tickets
+# validation: 2 tickets
+# test: 2 tickets
+# leak: "how do I reset my password??" (test) = "How do I reset my password?" (train)
+```
+
+Grouping by customer kept each customer's tickets together, but two **different** customers asked the same question, so the check still found a leak. Drop the copy from the test set, or give near-duplicates the same group before splitting. This simple check only catches text that is almost identical. To catch real rewordings ("I forgot my password" and "can't log in, password lost"), compare their [embeddings](../embeddings-search/similarity.mdx#is-it-close-enough-thresholds) and flag pairs that are very similar.
+
+With a few thousand examples, 80/10/10 by hash works well. With only a hundred or so, the buckets come out uneven by chance, so check the counts, and make sure every category appears in the test set.
+
+## Version your data
+
+Treat training data like code. Give each data set a version, keep it in version control or versioned storage, and record which data version, base model and settings produced each fine-tuned model. When the model starts saying something odd, you can find the examples that taught it. And when a better base model comes out, you can retrain on the same data in an afternoon. It's the same habit as [versioning prompts](../prompting/prompt-templates.mdx#versioning-prompts).
+
+## In the interview
+
+Data questions usually come as follow-ups to "What is SFT?": "how many examples do you need?", "where would you get them?" and "how do you know it worked?". The trap on the [SFT answer](../../ai-interviews/questions/fine-tuning.mdx#what-is-supervised-fine-tuning-sft) is the core of this lesson: messy, inconsistent examples get copied, and a few hundred clean ones beat thousands of messy ones. For "how do you know it worked?", talk about the held-back test set and leakage, as in [What is overfitting?](../../ai-interviews/questions/ml-basics.mdx#what-is-overfitting) and [How do you create an evaluation dataset?](../../ai-interviews/questions/evals.mdx#how-do-you-create-an-evaluation-dataset).
+
+<Callout title="Remember this" type="success">
+  - One example = one conversation ending in the **exact assistant answer** you want. The model learns everything about that answer: content, length, tone and **mistakes**.
+  - The common format is **JSONL**: one `messages` object per line. Train with the **same system prompt** you'll use in production.
+  - **Quality beats quantity**: correct, consistent, like real inputs, with hard cases and refusals, balanced like production, no personal data, no duplicates.
+  - If your labelers agree only 70% of the time, expect a ceiling of about 70%. Write a **labeling guide** first.
+  - Start with **50 to 100 excellent examples**, measure, then grow by doubling and by adding examples where it fails.
+  - **Check every line in code**, and read a sample by hand. A checker proves the format, not the answers.
+  - **Split before training**: train, validation (watched during training), test (once, at the end). Split **by group with a hash**, and check for near-duplicates so nothing **leaks**.
+</Callout>

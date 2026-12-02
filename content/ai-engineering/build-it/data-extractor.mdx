@@ -2,9 +2,669 @@
 title: "A Structured Data Extractor"
 description: "Turn messy text into clean, checked JSON."
 icon: Braces
-planned: true
 ---
 
-- Define the schema
-- Extract and validate
-- Retry on bad output
+A lot of business data arrives as messy text: invoices pasted into emails, PDFs turned into text, order confirmations, job posts. Before LLMs, getting fields out of text like that meant a fragile parser for every layout. Now one model call can read any layout and fill in a schema. But "the model returned JSON" is not the same as "the data is right". This project builds an **invoice extractor** that you could actually trust with your accounts: messy text goes in, and either a clean invoice comes out, checked against your business rules, or a clear entry lands in a **review queue** for a person. [Structured Output](../llm-apis/structured-output.mdx) taught the parts: schemas, strict mode, Zod and Pydantic, and retrying with the error. Here they come together into one pipeline, plus what you need for real volumes: rules beyond the schema, cut-off answers, refusals, and many documents at once.
+
+## What you'll build
+
+> "Suppliers email us invoices in every format you can imagine. Turn each one into a record our accounting system can import, and never import a wrong one."
+
+- **Input:** a folder of invoice texts, each in its own layout.
+- **Output:** `invoices.json` with one checked record per invoice, and `review-queue.jsonl` with every invoice that couldn't be extracted cleanly, and why.
+- **A strict schema**, defined once with Zod or Pydantic, so the reply always has the right fields and types.
+- **Business rules** checked in code: real dates, a due date after the issue date, a currency you accept, line amounts that match quantity × price, and totals that add up.
+- **Retries:** up to 2, each one telling the model exactly which checks failed.
+- **Refusals and cut-off answers** handled, not crashed on.
+- **Volume:** 3 invoices at a time, so a folder of hundreds finishes quickly without hitting rate limits.
+
+## Plan
+
+```mermaid
+flowchart LR
+  Doc["Invoice text"]:::client --> Call["Model call<br/>with the schema"]:::service --> Done{"Finished?"}
+  Done -->|"cut off"| More["Retry with more<br/>output tokens"]:::service --> Call
+  Done -->|"refused"| Review["Review queue"]:::queue
+  Done -->|"yes"| Rules{"Business rules<br/>pass?"}
+  Rules -->|"yes"| Save["invoices.json"]:::db
+  Rules -->|"no, retries left"| Fix["Add the reply and<br/>the failed checks"]:::service --> Call
+  Rules -->|"no, out of retries"| Review
+```
+
+The project is one file, `extract.js` (or `extract.py`). Each step below adds the next part of it, in order. You need the setup from [Your First API Call](../llm-apis/first-api-call.mdx), plus Zod or Pydantic: `npm install openai zod` (and `npm pkg set type=module`), or `pip install openai pydantic`.
+
+## Step 1: the input
+
+Here are three invoices, saved as `invoices/inv-1001.txt`, `inv-1002.txt` and `inv-1003.txt`. Same information, three layouts, and each one has a trap:
+
+```text
+From: billing@greenleaf-supplies.example
+Subject: Invoice INV-1001
+
+Hi team, please find our invoice below.
+Invoice no: INV-1001     Date: 3 Nov 2026     Payment due: 3 Dec 2026
+2 x Printer paper (box)   @ 24.50   = 49.00
+1 x Toner cartridge       @ 89.99   = 89.99
+Subtotal 138.99 / VAT 20% 27.80 / TOTAL DUE: EUR 166.79
+```
+
+```text
+BRIGHT WEB STUDIO LTD - INVOICE #INV-1002
+Issued 11/14/2026 · Net 30
+Website redesign ............ 1 × $2,400.00 ...... $2,400.00
+Hosting (12 months) ......... 12 × $15.00 ....... $180.00
+Total: $2,580.00 (no tax)
+```
+
+```text
+NORTHWIND CATERING
+Invoice INV-1003, 20 November 2026. Please pay within 7 days (by 27 Nov 2026).
+Lunch for 12 people, £14.50 each ......... £174.00
+Delivery ................................. £10.00
+TOTAL £194.00
+```
+
+- **INV-1001** writes dates as "3 Nov 2026" and puts the currency only on the last line.
+- **INV-1002** writes the date the American way, month first, and has no due date, only "Net 30" (pay within 30 days). The model shouldn't do date maths: `due_date` should be `null`, and your own code can work out the date from the terms if you need it.
+- **INV-1003** is wrong **in the document itself**: £174 + £10 is £184, not £194. No model should "fix" that. A person must decide.
+
+## Step 2: the schema
+
+Define the invoice **once**, as a Zod or Pydantic type. The SDK turns it into a strict JSON Schema for the request, and parses the reply back into it, as [Structured Output](../llm-apis/structured-output.mdx#let-the-sdk-build-the-schema-zod-and-pydantic) showed. Three choices matter:
+
+- **Descriptions are instructions.** `describe("YYYY-MM-DD")` goes into the schema the model sees. Use them for formats and for what `null` means.
+- **"Missing" is `null`.** Strict mode makes every field required, so a due date the document doesn't give is `null`, not left out.
+- **The currency is a plain string, not an enum.** With an enum, the model must pick one of your codes even when the document says something else. As a string, an unexpected value comes through, and your rules in step 4 can catch it.
+
+The instructions say what to do when the document is messy. The most important line is the last one: the model **copies**, and never corrects.
+
+```js tab="JavaScript" tab-group="lang" noRun
+import { appendFileSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
+import OpenAI from "openai";
+import { zodTextFormat } from "openai/helpers/zod";
+import { z } from "zod";
+
+const client = new OpenAI({ maxRetries: 3 }); // the SDK itself retries rate limits and server errors
+
+const LineItem = z.object({
+    description: z.string(),
+    quantity: z.number(),
+    unit_price: z.number(),
+    amount: z.number().describe("The line total, as written"),
+});
+
+const Invoice = z.object({
+    invoice_number: z.string(),
+    supplier: z.string().describe("The company that sent the invoice"),
+    issue_date: z.string().describe("YYYY-MM-DD"),
+    due_date: z.string().nullable().describe("YYYY-MM-DD, or null if no due date is written"),
+    currency: z.string().describe("3-letter ISO 4217 code, like EUR or USD"),
+    line_items: z.array(LineItem),
+    subtotal: z.number().nullable().describe("null if the invoice doesn't show one"),
+    tax: z.number().describe("0 if the invoice shows no tax"),
+    total: z.number(),
+});
+
+const INSTRUCTIONS = [
+    "Extract the invoice from the document.",
+    "Copy names, numbers and dates exactly as the document gives them. Write dates as YYYY-MM-DD.",
+    "Use the 3-letter currency code: € is EUR, £ is GBP, $ is USD unless the document names another dollar.",
+    "Never calculate or correct anything. If the document's numbers don't add up, copy them as written.",
+].join("\n");
+```
+
+```python tab="Python" tab-group="lang"
+import asyncio
+import json
+import os
+from datetime import datetime, timezone
+from pathlib import Path
+
+import pydantic
+from openai import AsyncOpenAI
+from pydantic import BaseModel, Field
+
+client = AsyncOpenAI(max_retries=3)  # the SDK itself retries rate limits and server errors
+
+
+class LineItem(BaseModel):
+    description: str
+    quantity: float
+    unit_price: float
+    amount: float = Field(description="The line total, as written")
+
+
+class Invoice(BaseModel):
+    invoice_number: str
+    supplier: str = Field(description="The company that sent the invoice")
+    issue_date: str = Field(description="YYYY-MM-DD")
+    due_date: str | None = Field(description="YYYY-MM-DD, or null if no due date is written")
+    currency: str = Field(description="3-letter ISO 4217 code, like EUR or USD")
+    line_items: list[LineItem]
+    subtotal: float | None = Field(description="null if the invoice doesn't show one")
+    tax: float = Field(description="0 if the invoice shows no tax")
+    total: float
+
+
+INSTRUCTIONS = "\n".join([
+    "Extract the invoice from the document.",
+    "Copy names, numbers and dates exactly as the document gives them. Write dates as YYYY-MM-DD.",
+    "Use the 3-letter currency code: € is EUR, £ is GBP, $ is USD unless the document names another dollar.",
+    "Never calculate or correct anything. If the document's numbers don't add up, copy them as written.",
+])
+```
+
+Notice what the schema **doesn't** say. It can't say "the due date is after the issue date" or "the lines add up to the total". JSON Schema describes the shape of one value at a time, not relations between values. Strict mode does support a few string checks, such as a `pattern` or a `date` format, but even a perfectly formatted `2026-14-11` can be the wrong date. Those checks belong in code, in step 4.
+
+## Step 3: one model call
+
+`extractOnce` makes one call and reports one of three outcomes: an invoice, a **refusal**, or an answer that was **cut off**. Check for the last two before you trust `output_parsed`, as [What can still go wrong](../llm-apis/structured-output.mdx#what-can-still-go-wrong) explains:
+
+```js tab="JavaScript" tab-group="lang" noRun
+// One model call. Returns { invoice, raw }, or { error, detail } when there's no invoice.
+async function extractOnce(input, maxOutputTokens) {
+    const response = await client.responses.parse({
+        model: process.env.OPENAI_MODEL,
+        instructions: INSTRUCTIONS,
+        input,
+        text: { format: zodTextFormat(Invoice, "invoice") },
+        max_output_tokens: maxOutputTokens,
+    });
+    if (response.status === "incomplete") {
+        return { error: "cut_off", detail: response.incomplete_details?.reason };
+    }
+    const refusal = response.output.flatMap((item) => item.content ?? []).find((part) => part.type === "refusal");
+    if (refusal) return { error: "refused", detail: refusal.refusal };
+    return { invoice: response.output_parsed, raw: response.output_text };
+}
+```
+
+```python tab="Python" tab-group="lang"
+# One model call. Returns {"invoice", "raw"}, or {"error", "detail"} when there's no invoice.
+async def extract_once(input_items, max_output_tokens):
+    try:
+        response = await client.responses.parse(
+            model=os.environ["OPENAI_MODEL"],
+            instructions=INSTRUCTIONS,
+            input=input_items,
+            text_format=Invoice,
+            max_output_tokens=max_output_tokens,
+        )
+    except pydantic.ValidationError:
+        # The Python SDK parses the reply as soon as it arrives, so JSON that was cut off raises here.
+        return {"error": "cut_off", "detail": "the JSON was cut off"}
+    if response.status == "incomplete":
+        return {"error": "cut_off", "detail": response.incomplete_details.reason}
+    for item in response.output:
+        for part in getattr(item, "content", None) or []:
+            if part.type == "refusal":
+                return {"error": "refused", "detail": part.refusal}
+    return {"invoice": response.output_parsed.model_dump(), "raw": response.output_text}
+```
+
+One difference between the SDKs is worth knowing. When the answer is cut off halfway through the JSON, the JavaScript SDK returns the response with `output_parsed` set to `null`, so you check `status`. The Python SDK tries to parse the half-written JSON straight away and raises `pydantic.ValidationError`, so you catch it.
+
+`max_output_tokens` is a safety limit: an invoice with five lines needs a few hundred tokens. Reasoning models spend part of the same limit on thinking, so don't set it tight. Step 5 doubles it when an answer is cut off.
+
+## Step 4: the business rules
+
+This is the part that makes the data trustworthy. `validateInvoice` returns a list of problems, and an empty list means the invoice passed. Money is compared **to the cent**, because `0.1 + 0.2` is not exactly `0.3` in floating point. Dates are checked by turning them into a real date and back: `2026-02-30` has the right format, but there is no 30 February.
+
+It runs right here, on four extractions you'll meet: a good one, one with model mistakes, one where the document itself is wrong, and one that breaks the date and currency rules:
+
+```js tab="JavaScript" tab-group="lang"
+const CURRENCIES = ["EUR", "USD", "GBP", "INR", "JPY", "CAD", "AUD", "CHF"]; // the ones your business accepts
+
+const close = (a, b) => Math.abs(a - b) < 0.005; // equal to the cent
+const money = (n) => n.toFixed(2);
+
+function isRealDate(text) {
+    if (typeof text !== "string" || !/^\d{4}-\d{2}-\d{2}$/.test(text)) return false;
+    const date = new Date(`${text}T00:00:00Z`);
+    return !Number.isNaN(date.getTime()) && date.toISOString().slice(0, 10) === text; // rejects 2026-02-30
+}
+
+// The rules a schema can't express. Returns a list of problems: empty means valid.
+function validateInvoice(invoice) {
+    const problems = [];
+    if (!isRealDate(invoice.issue_date)) problems.push(`issue_date ${invoice.issue_date} is not a real date`);
+    if (invoice.due_date !== null) {
+        if (!isRealDate(invoice.due_date)) problems.push(`due_date ${invoice.due_date} is not a real date`);
+        else if (invoice.due_date < invoice.issue_date) problems.push(`due_date ${invoice.due_date} is before issue_date ${invoice.issue_date}`);
+    }
+    if (!CURRENCIES.includes(invoice.currency)) problems.push(`currency ${invoice.currency} is not one we accept`);
+    if (invoice.line_items.length === 0) problems.push("there are no line items");
+    invoice.line_items.forEach((line, i) => {
+        if (!close(line.quantity * line.unit_price, line.amount)) {
+            problems.push(`line ${i + 1}: ${line.quantity} x ${money(line.unit_price)} is not ${money(line.amount)}`);
+        }
+    });
+    const linesTotal = invoice.line_items.reduce((sum, line) => sum + line.amount, 0);
+    if (invoice.subtotal !== null && !close(linesTotal, invoice.subtotal)) {
+        problems.push(`subtotal ${money(invoice.subtotal)} is not the sum of the lines, ${money(linesTotal)}`);
+    }
+    const beforeTax = invoice.subtotal ?? linesTotal;
+    if (!close(beforeTax + invoice.tax, invoice.total)) {
+        problems.push(`total ${money(invoice.total)} is not ${money(beforeTax)} + tax ${money(invoice.tax)}`);
+    }
+    return problems;
+}
+
+// ---- Demo: only for this page, not part of extract.js ----
+const inv1001 = {
+    invoice_number: "INV-1001", supplier: "Greenleaf Supplies", issue_date: "2026-11-03", due_date: "2026-12-03",
+    currency: "EUR", subtotal: 138.99, tax: 27.8, total: 166.79,
+    line_items: [
+        { description: "Printer paper (box)", quantity: 2, unit_price: 24.5, amount: 49.0 },
+        { description: "Toner cartridge", quantity: 1, unit_price: 89.99, amount: 89.99 },
+    ],
+};
+const inv1002 = { // the model misread $180.00 as 18.00, and swapped the day and month
+    invoice_number: "INV-1002", supplier: "Bright Web Studio Ltd", issue_date: "2026-14-11", due_date: null,
+    currency: "USD", subtotal: null, tax: 0, total: 2580,
+    line_items: [
+        { description: "Website redesign", quantity: 1, unit_price: 2400, amount: 2400 },
+        { description: "Hosting (12 months)", quantity: 12, unit_price: 15, amount: 18 },
+    ],
+};
+const inv1003 = { // copied correctly, but the document's own total is wrong
+    invoice_number: "INV-1003", supplier: "Northwind Catering", issue_date: "2026-11-20", due_date: "2026-11-27",
+    currency: "GBP", subtotal: null, tax: 0, total: 194,
+    line_items: [
+        { description: "Lunch for 12 people", quantity: 12, unit_price: 14.5, amount: 174 },
+        { description: "Delivery", quantity: 1, unit_price: 10, amount: 10 },
+    ],
+};
+const edited = { ...inv1001, invoice_number: "INV-1001 (edited)", due_date: "2026-10-03", currency: "€" };
+
+for (const invoice of [inv1001, inv1002, inv1003, edited]) {
+    const problems = validateInvoice(invoice);
+    console.log(`${invoice.invoice_number}: ${problems.length === 0 ? "OK" : `${problems.length} problem(s)`}`);
+    for (const problem of problems) console.log(`  - ${problem}`);
+}
+// INV-1001: OK
+// INV-1002: 3 problem(s)
+//   - issue_date 2026-14-11 is not a real date
+//   - line 2: 12 x 15.00 is not 18.00
+//   - total 2580.00 is not 2418.00 + tax 0.00
+// INV-1003: 1 problem(s)
+//   - total 194.00 is not 184.00 + tax 0.00
+// INV-1001 (edited): 2 problem(s)
+//   - due_date 2026-10-03 is before issue_date 2026-11-03
+//   - currency € is not one we accept
+```
+
+```python tab="Python" tab-group="lang"
+from datetime import date
+
+CURRENCIES = ["EUR", "USD", "GBP", "INR", "JPY", "CAD", "AUD", "CHF"]  # the ones your business accepts
+
+
+def close(a, b):
+    return abs(a - b) < 0.005  # equal to the cent
+
+
+def money(n):
+    return f"{n:.2f}"
+
+
+def is_real_date(text):
+    try:
+        return date.fromisoformat(text).isoformat() == text  # rejects 2026-02-30
+    except (TypeError, ValueError):
+        return False
+
+
+# The rules a schema can't express. Returns a list of problems: empty means valid.
+def validate_invoice(invoice):
+    problems = []
+    if not is_real_date(invoice["issue_date"]):
+        problems.append(f"issue_date {invoice['issue_date']} is not a real date")
+    if invoice["due_date"] is not None:
+        if not is_real_date(invoice["due_date"]):
+            problems.append(f"due_date {invoice['due_date']} is not a real date")
+        elif invoice["due_date"] < invoice["issue_date"]:
+            problems.append(f"due_date {invoice['due_date']} is before issue_date {invoice['issue_date']}")
+    if invoice["currency"] not in CURRENCIES:
+        problems.append(f"currency {invoice['currency']} is not one we accept")
+    if not invoice["line_items"]:
+        problems.append("there are no line items")
+    for i, line in enumerate(invoice["line_items"], start=1):
+        if not close(line["quantity"] * line["unit_price"], line["amount"]):
+            problems.append(f"line {i}: {line['quantity']:g} x {money(line['unit_price'])} is not {money(line['amount'])}")
+    lines_total = sum(line["amount"] for line in invoice["line_items"])
+    if invoice["subtotal"] is not None and not close(lines_total, invoice["subtotal"]):
+        problems.append(f"subtotal {money(invoice['subtotal'])} is not the sum of the lines, {money(lines_total)}")
+    before_tax = invoice["subtotal"] if invoice["subtotal"] is not None else lines_total
+    if not close(before_tax + invoice["tax"], invoice["total"]):
+        problems.append(f"total {money(invoice['total'])} is not {money(before_tax)} + tax {money(invoice['tax'])}")
+    return problems
+
+
+# ---- Demo: only for this page, not part of extract.py ----
+inv1001 = {
+    "invoice_number": "INV-1001", "supplier": "Greenleaf Supplies", "issue_date": "2026-11-03", "due_date": "2026-12-03",
+    "currency": "EUR", "subtotal": 138.99, "tax": 27.8, "total": 166.79,
+    "line_items": [
+        {"description": "Printer paper (box)", "quantity": 2, "unit_price": 24.5, "amount": 49.0},
+        {"description": "Toner cartridge", "quantity": 1, "unit_price": 89.99, "amount": 89.99},
+    ],
+}
+inv1002 = {  # the model misread $180.00 as 18.00, and swapped the day and month
+    "invoice_number": "INV-1002", "supplier": "Bright Web Studio Ltd", "issue_date": "2026-14-11", "due_date": None,
+    "currency": "USD", "subtotal": None, "tax": 0, "total": 2580,
+    "line_items": [
+        {"description": "Website redesign", "quantity": 1, "unit_price": 2400, "amount": 2400},
+        {"description": "Hosting (12 months)", "quantity": 12, "unit_price": 15, "amount": 18},
+    ],
+}
+inv1003 = {  # copied correctly, but the document's own total is wrong
+    "invoice_number": "INV-1003", "supplier": "Northwind Catering", "issue_date": "2026-11-20", "due_date": "2026-11-27",
+    "currency": "GBP", "subtotal": None, "tax": 0, "total": 194,
+    "line_items": [
+        {"description": "Lunch for 12 people", "quantity": 12, "unit_price": 14.5, "amount": 174},
+        {"description": "Delivery", "quantity": 1, "unit_price": 10, "amount": 10},
+    ],
+}
+edited = {**inv1001, "invoice_number": "INV-1001 (edited)", "due_date": "2026-10-03", "currency": "€"}
+
+for invoice in [inv1001, inv1002, inv1003, edited]:
+    problems = validate_invoice(invoice)
+    print(f"{invoice['invoice_number']}: {'OK' if not problems else f'{len(problems)} problem(s)'}")
+    for problem in problems:
+        print(f"  - {problem}")
+# INV-1001: OK
+# INV-1002: 3 problem(s)
+#   - issue_date 2026-14-11 is not a real date
+#   - line 2: 12 x 15.00 is not 18.00
+#   - total 2580.00 is not 2418.00 + tax 0.00
+# INV-1003: 1 problem(s)
+#   - total 194.00 is not 184.00 + tax 0.00
+# INV-1001 (edited): 2 problem(s)
+#   - due_date 2026-10-03 is before issue_date 2026-11-03
+#   - currency € is not one we accept
+```
+
+INV-1001 passes. INV-1002 shows the rules catching **model mistakes**: `2026-14-11` has the right shape, but there is no 14th month, and one misread amount breaks both its own line and the total. INV-1003 shows a **document problem**: every value was copied correctly, and the total still doesn't add up. The edited copy breaks the last two rules. One wrong value often fails several checks, and that's fine: the retry in step 5 sends the model the whole list, and it only has to fix the one number it misread.
+
+These rules are for invoices. Every kind of document has its own: a job post's salary range must have its minimum below its maximum, and an order's delivery date can't be in the past. Finding these rules is most of the work in an extractor, and they're plain code, so they're cheap, fast, and give the same answer every time.
+
+## Step 5: retry with the failed checks
+
+`extractInvoice` puts steps 3 and 4 in a loop. Each outcome gets a different treatment:
+
+| Outcome | What the loop does | Why |
+| --- | --- | --- |
+| **Passed the rules** | Return the invoice | Done |
+| **Failed the rules** | Retry, up to 2 times, showing the model its reply and the exact failed checks | A named problem ("line 2: 12 x 15.00 is not 18.00") is easy for the model to fix |
+| **Cut off** | Retry with twice the output tokens | The JSON didn't fit. Asking again with the same limit would fail the same way |
+| **Refused** | Stop, and send it to review | Asking again rarely changes a refusal, and a document the model refuses deserves a human look anyway |
+
+The retry message also tells the model what **not** to do: keep values the document really says, even if they fail a check. Without that line, a model under pressure to pass the checks will quietly change INV-1003's total to £184.00, and your "clean" data would contain a number the supplier never wrote.
+
+```js tab="JavaScript" tab-group="lang" noRun
+// Steps 3 and 4 in a loop: up to maxRetries extra attempts. Every result says how many attempts it took.
+async function extractInvoice(text, maxRetries = 2) {
+    const input = [{ role: "user", content: text }];
+    let maxOutputTokens = 1000;
+    let failure;
+    for (let attempt = 1; attempt <= maxRetries + 1; attempt++) {
+        const result = await extractOnce(input, maxOutputTokens);
+        if (result.error === "refused") {
+            return { ok: false, reason: "refused", detail: result.detail, attempts: attempt };
+        }
+        if (result.error === "cut_off") {
+            maxOutputTokens *= 2; // the JSON didn't fit: give it more room
+            failure = { reason: "cut_off", detail: result.detail };
+            continue;
+        }
+        const problems = validateInvoice(result.invoice);
+        if (problems.length === 0) return { ok: true, invoice: result.invoice, attempts: attempt };
+        failure = { reason: "failed_checks", problems, lastOutput: result.invoice };
+        // Show the model its own reply, and exactly which checks failed.
+        input.push({ role: "assistant", content: result.raw });
+        input.push({
+            role: "user",
+            content:
+                `These checks failed:\n- ${problems.join("\n- ")}\n` +
+                "Read the document again and fix any value you copied wrongly. " +
+                "If the document itself says it, keep it as written.",
+        });
+    }
+    return { ok: false, ...failure, attempts: maxRetries + 1 };
+}
+```
+
+```python tab="Python" tab-group="lang"
+# Steps 3 and 4 in a loop: up to max_retries extra attempts. Every result says how many attempts it took.
+async def extract_invoice(text, max_retries=2):
+    input_items = [{"role": "user", "content": text}]
+    max_output_tokens = 1000
+    failure = {}
+    for attempt in range(1, max_retries + 2):
+        result = await extract_once(input_items, max_output_tokens)
+        if result.get("error") == "refused":
+            return {"ok": False, "reason": "refused", "detail": result["detail"], "attempts": attempt}
+        if result.get("error") == "cut_off":
+            max_output_tokens *= 2  # the JSON didn't fit: give it more room
+            failure = {"reason": "cut_off", "detail": result["detail"]}
+            continue
+        problems = validate_invoice(result["invoice"])
+        if not problems:
+            return {"ok": True, "invoice": result["invoice"], "attempts": attempt}
+        failure = {"reason": "failed_checks", "problems": problems, "last_output": result["invoice"]}
+        # Show the model its own reply, and exactly which checks failed.
+        input_items.append({"role": "assistant", "content": result["raw"]})
+        input_items.append({
+            "role": "user",
+            "content": "These checks failed:\n- " + "\n- ".join(problems) + "\n"
+            "Read the document again and fix any value you copied wrongly. "
+            "If the document itself says it, keep it as written.",
+        })
+    return {"ok": False, **failure, "attempts": max_retries + 1}
+```
+
+Two failures look alike but aren't. **Model mistakes**, like INV-1002's misread amount and swapped date, are usually fixed by one retry. **Document problems**, like INV-1003's total, fail every attempt, because the extraction is already correct. Retries can't tell the two apart, so cap them at 2 and let a person decide. Both are worth counting: lots of model mistakes means the prompt or the model needs work, and lots of document problems means a supplier needs a phone call.
+
+## Step 6: many documents, a few at a time
+
+One invoice takes a few seconds. A folder of 500, one after another, takes over half an hour. All 500 at once would hit your **rate limit** straight away ([Rate Limits, Errors and Retries](../llm-apis/errors-and-retries.mdx#rate-limits-in-plain-words)). The middle way is **limited concurrency**: keep a fixed number of calls running, and start the next one as soon as one finishes.
+
+This runs right here with fake jobs instead of model calls, so you can see the limit work:
+
+```js tab="JavaScript" tab-group="lang"
+// Run worker on every item, at most `limit` at a time. Results come back in the input's order.
+async function mapWithLimit(items, limit, worker) {
+    const results = new Array(items.length);
+    let next = 0;
+    async function lane() {
+        while (next < items.length) {
+            const i = next++; // take the next item; no other lane can take the same one
+            results[i] = await worker(items[i], i);
+        }
+    }
+    await Promise.all(Array.from({ length: Math.min(limit, items.length) }, lane));
+    return results;
+}
+
+// ---- Demo: only for this page, not part of extract.js ----
+const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+const jobs = [300, 100, 200, 100, 300, 100, 200, 100]; // how long each fake job takes, in ms
+let running = 0;
+let mostAtOnce = 0;
+
+const start = Date.now();
+const results = await mapWithLimit(jobs, 3, async (ms, i) => {
+    running++;
+    mostAtOnce = Math.max(mostAtOnce, running);
+    await sleep(ms);
+    running--;
+    return `job ${i + 1}`;
+});
+const total = jobs.reduce((sum, ms) => sum + ms, 0);
+console.log(results.join(", "));
+console.log(`at most ${mostAtOnce} at once`);
+console.log(`took about ${Math.round((Date.now() - start) / 100) * 100} ms, instead of ${total} ms one by one`);
+// job 1, job 2, job 3, job 4, job 5, job 6, job 7, job 8
+// at most 3 at once
+// took about 500 ms, instead of 1400 ms one by one
+```
+
+```python tab="Python" tab-group="lang"
+import asyncio
+import time
+
+
+# Run worker on every item, at most `limit` at a time. Results come back in the input's order.
+async def map_with_limit(items, limit, worker):
+    semaphore = asyncio.Semaphore(limit)  # a counter that lets only `limit` holders in at once
+
+    async def run(item, i):
+        async with semaphore:
+            return await worker(item, i)
+
+    return await asyncio.gather(*(run(item, i) for i, item in enumerate(items)))
+
+
+# ---- Demo: only for this page, not part of extract.py ----
+jobs = [300, 100, 200, 100, 300, 100, 200, 100]  # how long each fake job takes, in ms
+running = most_at_once = 0
+
+
+async def fake_job(ms, i):
+    global running, most_at_once
+    running += 1
+    most_at_once = max(most_at_once, running)
+    await asyncio.sleep(ms / 1000)
+    running -= 1
+    return f"job {i + 1}"
+
+
+async def main():
+    start = time.perf_counter()
+    results = await map_with_limit(jobs, 3, fake_job)
+    print(", ".join(results))
+    print(f"at most {most_at_once} at once")
+    print(f"took about {round((time.perf_counter() - start) * 10) * 100} ms, instead of {sum(jobs)} ms one by one")
+
+
+asyncio.run(main())
+# job 1, job 2, job 3, job 4, job 5, job 6, job 7, job 8
+# at most 3 at once
+# took about 500 ms, instead of 1400 ms one by one
+```
+
+Never more than 3 run at once, the results come back in the original order even though the jobs finished in a different order, and the whole batch takes about a third of the time. Pick the limit from your rate limit: if one invoice uses about 2,000 tokens and takes 5 seconds, 3 at a time is about 72,000 tokens a minute. When the limit is hit anyway, the SDK's own retries (`maxRetries: 3` in step 2) wait and try again.
+
+For big jobs that can wait, like re-extracting a year of invoices overnight, use the provider's **Batch API** instead: you upload all the requests in one file and collect the results later, usually within 24 hours, for about half the price. See [Keeping Costs Down](../production/cost.mdx).
+
+## Step 7: run it on a folder, with a review queue
+
+The last part reads every file in `invoices/`, runs 3 at a time, and writes two files. `invoices.json` gets the invoices that passed. `review-queue.jsonl` gets one line per failure: which file, why, the failed checks and the model's last attempt, so the reviewer doesn't start from zero. An error from the API, for example after the SDK's own retries ran out, goes to the queue too, so one bad call never stops the whole batch.
+
+```js tab="JavaScript" tab-group="lang" noRun
+// Every invoice in invoices/, 3 at a time. Good ones go to invoices.json, the rest to the review queue.
+const files = readdirSync("invoices").filter((name) => name.endsWith(".txt")).sort();
+const results = await mapWithLimit(files, 3, async (file) => {
+    try {
+        return { file, ...(await extractInvoice(readFileSync(`invoices/${file}`, "utf8"))) };
+    } catch (error) {
+        return { file, ok: false, reason: "api_error", detail: error.message, attempts: 0 };
+    }
+});
+
+const good = results.filter((r) => r.ok);
+writeFileSync("invoices.json", JSON.stringify(good.map((r) => ({ file: r.file, ...r.invoice })), null, 2));
+for (const r of results.filter((r) => !r.ok)) {
+    appendFileSync("review-queue.jsonl", JSON.stringify({ at: new Date().toISOString(), ...r }) + "\n");
+}
+
+for (const r of results) {
+    console.log(`${r.file}: ${r.ok ? "ok" : `review (${r.reason})`}, ${r.attempts} attempt(s)`);
+}
+const retried = results.filter((r) => r.ok && r.attempts > 1).length;
+console.log(`${good.length} extracted (${retried} after a retry), ${results.length - good.length} sent to review`);
+```
+
+```python tab="Python" tab-group="lang"
+# Every invoice in invoices/, 3 at a time. Good ones go to invoices.json, the rest to the review queue.
+async def process(path):
+    try:
+        return {"file": path.name, **await extract_invoice(path.read_text(encoding="utf-8"))}
+    except Exception as error:  # an API error after the SDK's own retries
+        return {"file": path.name, "ok": False, "reason": "api_error", "detail": str(error), "attempts": 0}
+
+
+async def main():
+    paths = sorted(Path("invoices").glob("*.txt"))
+    results = await map_with_limit(paths, 3, lambda path, i: process(path))
+
+    good = [r for r in results if r["ok"]]
+    Path("invoices.json").write_text(json.dumps([{"file": r["file"], **r["invoice"]} for r in good], indent=2), encoding="utf-8")
+    with open("review-queue.jsonl", "a", encoding="utf-8") as queue:
+        for r in results:
+            if not r["ok"]:
+                queue.write(json.dumps({"at": datetime.now(timezone.utc).isoformat(), **r}, ensure_ascii=False) + "\n")
+
+    for r in results:
+        print(f"{r['file']}: {'ok' if r['ok'] else 'review (' + r['reason'] + ')'}, {r['attempts']} attempt(s)")
+    retried = sum(1 for r in results if r["ok"] and r["attempts"] > 1)
+    print(f"{len(good)} extracted ({retried} after a retry), {len(results) - len(good)} sent to review")
+
+
+asyncio.run(main())
+```
+
+Run it with `node extract.js` (or `python extract.py`). With the three invoices from step 1, and a fourth, long order with 40 lines that didn't fit in 1,000 output tokens:
+
+```text
+inv-1001.txt: ok, 1 attempt(s)
+inv-1002.txt: ok, 2 attempt(s)
+inv-1003.txt: review (failed_checks), 3 attempt(s)
+inv-1004.txt: ok, 2 attempt(s)
+3 extracted (2 after a retry), 1 sent to review
+```
+
+*(Example output: yours will differ.)* And the line waiting for a person in `review-queue.jsonl`, shortened:
+
+```json
+{"at": "2026-12-01T09:14:03.512Z", "file": "inv-1003.txt", "ok": false, "reason": "failed_checks",
+ "problems": ["total 194.00 is not 184.00 + tax 0.00"], "lastOutput": {"invoice_number": "INV-1003", "total": 194, ...}, "attempts": 3}
+```
+
+That's the right result for INV-1003: the model copied it faithfully three times, and the problem is the supplier's. The review queue holds real invoices, often with names, addresses and bank details, so store it with the same access rules as the invoices themselves ([Guardrails](../production/guardrails.mdx)).
+
+## Test it
+
+The rules catch invoices that are **inconsistent**. They can't catch one that's consistent and wrong: the model reads 89.99 as 98.99 on a one-line invoice, and the total, copied the same way, still matches. To measure that, build an eval set, as in [Building an Eval Set](../evals/eval-sets.mdx):
+
+- **20 to 50 real invoices**, each with the correct JSON written by a person. Include the awkward ones: scanned PDFs, foreign currencies, credit notes with negative amounts, invoices with no due date.
+- **Score field by field**, not "the whole invoice matched". "Totals right 100%, due dates right 85%" tells you what to fix. "70% of invoices fully right" doesn't.
+- **Track three rates** on every run: field accuracy, how often a retry was needed, and how often an invoice went to review. A prompt change that raises accuracy but doubles the review rate may not be worth it.
+
+Run the eval on every change to the prompt, the schema or the model, as in [Evals in CI and Production](../evals/evals-in-ci.mdx). Each invoice a reviewer corrects is a ready-made new case: the text, and the right answer.
+
+## Make it better
+
+| Next step | What it fixes | Where |
+| --- | --- | --- |
+| Check the values against your systems | "INV-1001 was already paid", "we've never heard of this supplier" | Your own database: the same idea as the business rules |
+| Ask for a short quote per field | A reviewer can see where each value came from in the document | [Citations and Grounding](../rag/citations.mdx#structured-citations-claims-sources-and-quotes) |
+| Send easy invoices to a smaller model | Most invoices are simple, and a small model is cheaper and faster. Escalate to a bigger one when the checks fail | [Choosing a Model](../llm-apis/choosing-a-model.mdx) |
+| Read PDFs and images directly | Scanned invoices have no text layer. Multimodal models can read the page image | [Images, Audio and Multimodal Models](../how-llms-work/multimodal.mdx) |
+| A screen for reviewers | The review queue becomes a page: the document on the left, the fields on the right, with the failed checks highlighted | |
+
+Other providers follow the same pattern, with different setting names: see the table in [Structured Output](../llm-apis/structured-output.mdx#other-providers). The business rules, the retry loop and the review queue are plain code, and don't change at all.
+
+## In the interview
+
+"How do you get reliable structured data out of an LLM?" comes up often. Answer in layers: a strict schema for the shape, business rules in code for the values, retries with the error, and a review queue for what's left. See [How do you get structured output and JSON responses?](../../ai-interviews/questions/prompting.mdx#how-do-you-get-structured-output-and-json-responses) and [How do you validate LLM output?](../../ai-interviews/questions/security.mdx#how-do-you-validate-llm-output). As a project story, the strongest detail is INV-1003: knowing that some failures must go to a person, not back to the model ([Talking About Your Projects](../../ai-interviews/your-projects.mdx#a-simple-story)).
+
+<Callout title="Remember this" type="success">
+  - Define the type **once** (Zod or Pydantic). Strict mode guarantees the **shape**: every field present, the right types, `null` for missing.
+  - Tell the model to **copy, never correct**. A model that "fixes" a document invents data.
+  - A schema can't check relations between values. **Business rules in code** do: real dates, due after issue, a known currency, lines × price, totals, all **to the cent**.
+  - Check for a **cut-off** answer and a **refusal** before using the result. In Python, a cut-off reply makes `responses.parse` raise.
+  - **Retry with the failed checks**, at most 2 times. Model mistakes get fixed; document problems never will.
+  - Run many documents with **limited concurrency**, and send every failure, with its reason, to a **review queue** that a person works through.
+</Callout>

@@ -2,9 +2,395 @@
 title: "Few-Shot Examples"
 description: "Show the model a few examples of what you want."
 icon: Copy
-planned: true
 ---
 
-- Zero-shot vs few-shot
-- Picking good examples
-- When examples backfire
+Some things are hard to describe but easy to show. Try explaining in words exactly how short a support reply should be, what counts as "mixed" in a product review, or which tickets are "billing" and which are "account". A few examples get it across faster and more precisely than a paragraph of rules. This lesson covers when to show examples, how to pick good ones, where to put them, and the ways they can backfire.
+
+## Zero-shot vs few-shot
+
+In prompting, a **shot** is one worked example: an input together with the right output.
+
+- **Zero-shot:** instructions only, no examples.
+- **One-shot:** one example.
+- **Few-shot:** a few examples, usually 2 to 5.
+
+The same task, zero-shot:
+
+```text
+Classify the support ticket as billing, bug, feature_request or account.
+
+Ticket: The export button does nothing when I click it.
+Label:
+```
+
+And few-shot:
+
+```text
+Classify the support ticket as billing, bug, feature_request or account.
+
+Ticket: I was charged twice this month.
+Label: billing
+
+Ticket: The app crashes when I upload a photo.
+Label: bug
+
+Ticket: Please add a dark mode.
+Label: feature_request
+
+Ticket: I can't reset my password.
+Label: account
+
+Ticket: The export button does nothing when I click it.
+Label:
+```
+
+| Use | When |
+| --- | --- |
+| **Zero-shot** | The task is common and easy to describe, like "summarize" or "translate". Always try this first. |
+| **Few-shot** | The format is unusual, the labels need judgment, or zero-shot keeps getting the same kind of case wrong. |
+| **Neither: fine-tune** | You need the same behavior at very high volume, and you have hundreds of good examples. See [When to Fine-Tune](../fine-tuning/when-to-fine-tune.mdx). |
+
+## Why examples work
+
+Remember what an LLM does: it [predicts the next token](../how-llms-work/what-is-an-llm.mdx) by continuing the patterns it sees. In the few-shot prompt above, the text has a clear rhythm: "Ticket: ..., Label: one word". After four rounds of that, the most likely thing to come after the final "Label:" is one of the same labels, written the same way. The examples turn "what I want" into "a pattern to continue".
+
+One set of examples shows the model several things at once:
+
+- **The format:** one lowercase word, no explanation, no full stop.
+- **The labels:** exactly these four, spelled exactly this way.
+- **The judgment calls:** what counts as a bug and what counts as a feature request.
+- **The tone and length**, for writing tasks.
+
+This is called **in-context learning**. The model doesn't change or "remember" anything. Its weights stay exactly the same, and it learns from the examples only for this one request. Remove the examples, and the effect is gone. That's the big difference from [fine-tuning](../fine-tuning/how-fine-tuning-works.mdx), which changes the weights for good.
+
+## Picking good examples
+
+The examples matter more than the number of them. Good ones are:
+
+| Quality | Why | Bad sign |
+| --- | --- | --- |
+| **Varied** | So the model learns the rule, not one surface pattern | All examples are short, or all mention the same product |
+| **Include the tricky cases** | The easy cases mostly work already. The hard ones are why you're adding examples | Only obvious examples, like "I love it!" → positive |
+| **Cover every label** | A label it has never seen in the examples gets picked less | Three "billing" examples and no "account" |
+| **Exactly the right format** | The model copies the format precisely, including mistakes | One example has a full stop, another doesn't |
+| **Realistic** | Real inputs are messy: typos, run-on sentences, two questions in one | Perfectly clean, made-up text |
+
+**How many?** Usually 2 to 5. Add more only if your evals show it helps, because every example is sent, and paid for, on every request.
+
+**Order matters a little too.** Models can lean towards the label they saw most often, and towards the label of the **last** example. Mix the labels up, and don't always end with the same one.
+
+### Picking examples that cover every label
+
+Here's a small helper that picks examples from a pool, taking one from each label in turn, so every label appears before any label appears twice:
+
+```js tab="JavaScript" tab-group="lang"
+// A pool of labeled examples, for example collected from real past tickets.
+const pool = [
+    { text: "I was charged twice this month.", label: "billing" },
+    { text: "My invoice shows the wrong company name.", label: "billing" },
+    { text: "The app crashes when I upload a photo.", label: "bug" },
+    { text: "Search returns nothing for files with spaces.", label: "bug" },
+    { text: "Please add a dark mode.", label: "feature_request" },
+    { text: "Can you support exporting to PDF?", label: "feature_request" },
+    { text: "I can't reset my password.", label: "account" },
+    { text: "How do I change the email on my account?", label: "account" },
+];
+
+// Pick k examples, taking one per label in turn, so every label is shown.
+function pickCovering(pool, k) {
+    const byLabel = new Map();
+    for (const example of pool) {
+        if (!byLabel.has(example.label)) {
+            byLabel.set(example.label, []);
+        }
+        byLabel.get(example.label).push(example);
+    }
+    const picked = [];
+    for (let round = 0; picked.length < k; round++) {
+        const before = picked.length;
+        for (const examples of byLabel.values()) {
+            if (round < examples.length && picked.length < k) {
+                picked.push(examples[round]);
+            }
+        }
+        if (picked.length === before) {
+            break; // the pool has run out
+        }
+    }
+    return picked;
+}
+
+function buildPrompt(examples, ticket) {
+    const lines = ["Classify the support ticket as billing, bug, feature_request or account.", ""];
+    for (const example of examples) {
+        lines.push(`Ticket: ${example.text}`, `Label: ${example.label}`, "");
+    }
+    lines.push(`Ticket: ${ticket}`, "Label:");
+    return lines.join("\n");
+}
+
+const examples = pickCovering(pool, 4);
+console.log(buildPrompt(examples, "The export button does nothing when I click it."));
+```
+
+```python tab="Python" tab-group="lang"
+# A pool of labeled examples, for example collected from real past tickets.
+pool = [
+    {"text": "I was charged twice this month.", "label": "billing"},
+    {"text": "My invoice shows the wrong company name.", "label": "billing"},
+    {"text": "The app crashes when I upload a photo.", "label": "bug"},
+    {"text": "Search returns nothing for files with spaces.", "label": "bug"},
+    {"text": "Please add a dark mode.", "label": "feature_request"},
+    {"text": "Can you support exporting to PDF?", "label": "feature_request"},
+    {"text": "I can't reset my password.", "label": "account"},
+    {"text": "How do I change the email on my account?", "label": "account"},
+]
+
+
+# Pick k examples, taking one per label in turn, so every label is shown.
+def pick_covering(pool, k):
+    by_label = {}
+    for example in pool:
+        by_label.setdefault(example["label"], []).append(example)
+    picked = []
+    round_ = 0
+    while len(picked) < k:
+        before = len(picked)
+        for examples in by_label.values():
+            if round_ < len(examples) and len(picked) < k:
+                picked.append(examples[round_])
+        if len(picked) == before:
+            break  # the pool has run out
+        round_ += 1
+    return picked
+
+
+def build_prompt(examples, ticket):
+    lines = ["Classify the support ticket as billing, bug, feature_request or account.", ""]
+    for example in examples:
+        lines += [f"Ticket: {example['text']}", f"Label: {example['label']}", ""]
+    lines += [f"Ticket: {ticket}", "Label:"]
+    return "\n".join(lines)
+
+
+examples = pick_covering(pool, 4)
+print(build_prompt(examples, "The export button does nothing when I click it."))
+```
+
+Both print the few-shot prompt from the start of this lesson: one example of each label, then the real ticket, ending with `Label:` so the next token is the answer. Ask for 6 instead of 4, and you get every label once, then billing and bug a second time.
+
+## Where the examples go
+
+There are two common places.
+
+**1. Inside the instructions**, in their own tagged block. This is the simplest, and easy to read:
+
+```text
+Classify the support ticket as billing, bug, feature_request or account.
+Reply with the label only.
+
+<examples>
+<example>
+<ticket>I was charged twice this month.</ticket>
+<label>billing</label>
+</example>
+<example>
+<ticket>The app crashes when I upload a photo.</ticket>
+<label>bug</label>
+</example>
+</examples>
+```
+
+**2. As fake earlier turns of the conversation.** Each example becomes a user message followed by the assistant's "reply". The model sees exactly what an assistant answer looks like, so this works well when the output format must match precisely:
+
+```js tab="JavaScript" tab-group="lang" noRun
+import OpenAI from "openai";
+
+const client = new OpenAI();
+
+const response = await client.responses.create({
+    model: process.env.OPENAI_MODEL,
+    instructions: "Classify the support ticket as billing, bug, feature_request or account. "
+        + "Reply with the label only.",
+    input: [
+        // Examples, written as earlier turns of the conversation.
+        { role: "user", content: "I was charged twice this month." },
+        { role: "assistant", content: "billing" },
+        { role: "user", content: "The app crashes when I upload a photo." },
+        { role: "assistant", content: "bug" },
+        { role: "user", content: "Please add a dark mode." },
+        { role: "assistant", content: "feature_request" },
+        // The real ticket.
+        { role: "user", content: "The export button does nothing when I click it." },
+    ],
+});
+
+console.log(response.output_text);
+// Example output (yours will differ):
+// bug
+```
+
+```python tab="Python" tab-group="lang"
+import os
+from openai import OpenAI
+
+client = OpenAI()
+
+response = client.responses.create(
+    model=os.environ["OPENAI_MODEL"],
+    instructions="Classify the support ticket as billing, bug, feature_request or account. "
+    "Reply with the label only.",
+    input=[
+        # Examples, written as earlier turns of the conversation.
+        {"role": "user", "content": "I was charged twice this month."},
+        {"role": "assistant", "content": "billing"},
+        {"role": "user", "content": "The app crashes when I upload a photo."},
+        {"role": "assistant", "content": "bug"},
+        {"role": "user", "content": "Please add a dark mode."},
+        {"role": "assistant", "content": "feature_request"},
+        # The real ticket.
+        {"role": "user", "content": "The export button does nothing when I click it."},
+    ],
+)
+
+print(response.output_text)
+# Example output (yours will differ):
+# bug
+```
+
+| | In the instructions | As fake turns |
+| --- | --- | --- |
+| Easy to read and edit | Yes | Less so |
+| Shows the exact reply format | Mostly | Yes, exactly |
+| Risk of being taken as a real conversation | Low | Higher in a real chat, where it mixes with the user's history |
+| Works with prompt caching | Yes, if the block is fixed and comes first | Yes, if the turns are fixed and come first |
+
+Either way, make it clear they're **examples**, not facts or real history. In a chat app, an example turn that says "your order ships tomorrow" can be read as something that really happened.
+
+## When examples backfire
+
+Examples are powerful, and that cuts both ways.
+
+- **Copying.** The model copies details, not just the pattern. If every example reply mentions a refund, new replies start mentioning refunds too. If every example is two sentences long, every answer becomes two sentences, even when it needs five. Fix: vary the examples, and say "These show the format and tone. Don't reuse their details."
+- **Label bias.** Three "positive" examples and one "negative" push answers towards "positive". The last example's label gets a small extra pull. Fix: balance the labels and mix the order.
+- **Examples that disagree with the instructions.** If the instructions say "under 50 words" and the examples are 120 words long, the model usually follows the examples. Check that they match.
+- **Wrong examples.** A mistake in an example is taught as the right answer. Review them like code.
+- **Cost.** Every example is sent with every request. Five long examples can be thousands of extra tokens. Keep them short, put them in the fixed part of the prompt so [prompt caching](../llm-apis/prompt-caching.mdx) helps, and check with evals that each one earns its place.
+- **Reasoning models often don't need them.** Providers' guides for reasoning models suggest trying without examples first, and adding them only for an unusual output format. See [Reasoning Models](../how-llms-work/reasoning-models.mdx).
+
+## Choosing examples by similarity
+
+A fixed set of 4 examples can't cover every kind of input. A better approach for big apps is **dynamic few-shot**:
+
+1. Keep a **library** of hundreds of good, reviewed examples.
+2. For each new input, find the examples **most similar** to it.
+3. Put only those few in the prompt.
+
+A question about an invoice then gets examples about invoices, not about dark mode. The most similar examples teach the most, because they show the hard judgment calls for **this kind** of input.
+
+"Similar" really means similar in **meaning**, which is what [embeddings](../embeddings-search/embeddings.mdx) measure. Here's the idea with a simple stand-in, the share of words two texts have in common:
+
+```js tab="JavaScript" tab-group="lang"
+const pool = [
+    { text: "I was charged twice this month.", label: "billing" },
+    { text: "My invoice shows the wrong company name.", label: "billing" },
+    { text: "The app crashes when I upload a photo.", label: "bug" },
+    { text: "Search returns nothing for files with spaces.", label: "bug" },
+    { text: "Please add a dark mode.", label: "feature_request" },
+    { text: "Can you support exporting to PDF?", label: "feature_request" },
+    { text: "I can't reset my password.", label: "account" },
+    { text: "How do I change the email on my account?", label: "account" },
+];
+
+// A stand-in for "similar meaning": the share of words two texts have in common.
+// Real apps use embeddings here, which also match different words with the same meaning.
+function words(text) {
+    return new Set(text.toLowerCase().match(/[a-z]+/g));
+}
+
+function similarity(a, b) {
+    const wordsA = words(a);
+    const wordsB = words(b);
+    const shared = [...wordsA].filter((w) => wordsB.has(w)).length;
+    const all = new Set([...wordsA, ...wordsB]).size;
+    return shared / all;
+}
+
+const ticket = "Why does my invoice show the wrong amount?";
+const ranked = pool
+    .map((example) => ({ ...example, score: similarity(ticket, example.text) }))
+    .sort((a, b) => b.score - a.score);
+
+for (const example of ranked.slice(0, 3)) {
+    console.log(`${example.score.toFixed(2)}  ${example.label}  ${example.text}`);
+}
+// 0.36  billing  My invoice shows the wrong company name.
+// 0.13  account  How do I change the email on my account?
+// 0.08  account  I can't reset my password.
+```
+
+```python tab="Python" tab-group="lang"
+import re
+
+pool = [
+    {"text": "I was charged twice this month.", "label": "billing"},
+    {"text": "My invoice shows the wrong company name.", "label": "billing"},
+    {"text": "The app crashes when I upload a photo.", "label": "bug"},
+    {"text": "Search returns nothing for files with spaces.", "label": "bug"},
+    {"text": "Please add a dark mode.", "label": "feature_request"},
+    {"text": "Can you support exporting to PDF?", "label": "feature_request"},
+    {"text": "I can't reset my password.", "label": "account"},
+    {"text": "How do I change the email on my account?", "label": "account"},
+]
+
+
+# A stand-in for "similar meaning": the share of words two texts have in common.
+# Real apps use embeddings here, which also match different words with the same meaning.
+def words(text):
+    return set(re.findall(r"[a-z]+", text.lower()))
+
+
+def similarity(a, b):
+    words_a, words_b = words(a), words(b)
+    return len(words_a & words_b) / len(words_a | words_b)
+
+
+ticket = "Why does my invoice show the wrong amount?"
+ranked = sorted(pool, key=lambda example: similarity(ticket, example["text"]), reverse=True)
+
+for example in ranked[:3]:
+    score = similarity(ticket, example["text"])
+    print(f"{score:.2f}  {example['label']}  {example['text']}")
+# 0.36  billing  My invoice shows the wrong company name.
+# 0.13  account  How do I change the email on my account?
+# 0.08  account  I can't reset my password.
+```
+
+The invoice example wins clearly. But look at the other two: they only matched on the word "my". Word overlap is crude, and it would miss "I was charged twice", which is about billing but shares no words with the ticket. Embeddings fix that, because they compare meaning, not spelling. That's why real dynamic few-shot uses an embedding search, often combined with the label-covering idea above, so the picked examples are both similar **and** varied.
+
+## Few-shot or fine-tuning?
+
+Both teach the model by example. The difference is where the examples live:
+
+| | Few-shot | Fine-tuning |
+| --- | --- | --- |
+| Where the examples live | In every prompt | In the model's weights, after training |
+| Examples needed | 2 to 5, or a library to pick from | Usually hundreds or more |
+| Changing the behavior | Edit the prompt, instantly | Train again |
+| Cost per request | Higher: the examples are sent every time | Lower: no examples to send |
+| Best for | Getting started, changing often, moderate volume | Stable tasks at high volume |
+
+Start with few-shot. Move to fine-tuning only when your evals show prompts can't get there, or the token cost of the examples adds up at your volume.
+
+## In the interview
+
+"Zero-shot vs few-shot?" is a common warm-up question. The short answer is in [Prompt Engineering: zero-shot vs few-shot](../../ai-interviews/questions/prompting.mdx#zero-shot-vs-few-shot-prompting).
+
+<Callout title="Remember this" type="success">
+  - **Zero-shot** = instructions only. **Few-shot** = add 2 to 5 worked examples. Start zero-shot.
+  - Examples work because the model **continues patterns**. It's in-context learning: the weights don't change.
+  - Good examples are **varied**, include the **tricky cases**, **cover every label**, and use exactly the right **format**.
+  - Put them in a tagged block in the instructions, or as fake user and assistant turns. Mark them clearly as examples.
+  - They backfire through **copying**, **label bias**, contradicting the instructions, and **token cost**.
+  - For big apps, pick examples **by similarity** (embeddings) from a library, while keeping the labels varied.
+</Callout>

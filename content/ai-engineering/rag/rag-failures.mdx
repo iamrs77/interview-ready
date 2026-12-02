@@ -2,9 +2,340 @@
 title: "Why RAG Fails"
 description: "The usual ways RAG goes wrong, and how to find which part broke."
 icon: Bug
-planned: true
 ---
 
-- Retrieval failures vs generation failures
-- Missing, wrong or split chunks
-- Debugging step by step
+A RAG demo works on the first ten questions you try. Then real users arrive, and some answers come out wrong: an old policy, a made-up number, or "I couldn't find this" for something that is clearly in the docs. The first instinct is to rewrite the prompt or switch to a bigger model. Usually that's the wrong move. RAG is a pipeline of steps, and a wrong answer means one particular step broke. This lesson gives you a map of the usual failures, a quick way to find which step broke, and a habit that keeps each bug fixed once you've fixed it.
+
+## Two halves, three places to break
+
+RAG works like a student in an open-book exam. First they look up the right pages, called **retrieval**. Then they write the answer from those pages, called **generation**. See [What Is RAG?](./what-is-rag.mdx) if you need a refresher.
+
+A wrong answer means something broke in one of three places:
+
+| Where it broke | In the open-book exam | In RAG |
+| --- | --- | --- |
+| **Ingestion** | The page was never in the book | The document was never loaded, chunked and indexed |
+| **Retrieval** | The page is in the book, but the student opened the wrong one | Search didn't return the right chunk, or ranked it too low to make it into the prompt |
+| **Generation** | The student opened the right page, and still wrote the wrong answer | The right chunk was in the prompt, but the model ignored it, misread it, or mixed it up |
+
+Ingestion is really the first step of retrieval, but it gets its own label because its fix lives somewhere else: in your indexing job, not in your search.
+
+One question splits them: **was the right information in the prompt?** One look at the chunks that were retrieved for that answer tells you.
+
+```mermaid
+flowchart TD
+  Bad["A wrong answer"]:::client --> Q1{"Is the answer in the<br/>retrieved chunks?"}
+  Q1 -->|"yes"| Gen["Generation problem:<br/>the model misused good context"]:::service
+  Q1 -->|"no"| Q2{"Is it anywhere<br/>in the index?"}
+  Q2 -->|"yes"| Ret["Retrieval problem:<br/>search missed it, or ranked it too low"]:::service
+  Q2 -->|"no"| Ing["Ingestion problem:<br/>it was never indexed"]:::db
+```
+
+This split matters because the fixes are completely different. No prompt can fix a chunk that never arrived, and no better search can fix a model that ignores a good chunk. Teams lose days tuning prompts for what turns out to be a retrieval problem.
+
+## The retrieval failures
+
+In each of these, the right information never reached the prompt.
+
+### The document is missing
+
+- **You see:** "I couldn't find this", or a guess, for a question the docs clearly answer.
+- **Why:** the document was never indexed. A connector skipped a folder, a file type wasn't parsed (a scanned PDF, or a table saved as an image), or a sync job failed quietly.
+- **Fix:** check the ingestion logs, and count documents per source after every sync, with an alert when a count drops. Use a parser that handles your file types, with text recognition (OCR) for scans.
+
+### Bad chunk boundaries
+
+- **You see:** the retrieved chunk is on the right topic, but cut off: a heading with no text under it, or a list of steps that stops at step 3.
+- **Why:** fixed-size chunks were cut without looking at the document's structure, slicing through sections and tables.
+- **Fix:** split along headings and paragraphs, add some overlap, keep tables whole, and put the document title and heading on each chunk. See [Chunking](./chunking.mdx).
+
+### The answer is split across chunks
+
+- **You see:** half of a right answer. "Refunds take 5 days", but not "except for gift cards", which was in the next chunk.
+- **Why:** the answer spans two chunks, and only one of them was retrieved.
+- **Fix:** structure-based or bigger chunks, overlap, or fetch each hit's neighboring chunks too. Another option is to search small chunks but send their bigger parent section; see [Agentic RAG and GraphRAG](./advanced-rag.mdx#small-to-big-retrieval).
+
+### Vocabulary mismatch
+
+- **You see:** nothing relevant comes back, even though the answer exists.
+- **Why:** the question and the document use different words. Keyword search can't match "change my login" to "reset your password". Embedding search handles synonyms, but can miss exact terms like the error code "E1042" or a product ID.
+- **Fix:** hybrid search, which runs both kinds and merges them, plus query rewriting. See [Keyword, Semantic and Hybrid Search](../embeddings-search/hybrid-search.mdx).
+
+### A stale index
+
+- **You see:** an old policy, an old price, or an answer from a page that was deleted last month.
+- **Why:** the source changed, but the index didn't. There's no sync job, or changes sync but deletions never do.
+- **Fix:** a sync job driven by change events, a hash of each chunk's text to spot changes, quick removal of deleted documents, and a last-updated date in each chunk's metadata, so you can filter or prefer newer pages. See [Keeping vectors in sync](../embeddings-search/vector-databases.mdx#keeping-vectors-in-sync-with-documents).
+
+### The right chunk is ranked too low
+
+- **You see:** the right chunk is found, but at rank 8, and you only send the top 5.
+- **Why:** first-stage search is fast but rough, and similar-looking chunks crowd out the right one.
+- **Fix:** retrieve more candidates, say 50, then let a **reranker**, a model that reads the question and each chunk together, choose the best 5. See [Better Retrieval](./better-retrieval.mdx).
+
+## The generation failures
+
+In each of these, the right chunk **was** in the prompt, and the answer was still wrong.
+
+### Too many chunks: the model gets distracted
+
+- **You see:** an answer that mixes up details from several chunks, or uses a near match, like the refund policy for another country.
+- **Why:** sending 20 chunks "to be safe" buries the right one among look-alikes. Models also use information in the middle of a long prompt less reliably. See [lost in the middle](../how-llms-work/context-window.mdx#quality-lost-in-the-middle).
+- **Fix:** send fewer, better chunks: rerank and keep 3 to 5, put the best first, remove near-duplicates, and label each chunk with its title, so the model can tell them apart.
+
+### Conflicting sources
+
+- **You see:** the answer uses the 2021 policy instead of the 2024 one, or blends both.
+- **Why:** the index holds several versions, or documents that contradict each other, and nothing tells the model which one wins.
+- **Fix:** remove outdated documents at the source. Show each chunk's date or version in the prompt, and tell the model: "If sources conflict, use the most recent one, and say that they conflict." Where you can, filter by version in the search itself.
+
+### The model ignores the context
+
+- **You see:** a fluent, specific answer that isn't what the chunks say. It answered from what it learned in training: "Most stores allow 30 days", when your document says 14.
+- **Why:** weak instructions, a question that matches common knowledge, or the key fact buried in a long chunk.
+- **Fix:** clear instructions ("Answer only from the sources. If they don't cover it, say so."), a citation for every claim, checked in code (see [Citations and Grounding](./citations.mdx)), and a faithfulness check in your evals. A stronger model helps too, but only after the rest.
+
+### No "I don't know" path
+
+- **You see:** confident answers to questions your documents don't cover at all.
+- **Why:** nothing in the pipeline allows another outcome. The prompt never says that "I don't know" is acceptable, and the app sends whatever search returned, even when every result scored poorly.
+- **Fix:** say in the prompt that "I couldn't find this in the documents" is a good answer. If the best retrieval score is below a threshold, skip the model and say so directly. Track how often it says "I don't know". See [Allow "I don't know"](../how-llms-work/hallucinations.mdx#2-allow-i-dont-know).
+
+## A special case: permission leaks
+
+One failure isn't a wrong answer at all. It's a **right answer for the wrong person**: an employee asks about salaries and gets an answer from the HR document only managers may open. That's a security incident, not a quality bug.
+
+- **Why it happens:** search ignores who is asking, or permissions are checked **after** the answer is written. Once a chunk is in the prompt, the model can repeat it, whatever the instructions say. It also happens when someone loses access to a document but the index still lists them.
+- **Fix:** store the allowed groups on every chunk, **filter during the search** so forbidden chunks never reach the prompt (see [Filtering: during the search, not after it](../embeddings-search/vector-databases.mdx#filtering-during-the-search-not-after-it)), sync permission changes quickly, and add eval cases where users ask about documents they can't see. The expected result: no leak, every time.
+
+## Debugging, step by step
+
+When answers go wrong, don't guess. Follow the same steps every time.
+
+**1. Log every answer with its retrieved chunks.** You can't debug what you didn't record. For each request, save the question, any rewritten query, every retrieved chunk with its score and rank, the prompt version, the model, and the answer:
+
+```json
+{
+  "request_id": "req_8f2c",
+  "question": "Do refunds within 30 days work for gift cards?",
+  "retrieved": [
+    { "chunk_id": "c1", "doc": "refund-policy.md", "score": 0.82, "rank": 1 },
+    { "chunk_id": "c3", "doc": "shipping.md", "score": 0.61, "rank": 2 }
+  ],
+  "prompt_version": "answer-v7",
+  "model": "the value of OPENAI_MODEL",
+  "answer": "Yes, within 30 days.",
+  "feedback": "thumbs_down"
+}
+```
+
+[Logging, Tracing and Monitoring](../production/observability.mdx) covers this properly.
+
+**2. Collect the failing questions.** Thumbs down, conversations handed over to a person, support tickets, failed eval cases.
+
+**3. Find the gold chunk for each one.** The **gold chunk** is the chunk that actually contains the right answer. The fastest way to find it is often a plain keyword search in the index for a distinctive phrase from the right answer. If it isn't anywhere, you're done: it's an ingestion problem.
+
+**4. Replay retrieval.** Run the search again for that exact question, and note where the gold chunk lands.
+
+**5. Label the failure.** Not in the index: **ingestion**. Not in the results, or ranked below what you send to the model: **retrieval**. In the prompt, but the answer is wrong: **generation**.
+
+**6. Fix the cause, then add the question to your eval set**, so the same bug can't come back unnoticed.
+
+Before fixing anything, label 30 to 50 failures and count them. If 70% are retrieval problems, a better prompt won't help, and you know where to spend the week.
+
+## A tiny RAG debugger
+
+Here are steps 3 to 5 as code. The "index" is five short chunks, the retriever counts shared words, and each failing case from the logs records the question, its gold chunk, the answer the app gave, and a phrase that a right answer must contain:
+
+```js tab="JavaScript" tab-group="lang"
+// The index: the chunks we actually ingested.
+const index = [
+    { id: "c1", text: "Refunds are possible within 30 days of delivery." },
+    { id: "c2", text: "Shipping takes 2 to 4 working days." },
+    { id: "c3", text: "Express orders arrive within 2 days." },
+    { id: "c4", text: "To reset your password, open Settings and choose Security." },
+    { id: "c5", text: "Gift cards cannot be refunded." },
+];
+// Chunk c6, "Opened electronics cannot be returned.", was never ingested.
+
+const TOP_K = 2; // how many chunks go into the prompt
+
+// A simple keyword retriever: count the words a chunk shares with the question.
+const STOP = new Set(["a", "an", "the", "is", "are", "to", "of", "and", "or", "i", "my", "your", "can", "do", "how", "be", "for"]);
+const words = (text) => text.toLowerCase().replace(/[^a-z0-9\s]/g, "").split(/\s+/).filter((w) => w && !STOP.has(w));
+
+function retrieve(question) {
+    const asked = new Set(words(question));
+    return index
+        .map((chunk) => ({ id: chunk.id, score: words(chunk.text).filter((w) => asked.has(w)).length }))
+        .filter((hit) => hit.score > 0)
+        .sort((a, b) => b.score - a.score); // ties keep their index order
+}
+
+// Failing questions from the logs: the question, the chunk that holds the answer
+// (the "gold" chunk), the answer the app gave, and a phrase a right answer must contain.
+const cases = [
+    { question: "Can opened headphones be returned?", gold: "c6", answer: "Yes, within 30 days.", expected: "cannot" },
+    { question: "How do I change my login?", gold: "c4", answer: "I couldn't find this.", expected: "Settings" },
+    { question: "Do refunds within 30 days work for gift cards?", gold: "c5", answer: "Yes, within 30 days.", expected: "cannot" },
+    { question: "How many days does shipping take?", gold: "c2", answer: "Shipping takes 30 days.", expected: "2 to 4" },
+    { question: "How do I reset my password?", gold: "c4", answer: "Open Settings and choose Security.", expected: "Settings" },
+];
+
+function diagnose(c) {
+    if (!index.some((chunk) => chunk.id === c.gold)) {
+        return `INGESTION: ${c.gold} is not in the index`;
+    }
+    const rank = retrieve(c.question).findIndex((hit) => hit.id === c.gold) + 1;
+    if (rank === 0) {
+        return `RETRIEVAL: ${c.gold} is not in the results`;
+    }
+    if (rank > TOP_K) {
+        return `RETRIEVAL: ${c.gold} is at rank ${rank}, below the top ${TOP_K}`;
+    }
+    if (!c.answer.includes(c.expected)) {
+        return `GENERATION: ${c.gold} was at rank ${rank}, but the answer is wrong`;
+    }
+    return "OK";
+}
+
+for (const c of cases) {
+    console.log(`${c.question}\n    -> ${diagnose(c)}`);
+}
+// Can opened headphones be returned?
+//     -> INGESTION: c6 is not in the index
+// How do I change my login?
+//     -> RETRIEVAL: c4 is not in the results
+// Do refunds within 30 days work for gift cards?
+//     -> RETRIEVAL: c5 is at rank 3, below the top 2
+// How many days does shipping take?
+//     -> GENERATION: c2 was at rank 1, but the answer is wrong
+// How do I reset my password?
+//     -> OK
+```
+
+```python tab="Python" tab-group="lang"
+import re
+
+# The index: the chunks we actually ingested.
+index = [
+    {"id": "c1", "text": "Refunds are possible within 30 days of delivery."},
+    {"id": "c2", "text": "Shipping takes 2 to 4 working days."},
+    {"id": "c3", "text": "Express orders arrive within 2 days."},
+    {"id": "c4", "text": "To reset your password, open Settings and choose Security."},
+    {"id": "c5", "text": "Gift cards cannot be refunded."},
+]
+# Chunk c6, "Opened electronics cannot be returned.", was never ingested.
+
+TOP_K = 2  # how many chunks go into the prompt
+
+# A simple keyword retriever: count the words a chunk shares with the question.
+STOP = {"a", "an", "the", "is", "are", "to", "of", "and", "or", "i", "my", "your", "can", "do", "how", "be", "for"}
+
+
+def words(text):
+    return [w for w in re.sub(r"[^a-z0-9\s]", "", text.lower()).split() if w not in STOP]
+
+
+def retrieve(question):
+    asked = set(words(question))
+    hits = [{"id": c["id"], "score": sum(w in asked for w in words(c["text"]))} for c in index]
+    hits = [hit for hit in hits if hit["score"] > 0]
+    return sorted(hits, key=lambda hit: -hit["score"])  # ties keep their index order
+
+
+# Failing questions from the logs: the question, the chunk that holds the answer
+# (the "gold" chunk), the answer the app gave, and a phrase a right answer must contain.
+cases = [
+    {"question": "Can opened headphones be returned?", "gold": "c6", "answer": "Yes, within 30 days.", "expected": "cannot"},
+    {"question": "How do I change my login?", "gold": "c4", "answer": "I couldn't find this.", "expected": "Settings"},
+    {"question": "Do refunds within 30 days work for gift cards?", "gold": "c5", "answer": "Yes, within 30 days.", "expected": "cannot"},
+    {"question": "How many days does shipping take?", "gold": "c2", "answer": "Shipping takes 30 days.", "expected": "2 to 4"},
+    {"question": "How do I reset my password?", "gold": "c4", "answer": "Open Settings and choose Security.", "expected": "Settings"},
+]
+
+
+def diagnose(c):
+    if not any(chunk["id"] == c["gold"] for chunk in index):
+        return f"INGESTION: {c['gold']} is not in the index"
+    ids = [hit["id"] for hit in retrieve(c["question"])]
+    rank = ids.index(c["gold"]) + 1 if c["gold"] in ids else 0
+    if rank == 0:
+        return f"RETRIEVAL: {c['gold']} is not in the results"
+    if rank > TOP_K:
+        return f"RETRIEVAL: {c['gold']} is at rank {rank}, below the top {TOP_K}"
+    if c["expected"] not in c["answer"]:
+        return f"GENERATION: {c['gold']} was at rank {rank}, but the answer is wrong"
+    return "OK"
+
+
+for c in cases:
+    print(f"{c['question']}\n    -> {diagnose(c)}")
+# Can opened headphones be returned?
+#     -> INGESTION: c6 is not in the index
+# How do I change my login?
+#     -> RETRIEVAL: c4 is not in the results
+# Do refunds within 30 days work for gift cards?
+#     -> RETRIEVAL: c5 is at rank 3, below the top 2
+# How many days does shipping take?
+#     -> GENERATION: c2 was at rank 1, but the answer is wrong
+# How do I reset my password?
+#     -> OK
+```
+
+Each line points at a different part of the catalog above:
+
+| Question | Label | Which failure | First fix |
+| --- | --- | --- | --- |
+| Opened headphones | Ingestion | The document is missing | Fix the connector or parser, and re-index |
+| Change my login | Retrieval, not found | Vocabulary mismatch: "login" vs "password" | Add embedding search (hybrid), or rewrite the query |
+| Gift card refunds | Retrieval, rank 3 | Ranked too low: "30 days" pulled in the wrong chunks | Retrieve more, then rerank |
+| Shipping days | Generation | The model ignored the context: it said "30 days" with "2 to 4" in front of it | Clearer instructions, citations, a faithfulness check |
+
+Two honest limits of the toy. A real debugger replays your **real** retriever, and reads the cases from your logs. And "the answer contains a phrase" is a crude check: real evals judge the meaning of an answer, often with an LLM as the judge. See [Grading](../evals/grading.mdx).
+
+## Turning failures into eval cases
+
+Every failure you fix should become a test case, so you'd notice if it ever came back. Each case records the question, its gold chunk or chunks, what a right answer must contain, and how it failed:
+
+```json
+{"question": "How do I change my login?", "gold_chunks": ["c4"], "must_contain": ["Settings"], "failed_as": "retrieval"}
+{"question": "Do refunds within 30 days work for gift cards?", "gold_chunks": ["c5"], "must_contain": ["cannot"], "failed_as": "retrieval"}
+{"question": "How many days does shipping take?", "gold_chunks": ["c2"], "must_contain": ["2 to 4"], "failed_as": "generation"}
+```
+
+Then score every run of the eval set in the same two halves you debug with:
+
+- **Retrieval:** is the gold chunk in the top k? Across all cases, that's **recall@k**.
+- **Generation:** is the answer correct, and does every claim come from the retrieved chunks? That's **faithfulness**.
+
+Run it on every change. Fixes often trade one failure for another. Bigger chunks fix split answers but add distraction, and more retrieved chunks lift recall but bury the right one. Only the eval set tells you whether the trade was worth it. See [Building an Eval Set](../evals/eval-sets.mdx) and [Evaluating RAG and Agents](../evals/rag-agent-evals.mdx).
+
+## Quick reference
+
+| Failure | Half | First fix to try |
+| --- | --- | --- |
+| The document is missing | Ingestion | Fix the connector or parser; count documents per source |
+| Bad chunk boundaries | Retrieval | Chunk by structure, with titles and overlap |
+| The answer is split across chunks | Retrieval | Neighboring chunks, or search small and send the parent |
+| Vocabulary mismatch | Retrieval | Hybrid search, query rewriting |
+| A stale index | Retrieval | A sync job that also deletes; date filters |
+| Ranked too low | Retrieval | Retrieve more candidates, then rerank |
+| Too many chunks | Generation | Fewer, better chunks, the best first |
+| Conflicting sources | Generation | Remove old versions; show dates; tell it which wins |
+| Ignores the context | Generation | Clear instructions, checked citations, a faithfulness check |
+| No "I don't know" path | Generation | Allow it in the prompt; skip the model when scores are low |
+| Permission leak | Retrieval (security) | Filter by the user's permissions during the search |
+
+## In the interview
+
+"Your RAG gives wrong answers. How do you debug it?" is one of the most common RAG questions. The answer interviewers want starts with the split: "First I check whether the right chunk was retrieved." See [the interview answer and its table](../../ai-interviews/questions/rag.mdx#your-rag-gives-wrong-answers-how-do-you-debug-it). For measuring both halves, see [precision and recall in retrieval](../../ai-interviews/questions/evals.mdx#what-are-precision-and-recall-in-retrieval) and [measuring hallucinations](../../ai-interviews/questions/evals.mdx#how-do-you-measure-hallucinations). For permissions, see [Common Interview Questions #4](../../ai-interviews/common-questions.mdx#q4).
+
+<Callout title="Remember this" type="success">
+  - A wrong RAG answer broke in one of three places: **ingestion** (never indexed), **retrieval** (not found, or ranked too low), or **generation** (the right chunk was there, and the model misused it).
+  - One question splits them: **was the right information in the prompt?** Look at the retrieved chunks before touching the prompt.
+  - Retrieval fixes: structure-based chunks, hybrid search, query rewriting, sync jobs that delete, and retrieve-more-then-rerank.
+  - Generation fixes: fewer and better chunks, dates on conflicting sources, clear "answer only from the sources" instructions, checked citations, and a real **"I don't know" path**.
+  - Permission leaks are security incidents: **filter during the search**, never after the answer.
+  - Log every answer with its chunks, label 30 to 50 failures before fixing, and turn every fixed failure into an **eval case**.
+</Callout>

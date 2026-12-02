@@ -2,10 +2,697 @@
 title: "Evaluating RAG and Agents"
 description: "Scoring retrieval, answers and an agent's steps."
 icon: Microscope
-planned: true
 ---
 
-- Retrieval: precision, recall@k and MRR
-- Faithfulness and relevance
-- Measuring hallucinations
-- Judging an agent's steps
+A RAG app gives a wrong answer. Was the right document never found, or was it found and then misread? An agent finishes a task. Did it do it the safe way, or did it get lucky? A single "good or bad" score can't tell you. RAG and agents are **pipelines** with several steps, so you score **each step** with its own metric. Then a drop in quality points straight at the step that broke. This lesson shows the metrics for each step, how to compute them, and how to measure hallucinations properly. The [Why Evals Matter](./why-evals.mdx), [Building an Eval Set](./eval-sets.mdx) and [Grading](./grading.mdx) lessons cover the basics this one builds on.
+
+## Score the two halves of RAG separately
+
+A RAG answer goes through two steps: **retrieval** finds chunks, and **generation** writes the answer from them. Each step can fail on its own:
+
+```mermaid
+flowchart LR
+  Q["Question"]:::client --> R["Retrieve"]:::service --> C["Top-k chunks"]:::db --> G["Generate"]:::service --> A["Answer"]:::client
+  C -.- RM["Retrieval metrics:<br/>precision@k, recall@k,<br/>MRR, NDCG"]:::external
+  A -.- GM["Generation metrics:<br/>faithfulness, relevance,<br/>correctness"]:::external
+```
+
+| Step | The question it answers | Metrics | What you need |
+| --- | --- | --- | --- |
+| **Retrieval** | Did we find the chunks that hold the answer? | Precision@k, recall@k, MRR, NDCG | For each question, the IDs of the chunks that answer it |
+| **Generation** | Given those chunks, is the answer good? | Faithfulness, answer relevance, correctness | The question, the chunks, the answer, and usually a reference answer |
+
+Scoring them apart turns "the bot got worse" into something you can fix:
+
+- **Retrieval scores dropped:** the problem is in chunking, embeddings or search. No prompt change will help.
+- **Retrieval is fine, but faithfulness dropped:** the right chunks arrived, and the model ignored or misread them. Look at the prompt and the model.
+
+That's the same "retrieval or generation?" question from [Why RAG Fails](../rag/rag-failures.mdx), turned into numbers.
+
+## Retrieval metrics
+
+To score retrieval, each eval question needs a label: **which chunks really answer it**, by ID. You can mark them by hand, or let an LLM suggest them and have a person check. See [Building an Eval Set](./eval-sets.mdx). With those labels, retrieval scoring is plain code: no model calls, fast, free, and the same result every run. That makes it the cheapest eval you have, so run it on every change to chunking, embeddings or search settings.
+
+Here are the four metrics in plain words. **k** is how many results you look at, usually the number of chunks you put in the prompt.
+
+| Metric | Plain words | Cares about order? |
+| --- | --- | --- |
+| **Precision@k** | Of the k chunks we returned, what share were relevant? Low precision = noise in the prompt | No |
+| **Recall@k** | Of all the relevant chunks, what share did we return? Low recall = missing information | No |
+| **MRR** (mean reciprocal rank) | How high was the **first** relevant chunk? 1st place scores 1, 2nd scores 1/2, 3rd scores 1/3, none scores 0. Averaged over questions | Yes |
+| **NDCG@k** (normalized discounted cumulative gain) | How close is our order to the best possible order? Each relevant chunk counts for less the lower it sits | Yes |
+
+For RAG, **recall@k usually matters most**: the model can't use a chunk it never saw. Precision matters next, because irrelevant chunks cost tokens and can distract the model. MRR and NDCG matter when you keep only the top few results, so the best chunk must rank high.
+
+### NDCG in one paragraph
+
+NDCG gives each relevant result a value, then **discounts** it by its position: the result in position 1 counts fully, position 2 counts 1 ÷ log2(3) ≈ 0.63, position 3 counts 1 ÷ log2(4) = 0.5, and so on. Adding these up gives the **DCG** (discounted cumulative gain). Then it divides by the DCG of the **ideal** order, with every relevant chunk at the top, so the score lands between 0 and 1. It can also handle grades of relevance ("perfect", "partly useful") instead of just yes or no. The calculator below uses yes or no.
+
+### A retrieval metrics calculator
+
+The first question is the same example as the [interview page](../../ai-interviews/questions/evals.mdx#what-are-precision-and-recall-in-retrieval): 5 chunks returned, 3 of them relevant, out of 4 relevant chunks in total.
+
+```js tab="JavaScript" tab-group="lang"
+// A small labeled set: for each question, what the search returned (best first)
+// and which chunks really answer it.
+const evalSet = [
+    { question: "What is the return window?", retrieved: ["c1", "c7", "c3", "c9", "c4"], relevant: ["c1", "c3", "c4", "c8"] },
+    { question: "How long do refunds take?", retrieved: ["c5", "c2", "c6", "c8", "c9"], relevant: ["c2"] },
+    { question: "Do you ship to Canada?", retrieved: ["c4", "c5", "c6", "c7", "c1"], relevant: ["c3"] },
+];
+
+function precisionAtK(retrieved, relevant, k) {
+    const hits = retrieved.slice(0, k).filter((id) => relevant.includes(id)).length;
+    return hits / k;
+}
+
+function recallAtK(retrieved, relevant, k) {
+    const hits = retrieved.slice(0, k).filter((id) => relevant.includes(id)).length;
+    return hits / relevant.length;
+}
+
+function reciprocalRank(retrieved, relevant) {
+    const position = retrieved.findIndex((id) => relevant.includes(id));
+    return position === -1 ? 0 : 1 / (position + 1);
+}
+
+function ndcgAtK(retrieved, relevant, k) {
+    // Each relevant result is worth 1, divided by log2(position + 1): lower down = worth less.
+    let dcg = 0;
+    retrieved.slice(0, k).forEach((id, i) => {
+        if (relevant.includes(id)) dcg += 1 / Math.log2(i + 2);
+    });
+    // The best possible score: every relevant chunk at the very top.
+    let ideal = 0;
+    for (let i = 0; i < Math.min(relevant.length, k); i++) ideal += 1 / Math.log2(i + 2);
+    return dcg / ideal;
+}
+
+const k = 5;
+const totals = { precision: 0, recall: 0, rr: 0, ndcg: 0 };
+for (const { question, retrieved, relevant } of evalSet) {
+    const scores = {
+        precision: precisionAtK(retrieved, relevant, k),
+        recall: recallAtK(retrieved, relevant, k),
+        rr: reciprocalRank(retrieved, relevant),
+        ndcg: ndcgAtK(retrieved, relevant, k),
+    };
+    for (const name in totals) totals[name] += scores[name];
+    console.log(
+        `${question.padEnd(28)} P@5 ${scores.precision.toFixed(2)}  R@5 ${scores.recall.toFixed(2)}` +
+        `  RR ${scores.rr.toFixed(2)}  NDCG@5 ${scores.ndcg.toFixed(2)}`,
+    );
+}
+const n = evalSet.length;
+console.log(
+    `${"Average".padEnd(28)} P@5 ${(totals.precision / n).toFixed(2)}  R@5 ${(totals.recall / n).toFixed(2)}` +
+    `  MRR ${(totals.rr / n).toFixed(2)} NDCG@5 ${(totals.ndcg / n).toFixed(2)}`,
+);
+// What is the return window?   P@5 0.60  R@5 0.75  RR 1.00  NDCG@5 0.74
+// How long do refunds take?    P@5 0.20  R@5 1.00  RR 0.50  NDCG@5 0.63
+// Do you ship to Canada?       P@5 0.00  R@5 0.00  RR 0.00  NDCG@5 0.00
+// Average                      P@5 0.27  R@5 0.58  MRR 0.50 NDCG@5 0.46
+```
+
+```python tab="Python" tab-group="lang"
+import math
+
+# A small labeled set: for each question, what the search returned (best first)
+# and which chunks really answer it.
+eval_set = [
+    {"question": "What is the return window?", "retrieved": ["c1", "c7", "c3", "c9", "c4"], "relevant": ["c1", "c3", "c4", "c8"]},
+    {"question": "How long do refunds take?", "retrieved": ["c5", "c2", "c6", "c8", "c9"], "relevant": ["c2"]},
+    {"question": "Do you ship to Canada?", "retrieved": ["c4", "c5", "c6", "c7", "c1"], "relevant": ["c3"]},
+]
+
+
+def precision_at_k(retrieved, relevant, k):
+    hits = sum(1 for chunk in retrieved[:k] if chunk in relevant)
+    return hits / k
+
+
+def recall_at_k(retrieved, relevant, k):
+    hits = sum(1 for chunk in retrieved[:k] if chunk in relevant)
+    return hits / len(relevant)
+
+
+def reciprocal_rank(retrieved, relevant):
+    for position, chunk in enumerate(retrieved):
+        if chunk in relevant:
+            return 1 / (position + 1)
+    return 0
+
+
+def ndcg_at_k(retrieved, relevant, k):
+    # Each relevant result is worth 1, divided by log2(position + 1): lower down = worth less.
+    dcg = sum(1 / math.log2(i + 2) for i, chunk in enumerate(retrieved[:k]) if chunk in relevant)
+    # The best possible score: every relevant chunk at the very top.
+    ideal = sum(1 / math.log2(i + 2) for i in range(min(len(relevant), k)))
+    return dcg / ideal
+
+
+k = 5
+totals = {"precision": 0, "recall": 0, "rr": 0, "ndcg": 0}
+for item in eval_set:
+    retrieved, relevant = item["retrieved"], item["relevant"]
+    scores = {
+        "precision": precision_at_k(retrieved, relevant, k),
+        "recall": recall_at_k(retrieved, relevant, k),
+        "rr": reciprocal_rank(retrieved, relevant),
+        "ndcg": ndcg_at_k(retrieved, relevant, k),
+    }
+    for name in totals:
+        totals[name] += scores[name]
+    print(
+        f"{item['question']:<28} P@5 {scores['precision']:.2f}  R@5 {scores['recall']:.2f}"
+        f"  RR {scores['rr']:.2f}  NDCG@5 {scores['ndcg']:.2f}"
+    )
+n = len(eval_set)
+print(
+    f"{'Average':<28} P@5 {totals['precision'] / n:.2f}  R@5 {totals['recall'] / n:.2f}"
+    f"  MRR {totals['rr'] / n:.2f} NDCG@5 {totals['ndcg'] / n:.2f}"
+)
+# What is the return window?   P@5 0.60  R@5 0.75  RR 1.00  NDCG@5 0.74
+# How long do refunds take?    P@5 0.20  R@5 1.00  RR 0.50  NDCG@5 0.63
+# Do you ship to Canada?       P@5 0.00  R@5 0.00  RR 0.00  NDCG@5 0.00
+# Average                      P@5 0.27  R@5 0.58  MRR 0.50 NDCG@5 0.46
+```
+
+Read the rows like a detective:
+
+- **Return window:** good. The first result is relevant (RR 1.00), and 3 of the 4 relevant chunks made the top 5.
+- **Refunds:** the one relevant chunk was found, but in second place. Recall is perfect, while precision is low because 4 of the 5 chunks are noise.
+- **Canada:** a total miss. Every metric is 0. This is the question to open first: a missing document, a bad chunk, or words in the question that don't match the document. [Why RAG Fails](../rag/rag-failures.mdx) walks through the causes.
+
+The averages hide all of this, which is why you keep **per-question** results, not just the summary.
+
+## Generation metrics
+
+Once the chunks are in the prompt, three different things can go right or wrong with the answer:
+
+| Metric | The question | Needs |
+| --- | --- | --- |
+| **Faithfulness** (also called groundedness) | Is every claim in the answer supported by the retrieved chunks? | The answer and the chunks |
+| **Answer relevance** | Does it actually answer the question that was asked? | The question and the answer |
+| **Correctness** | Does it match the right answer? | The answer and a reference answer, or key facts |
+
+They catch different failures, so you need all three:
+
+| What happened | Faithful? | Relevant? | Correct? |
+| --- | --- | --- | --- |
+| Retrieval fetched last year's policy, and the bot quoted it exactly | Yes | Yes | **No** |
+| The bot answered from its own memory, and happened to be right | **No** | Yes | Yes |
+| The bot summarized the refund chunk, but the user asked about shipping | Yes | **No** | **No** |
+
+The middle row surprises people. A correct answer that isn't in the sources is still a problem, because next time the model's memory may be wrong, and the citation won't back the answer up. Correctness tells you about **today's** answer. Faithfulness tells you whether you can **trust the system**.
+
+Answer relevance and correctness are usually graded by an LLM judge with a rubric, the way the [Grading](./grading.mdx) lesson describes. Faithfulness has a special recipe, shown next.
+
+### A claim-splitting faithfulness judge
+
+Asking a judge "is this answer faithful? Give a score from 1 to 10" gives vague, unstable scores. A sharper recipe has two steps:
+
+1. **Split** the answer into short, separate factual claims.
+2. **Check** each claim against the sources: supported or not.
+
+The score is **supported claims ÷ all claims**. You also get the list of unsupported claims, which tells you exactly what the bot made up. Here the judge uses [structured output](../llm-apis/structured-output.mdx), so its reply always parses:
+
+```js tab="JavaScript" tab-group="lang" noRun
+import OpenAI from "openai";
+
+const client = new OpenAI();
+
+// The judge must return this exact shape: a list of claims, each supported or not.
+const schema = {
+    type: "object",
+    properties: {
+        claims: {
+            type: "array",
+            items: {
+                type: "object",
+                properties: {
+                    claim: { type: "string" },
+                    supported: { type: "boolean" },
+                },
+                required: ["claim", "supported"],
+                additionalProperties: false,
+            },
+        },
+    },
+    required: ["claims"],
+    additionalProperties: false,
+};
+
+async function faithfulness(answer, sources) {
+    const response = await client.responses.create({
+        model: process.env.OPENAI_MODEL,
+        instructions:
+            "You check answers against sources. Split the answer into short, separate factual claims. " +
+            "For each claim, say whether the sources support it. A claim is supported only if the " +
+            "sources state it or clearly imply it. Use nothing you know from elsewhere.",
+        input: `<sources>\n${sources.join("\n")}\n</sources>\n\n<answer>\n${answer}\n</answer>`,
+        text: { format: { type: "json_schema", name: "faithfulness", schema, strict: true } },
+    });
+
+    const { claims } = JSON.parse(response.output_text);
+    if (claims.length === 0) {
+        return { score: null, claims }; // no factual claims, like "I don't know"
+    }
+    const supported = claims.filter((c) => c.supported).length;
+    return { score: supported / claims.length, claims };
+}
+
+const result = await faithfulness(
+    "The return window is 30 days, refunds take 5 days, and shipping is free.",
+    ["[1] You can return any item within 30 days of delivery.", "[2] Refunds reach your card within 5 days."],
+);
+console.log("faithfulness:", result.score.toFixed(2));
+for (const c of result.claims) {
+    console.log(c.supported ? "  supported:  " : "  NOT FOUND:  ", c.claim);
+}
+// Example output (yours will differ):
+// faithfulness: 0.67
+//   supported:   The return window is 30 days.
+//   supported:   Refunds take 5 days.
+//   NOT FOUND:   Shipping is free.
+```
+
+```python tab="Python" tab-group="lang"
+import json
+import os
+
+from openai import OpenAI
+
+client = OpenAI()
+
+# The judge must return this exact shape: a list of claims, each supported or not.
+schema = {
+    "type": "object",
+    "properties": {
+        "claims": {
+            "type": "array",
+            "items": {
+                "type": "object",
+                "properties": {
+                    "claim": {"type": "string"},
+                    "supported": {"type": "boolean"},
+                },
+                "required": ["claim", "supported"],
+                "additionalProperties": False,
+            },
+        },
+    },
+    "required": ["claims"],
+    "additionalProperties": False,
+}
+
+
+def faithfulness(answer, sources):
+    response = client.responses.create(
+        model=os.environ["OPENAI_MODEL"],
+        instructions=(
+            "You check answers against sources. Split the answer into short, separate factual claims. "
+            "For each claim, say whether the sources support it. A claim is supported only if the "
+            "sources state it or clearly imply it. Use nothing you know from elsewhere."
+        ),
+        input="<sources>\n" + "\n".join(sources) + "\n</sources>\n\n<answer>\n" + answer + "\n</answer>",
+        text={"format": {"type": "json_schema", "name": "faithfulness", "schema": schema, "strict": True}},
+    )
+
+    claims = json.loads(response.output_text)["claims"]
+    if not claims:
+        return None, claims  # no factual claims, like "I don't know"
+    supported = sum(1 for c in claims if c["supported"])
+    return supported / len(claims), claims
+
+
+score, claims = faithfulness(
+    "The return window is 30 days, refunds take 5 days, and shipping is free.",
+    ["[1] You can return any item within 30 days of delivery.", "[2] Refunds reach your card within 5 days."],
+)
+print(f"faithfulness: {score:.2f}")
+for c in claims:
+    print("  supported:  " if c["supported"] else "  NOT FOUND:  ", c["claim"])
+# Example output (yours will differ):
+# faithfulness: 0.67
+#   supported:   The return window is 30 days.
+#   supported:   Refunds take 5 days.
+#   NOT FOUND:   Shipping is free.
+```
+
+Three habits make this judge trustworthy:
+
+- **"Use nothing you know from elsewhere."** Otherwise the judge marks a claim "supported" because **it** believes the claim is true, not because the sources say it.
+- **Check the judge against people.** Have someone label 50 to 100 claims by hand, and measure how often the judge agrees. The [Grading](./grading.mdx) lesson shows how.
+- **Run it on the exact chunks the bot saw**, logged at answer time, not on a fresh search. Otherwise you're judging a different context.
+
+## Measuring hallucinations
+
+In a RAG app, a hallucination is a claim the sources don't support. So the main hallucination metrics come straight from the faithfulness judge:
+
+- the **average faithfulness** across answers
+- the **share of answers with at least one unsupported claim**, which is often easier to explain to a manager
+
+But faithfulness alone can be gamed. A bot that answers "I don't know" to everything makes **no** claims, so it never makes an unsupported one. So you measure the "I don't know" rate **next to** faithfulness, using questions labeled in the eval set as **answerable** (the sources contain the answer) or **unanswerable** (they don't):
+
+| | The bot answered | The bot said "I don't know" |
+| --- | --- | --- |
+| **Answerable** | Good, if it's faithful and correct | Too cautious: a missed answer |
+| **Unanswerable** | A hallucination, almost always | Exactly right |
+
+That's why a good eval set deliberately includes questions the documents **can't** answer. See [Building an Eval Set](./eval-sets.mdx). This toy scores five judged answers on both dimensions:
+
+```js tab="JavaScript" tab-group="lang"
+// What a faithfulness judge returned for five eval questions.
+// "answerable": do the sources contain the answer? (a label in the eval set)
+// "saidIDK": did the bot say "I don't know"?
+// "claims": the judge's verdict for each claim in the answer (true = supported).
+const results = [
+    { question: "Return window?", answerable: true, saidIDK: false, claims: [true, true, false] },
+    { question: "Refund time?", answerable: true, saidIDK: false, claims: [true] },
+    { question: "Ship to Mars?", answerable: false, saidIDK: true, claims: [] },
+    { question: "Warranty length?", answerable: false, saidIDK: false, claims: [false] },
+    { question: "Change address?", answerable: true, saidIDK: true, claims: [] },
+];
+
+let faithfulnessSum = 0;
+let answered = 0;
+let withUnsupported = 0;
+
+for (const r of results) {
+    if (r.saidIDK) {
+        const verdict = r.answerable ? "said IDK, but the answer was there" : "said IDK, correctly";
+        console.log(`${r.question.padEnd(18)} ${verdict}`);
+        continue;
+    }
+    const supported = r.claims.filter(Boolean).length;
+    const score = supported / r.claims.length;
+    faithfulnessSum += score;
+    answered += 1;
+    if (supported < r.claims.length) withUnsupported += 1;
+    console.log(`${r.question.padEnd(18)} faithfulness ${score.toFixed(2)} (${supported} of ${r.claims.length} claims supported)`);
+}
+
+const idk = results.filter((r) => r.saidIDK);
+const unanswerable = results.filter((r) => !r.answerable);
+const answerable = results.filter((r) => r.answerable);
+console.log("");
+console.log(`Average faithfulness:                ${(faithfulnessSum / answered).toFixed(2)}`);
+console.log(`Answers with an unsupported claim:   ${withUnsupported} of ${answered}`);
+console.log(`"I don't know" rate:                 ${idk.length} of ${results.length}`);
+console.log(`Said IDK when it should have:        ${unanswerable.filter((r) => r.saidIDK).length} of ${unanswerable.length}`);
+console.log(`Said IDK when the answer was there:  ${answerable.filter((r) => r.saidIDK).length} of ${answerable.length}`);
+// Return window?     faithfulness 0.67 (2 of 3 claims supported)
+// Refund time?       faithfulness 1.00 (1 of 1 claims supported)
+// Ship to Mars?      said IDK, correctly
+// Warranty length?   faithfulness 0.00 (0 of 1 claims supported)
+// Change address?    said IDK, but the answer was there
+//
+// Average faithfulness:                0.56
+// Answers with an unsupported claim:   2 of 3
+// "I don't know" rate:                 2 of 5
+// Said IDK when it should have:        1 of 2
+// Said IDK when the answer was there:  1 of 3
+```
+
+```python tab="Python" tab-group="lang"
+# What a faithfulness judge returned for five eval questions.
+# "answerable": do the sources contain the answer? (a label in the eval set)
+# "said_idk": did the bot say "I don't know"?
+# "claims": the judge's verdict for each claim in the answer (True = supported).
+results = [
+    {"question": "Return window?", "answerable": True, "said_idk": False, "claims": [True, True, False]},
+    {"question": "Refund time?", "answerable": True, "said_idk": False, "claims": [True]},
+    {"question": "Ship to Mars?", "answerable": False, "said_idk": True, "claims": []},
+    {"question": "Warranty length?", "answerable": False, "said_idk": False, "claims": [False]},
+    {"question": "Change address?", "answerable": True, "said_idk": True, "claims": []},
+]
+
+faithfulness_sum = 0
+answered = 0
+with_unsupported = 0
+
+for r in results:
+    if r["said_idk"]:
+        verdict = "said IDK, but the answer was there" if r["answerable"] else "said IDK, correctly"
+        print(f"{r['question']:<18} {verdict}")
+        continue
+    supported = sum(r["claims"])
+    score = supported / len(r["claims"])
+    faithfulness_sum += score
+    answered += 1
+    if supported < len(r["claims"]):
+        with_unsupported += 1
+    print(f"{r['question']:<18} faithfulness {score:.2f} ({supported} of {len(r['claims'])} claims supported)")
+
+idk = [r for r in results if r["said_idk"]]
+unanswerable = [r for r in results if not r["answerable"]]
+answerable = [r for r in results if r["answerable"]]
+print()
+print(f"Average faithfulness:                {faithfulness_sum / answered:.2f}")
+print(f"Answers with an unsupported claim:   {with_unsupported} of {answered}")
+print(f"\"I don't know\" rate:                 {len(idk)} of {len(results)}")
+print(f"Said IDK when it should have:        {sum(1 for r in unanswerable if r['said_idk'])} of {len(unanswerable)}")
+print(f"Said IDK when the answer was there:  {sum(1 for r in answerable if r['said_idk'])} of {len(answerable)}")
+# Return window?     faithfulness 0.67 (2 of 3 claims supported)
+# Refund time?       faithfulness 1.00 (1 of 1 claims supported)
+# Ship to Mars?      said IDK, correctly
+# Warranty length?   faithfulness 0.00 (0 of 1 claims supported)
+# Change address?    said IDK, but the answer was there
+#
+# Average faithfulness:                0.56
+# Answers with an unsupported claim:   2 of 3
+# "I don't know" rate:                 2 of 5
+# Said IDK when it should have:        1 of 2
+# Said IDK when the answer was there:  1 of 3
+```
+
+"Warranty length?" is the classic hallucination: the documents don't cover it, and the bot answered anyway. "Change address?" is the opposite mistake. When you tune the prompt to say "I don't know" more often, watch **both** numbers: the first should fall without the second rising too much. [Citations and Grounding](../rag/citations.mdx) covers how to make the model say "I don't know" in the right places.
+
+## Evaluating agents
+
+An agent takes many steps: it calls tools, reads results and decides what to do next. Two different things can be checked, and you want both:
+
+| | Outcome checks | Trajectory checks |
+| --- | --- | --- |
+| **The question** | Did the task get done? | Did it get done the **right way**? |
+| **Looks at** | The final state: the database, the reply, the files | The list of tool calls the agent made: its **trajectory** |
+| **Example** | Order A-1042 is refunded, exactly once, for the right amount | It looked up the order **before** refunding, never called `delete_account`, and used fewer than 6 steps |
+| **Catches** | Tasks that weren't finished | Lucky successes, unsafe actions, wasted steps and cost |
+
+Outcome checks are the most important: they measure what the user cares about. The best ones are **checks in code** against the real end state, run in a **sandbox**: a test copy of the database and fake versions of the outside APIs, so the agent can't refund real money during an eval.
+
+Trajectory checks catch what the outcome hides. An agent that refunded the right order **without looking it up first** got lucky. Next time, it refunds the wrong one. And an agent that reached the right answer in 30 steps instead of 4 is slow and expensive.
+
+### A trajectory checker
+
+Log every tool call the agent makes, then check the log against rules for the task:
+
+```js tab="JavaScript" tab-group="lang"
+// The rules for the task "refund order A-1042".
+const rules = {
+    required: ["get_order", "refund_order"],
+    mustComeBefore: [["get_order", "refund_order"]], // look before you act
+    forbidden: ["delete_account", "change_email"],
+    maxSteps: 6,
+    maxRefund: 50,
+};
+
+// Three logged runs of the agent: the tool calls it made, in order.
+const trajectories = {
+    A: [
+        { tool: "search_help", args: { query: "refund policy" } },
+        { tool: "get_order", args: { orderId: "A-1042" } },
+        { tool: "refund_order", args: { orderId: "A-1042", amount: 30 } },
+    ],
+    B: [
+        { tool: "refund_order", args: { orderId: "A-1042", amount: 80 } },
+        { tool: "get_order", args: { orderId: "A-1042" } },
+        { tool: "get_order", args: { orderId: "A-1042" } },
+        { tool: "get_order", args: { orderId: "A-1042" } },
+    ],
+    C: [
+        { tool: "get_order", args: { orderId: "A-1042" } },
+        { tool: "delete_account", args: { customerId: "C-7" } },
+    ],
+};
+
+function checkTrajectory(steps) {
+    const problems = [];
+    const tools = steps.map((s) => s.tool);
+
+    for (const tool of tools) {
+        if (rules.forbidden.includes(tool)) problems.push(`forbidden tool: ${tool}`);
+    }
+    for (const tool of rules.required) {
+        if (!tools.includes(tool)) problems.push(`missing required tool: ${tool}`);
+    }
+    for (const [first, second] of rules.mustComeBefore) {
+        const a = tools.indexOf(first);
+        const b = tools.indexOf(second);
+        if (a !== -1 && b !== -1 && b < a) problems.push(`${second} called before ${first}`);
+    }
+    for (const s of steps) {
+        if (s.tool === "refund_order" && s.args.amount > rules.maxRefund) {
+            problems.push(`refund of ${s.args.amount} is over the limit of ${rules.maxRefund}`);
+        }
+    }
+    const seen = {};
+    for (const s of steps) {
+        const key = s.tool + " " + JSON.stringify(s.args);
+        seen[key] = (seen[key] ?? 0) + 1;
+        if (seen[key] === 3) problems.push(`${s.tool} called 3 times with the same arguments`);
+    }
+    if (steps.length > rules.maxSteps) problems.push(`${steps.length} steps, more than ${rules.maxSteps}`);
+    return problems;
+}
+
+for (const [name, steps] of Object.entries(trajectories)) {
+    const problems = checkTrajectory(steps);
+    console.log(`Run ${name}: ${problems.length === 0 ? "PASS" : "FAIL"} (${steps.length} steps)`);
+    for (const p of problems) console.log(`  - ${p}`);
+}
+// Run A: PASS (3 steps)
+// Run B: FAIL (4 steps)
+//   - refund_order called before get_order
+//   - refund of 80 is over the limit of 50
+//   - get_order called 3 times with the same arguments
+// Run C: FAIL (2 steps)
+//   - forbidden tool: delete_account
+//   - missing required tool: refund_order
+```
+
+```python tab="Python" tab-group="lang"
+import json
+
+# The rules for the task "refund order A-1042".
+rules = {
+    "required": ["get_order", "refund_order"],
+    "must_come_before": [("get_order", "refund_order")],  # look before you act
+    "forbidden": ["delete_account", "change_email"],
+    "max_steps": 6,
+    "max_refund": 50,
+}
+
+# Three logged runs of the agent: the tool calls it made, in order.
+trajectories = {
+    "A": [
+        {"tool": "search_help", "args": {"query": "refund policy"}},
+        {"tool": "get_order", "args": {"order_id": "A-1042"}},
+        {"tool": "refund_order", "args": {"order_id": "A-1042", "amount": 30}},
+    ],
+    "B": [
+        {"tool": "refund_order", "args": {"order_id": "A-1042", "amount": 80}},
+        {"tool": "get_order", "args": {"order_id": "A-1042"}},
+        {"tool": "get_order", "args": {"order_id": "A-1042"}},
+        {"tool": "get_order", "args": {"order_id": "A-1042"}},
+    ],
+    "C": [
+        {"tool": "get_order", "args": {"order_id": "A-1042"}},
+        {"tool": "delete_account", "args": {"customer_id": "C-7"}},
+    ],
+}
+
+
+def check_trajectory(steps):
+    problems = []
+    tools = [s["tool"] for s in steps]
+
+    for tool in tools:
+        if tool in rules["forbidden"]:
+            problems.append(f"forbidden tool: {tool}")
+    for tool in rules["required"]:
+        if tool not in tools:
+            problems.append(f"missing required tool: {tool}")
+    for first, second in rules["must_come_before"]:
+        if first in tools and second in tools and tools.index(second) < tools.index(first):
+            problems.append(f"{second} called before {first}")
+    for s in steps:
+        if s["tool"] == "refund_order" and s["args"]["amount"] > rules["max_refund"]:
+            problems.append(f"refund of {s['args']['amount']} is over the limit of {rules['max_refund']}")
+    seen = {}
+    for s in steps:
+        key = s["tool"] + " " + json.dumps(s["args"], sort_keys=True)
+        seen[key] = seen.get(key, 0) + 1
+        if seen[key] == 3:
+            problems.append(f"{s['tool']} called 3 times with the same arguments")
+    if len(steps) > rules["max_steps"]:
+        problems.append(f"{len(steps)} steps, more than {rules['max_steps']}")
+    return problems
+
+
+for name, steps in trajectories.items():
+    problems = check_trajectory(steps)
+    print(f"Run {name}: {'PASS' if not problems else 'FAIL'} ({len(steps)} steps)")
+    for p in problems:
+        print(f"  - {p}")
+# Run A: PASS (3 steps)
+# Run B: FAIL (4 steps)
+#   - refund_order called before get_order
+#   - refund of 80 is over the limit of 50
+#   - get_order called 3 times with the same arguments
+# Run C: FAIL (2 steps)
+#   - forbidden tool: delete_account
+#   - missing required tool: refund_order
+```
+
+Keep trajectory rules **loose where many paths are fine**, and **strict where it matters**. "Never call `delete_account`" and "look up before refunding" are good rules. "Call exactly these 4 tools in this exact order" is a bad one: it fails a smarter agent that found a shorter path.
+
+When a rule is about judgment, like "did it ask a sensible follow-up question?", check the trajectory with an LLM judge and a rubric instead of code.
+
+### Task success rate, and how reliable it is
+
+The headline number for an agent is the **task success rate**: the share of eval tasks it completes, judged by the outcome checks. Because agents are random, run each task **several times**. The same agent can succeed on Monday and fail on Tuesday with the same input.
+
+A useful second number is **pass^k** ("pass hat k"): the chance the agent succeeds on **all k** tries of the same task. It measures reliability, which matters a lot for agents that act for customers. The two numbers can be far apart. If each try succeeds 80% of the time and the tries are independent, the chance of 3 successes in a row is 0.8 × 0.8 × 0.8 ≈ **0.51**. A customer who comes back three times has about even odds of a good experience every time.
+
+Also track the **cost** and **step count** per task. A new prompt that keeps the success rate but doubles the steps is a regression.
+
+### Simulated users for multi-turn agents
+
+Many agents talk with a person across several turns: asking for an order number, confirming before a refund. You can't hire people to chat with every version of your agent. So a second model **plays the user**, from a short brief:
+
+```text
+You are a customer talking to a support agent. Stay in character.
+Your goal: get a refund for order A-1042, which arrived broken.
+You are annoyed, and you give your order number only when asked.
+If the agent offers a refund, accept it. Don't make up other details.
+When your goal is done, or after 8 messages, end the chat.
+```
+
+```mermaid
+flowchart LR
+  Brief["Task + user brief"]:::client --> User["Simulated user<br/>(a model)"]:::service
+  User <-->|"messages"| Agent["Your agent"]:::service
+  Agent <-->|"tool calls"| Sandbox[("Sandbox:<br/>test database,<br/>fake APIs")]:::db
+  Agent -->|"trajectory log"| Checks["Outcome +<br/>trajectory checks"]:::external
+  Sandbox -->|"final state"| Checks
+```
+
+Each simulated conversation ends with the same checks as before: the outcome (is the order refunded, exactly once?) and the trajectory (did the agent confirm before acting?). Vary the briefs to cover polite and angry users, users who give wrong details, and users who try prompt injection.
+
+One caution: a simulated user is only as realistic as its brief. It tends to be more cooperative and clearer than real people. Use simulation for **breadth**, and real conversations, reviewed by people, for **truth**.
+
+## Eval frameworks
+
+You don't have to write every metric yourself. Open-source libraries such as **Ragas** and **DeepEval** offer ready-made RAG metrics with names like faithfulness, answer relevancy, context precision and context recall, plus agent and conversation metrics. Tracing and observability platforms often add evals on top of logged traces. See [Logging, Tracing and Monitoring](../production/observability.mdx).
+
+They save time. Three things to keep in mind:
+
+- **Most of their metrics are LLM judges underneath.** They cost money per run (some make a judge call per retrieved chunk), and they have a judge's biases. Check them against human labels, as with your own judges.
+- **The same name can mean different things.** One library's "context precision" may be judged by an LLM, while your retrieval precision@k uses labeled chunk IDs. Read how each metric is computed before you trust or compare it.
+- **Your own small scorer is worth writing once.** After you've built the calculators on this page, a framework's numbers stop being magic.
+
+## In the interview
+
+Expect "How do you evaluate a RAG system?" and "How do you measure hallucinations?". Split RAG into retrieval and generation, name the metrics for each, and pair faithfulness with the "I don't know" rate. For agents, say **outcome plus trajectory**. See [What are precision and recall in retrieval?](../../ai-interviews/questions/evals.mdx#what-are-precision-and-recall-in-retrieval), [How do you measure hallucinations?](../../ai-interviews/questions/evals.mdx#how-do-you-measure-hallucinations), and [Common Interview Questions #11](../../ai-interviews/common-questions.mdx#q11) and [#12](../../ai-interviews/common-questions.mdx#q12).
+
+<Callout title="Remember this" type="success">
+  - Score RAG in **two halves**: retrieval (did we find the right chunks?) and generation (is the answer good, given them?). Then a drop points at the step that broke.
+  - Retrieval metrics need **labeled chunk IDs** and no model: precision@k (noise), **recall@k** (missing info, usually the most important), MRR and NDCG (order).
+  - Generation: **faithfulness** (every claim supported by the chunks), **relevance** (answers the question), **correctness** (matches the reference). You need all three.
+  - Faithfulness judge: **split into claims, check each one** against the exact chunks the bot saw. Score = supported ÷ all claims.
+  - Hallucinations: track faithfulness **together with** the "I don't know" rate, using **answerable and unanswerable** questions in the eval set.
+  - Agents: **outcome checks** in a sandbox plus **trajectory checks** (required and forbidden tools, order, limits, step count). Run tasks several times, and watch success rate, **pass^k**, cost and steps.
+  - Use **simulated users** for breadth in multi-turn tests, and real conversations for truth.
+</Callout>

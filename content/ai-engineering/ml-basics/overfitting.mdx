@@ -2,10 +2,227 @@
 title: "Overfitting and Test Sets"
 description: "Why a model that aces the practice questions can fail the real exam."
 icon: Target
-planned: true
 ---
 
-- Memorizing vs learning
-- Train, validation and test sets
-- Bias vs variance in plain words
-- How to fight overfitting
+A model that scores 100% in testing and then fails in front of real users is one of the most common ways ML projects go wrong. It has a name: **overfitting**. It's not just a problem for people who train models. The same trap catches AI engineers who tune prompts, fine-tune models and build eval sets. This lesson shows what overfitting is, how to catch it, and how to avoid it.
+
+## Memorizing vs learning
+
+Two students prepare for a maths exam using last year's paper.
+
+- The first student **memorizes** the answers: question 1 is 42, question 2 is 17. On last year's paper, they score 100%.
+- The second student **learns the methods**: how to solve each kind of question. On last year's paper, they make a couple of small mistakes.
+
+On the real exam, with new questions, the first student is lost. The second does well.
+
+A model can be either student. **Overfitting** is the first one: the model learns the training examples **too exactly**, including their quirks and mistakes, instead of the general pattern behind them. It scores very well on the data it trained on, and badly on new data.
+
+What we actually want is **generalization**: doing well on examples the model has **never seen**. That's the whole point of a model. You already know the answers for your training data.
+
+## See it happen
+
+Here are two models trying to learn one simple rule: numbers 50 and above are "big", smaller ones are "small". The training data has 10 examples, and one of them is labeled wrong, the way real data always has a few mistakes: 23 is marked "big".
+
+- **Model 1, the memorizer**, stores every training example in a lookup table. For a number it hasn't seen, it guesses "small".
+- **Model 2, a simple rule**, learns one number `t` and says "big if x ≥ t". It tries each training number as `t` and keeps the one that gets the most training examples right.
+
+Then both are scored on the training data, and on 10 **new** numbers they've never seen.
+
+```js tab="JavaScript" tab-group="lang"
+// The real rule: numbers 50 and up are "big". One training label is wrong (noise): 23.
+const train = [
+    [5, "small"], [12, "small"], [23, "big"], [31, "small"], [44, "small"],
+    [48, "small"], [57, "big"], [66, "big"], [78, "big"], [91, "big"],
+];
+// New numbers the models have never seen, labeled correctly.
+const test = [
+    [3, "small"], [19, "small"], [27, "small"], [38, "small"], [49, "small"],
+    [52, "big"], [60, "big"], [71, "big"], [85, "big"], [95, "big"],
+];
+
+// Model 1, the memorizer: a lookup table of every training example.
+const table = new Map(train);
+const memorizer = (x) => table.get(x) ?? "small"; // never seen it? guess "small"
+
+// Model 2, a simple rule: "big if x >= t". Try each training number as t, keep the best.
+function accuracy(model, data) {
+    const correct = data.filter(([x, label]) => model(x) === label).length;
+    return Math.round((correct / data.length) * 100) + "%";
+}
+let bestT = null;
+let bestScore = -1;
+for (const [t] of train) {
+    const score = train.filter(([x, label]) => (x >= t ? "big" : "small") === label).length;
+    if (score > bestScore) {
+        bestT = t;
+        bestScore = score;
+    }
+}
+const rule = (x) => (x >= bestT ? "big" : "small");
+
+console.log(`memorizer:         train ${accuracy(memorizer, train)}, test ${accuracy(memorizer, test)}`);
+console.log(`rule (x >= ${bestT}):   train ${accuracy(rule, train)}, test ${accuracy(rule, test)}`);
+// memorizer:         train 100%, test 50%
+// rule (x >= 57):   train 90%, test 90%
+```
+
+```python tab="Python" tab-group="lang"
+# The real rule: numbers 50 and up are "big". One training label is wrong (noise): 23.
+train = [
+    (5, "small"), (12, "small"), (23, "big"), (31, "small"), (44, "small"),
+    (48, "small"), (57, "big"), (66, "big"), (78, "big"), (91, "big"),
+]
+# New numbers the models have never seen, labeled correctly.
+test = [
+    (3, "small"), (19, "small"), (27, "small"), (38, "small"), (49, "small"),
+    (52, "big"), (60, "big"), (71, "big"), (85, "big"), (95, "big"),
+]
+
+# Model 1, the memorizer: a lookup table of every training example.
+table = dict(train)
+
+
+def memorizer(x):
+    return table.get(x, "small")  # never seen it? guess "small"
+
+
+def accuracy(model, data):
+    correct = sum(1 for x, label in data if model(x) == label)
+    return f"{round(correct / len(data) * 100)}%"
+
+
+# Model 2, a simple rule: "big if x >= t". Try each training number as t, keep the best.
+best_t, best_score = None, -1
+for t, _ in train:
+    score = sum(1 for x, label in train if ("big" if x >= t else "small") == label)
+    if score > best_score:
+        best_t, best_score = t, score
+
+
+def rule(x):
+    return "big" if x >= best_t else "small"
+
+
+print(f"memorizer:         train {accuracy(memorizer, train)}, test {accuracy(memorizer, test)}")
+print(f"rule (x >= {best_t}):   train {accuracy(rule, train)}, test {accuracy(rule, test)}")
+# memorizer:         train 100%, test 50%
+# rule (x >= 57):   train 90%, test 90%
+```
+
+Look at what happened:
+
+| | Training data | New data |
+| --- | --- | --- |
+| **Memorizer** | 100%, even the wrong label for 23 | 50%: no better than guessing |
+| **Simple rule** | 90%: it "gets 23 wrong", which is actually right | 90%: it only misses 52, because it learned 57 instead of 50 |
+
+If you had only looked at the training score, you'd pick the memorizer. That's the trap. **The training score tells you how well a model remembers. Only new data tells you how well it learned.**
+
+## Train, validation and test sets
+
+So you hold some data back. The standard way is to split your labeled data into three parts **before** you start:
+
+```mermaid
+flowchart LR
+  All[("All labeled data")]:::db --> Train["Training set<br/>about 80%<br/>the model learns from it"]:::service
+  All --> Val["Validation set<br/>about 10%<br/>you compare and tune with it"]:::service
+  All --> Test["Test set<br/>about 10%<br/>used once, at the very end"]:::storage
+```
+
+| Set | Used for | Analogy |
+| --- | --- | --- |
+| **Training** | Learning the weights | The textbook exercises |
+| **Validation** | Comparing versions, choosing settings, deciding when to stop | The practice exams |
+| **Test** | One honest score at the very end | The real exam |
+
+Why three, not two? Because every time you look at a score and change something, you're learning about that data yourself. Choose between 20 settings by their validation score, and you've picked the one that happens to suit the validation set. The test set stays locked away, so its score is still honest.
+
+The rule that matters most: **anything you use to make decisions stops being a fair test.** If you peek at the test set and keep tweaking, it's just another validation set.
+
+Splits like 80/10/10 are common, but not fixed. With little data, people use **cross-validation**: split the data into, say, 5 parts, train 5 times, each time holding a different part back, and average the scores. And split **by the right unit**: if one customer has 50 tickets, keep all 50 on the same side of the split, or the model gets to recognize that customer instead of learning the task.
+
+## Underfitting, overfitting and the sweet spot
+
+The opposite of overfitting is **underfitting**: the model is too simple to capture the pattern at all. Picture a model that answers "small" for every number. It's bad on training data and bad on new data.
+
+| | Training score | New data score | The student who... |
+| --- | --- | --- | --- |
+| **Underfitting** | Bad | Bad | ...didn't study |
+| **Good fit** | Good | Good | ...learned the methods |
+| **Overfitting** | Great | Bad | ...memorized last year's answers |
+
+### Bias and variance in plain words
+
+ML people describe the same thing with two words:
+
+- **Bias** is a model's built-in wrong assumption. A model with **high bias** is too simple, and makes the **same kind of mistake** every time. That's underfitting.
+- **Variance** is how much a model changes when you change its training data. A model with **high variance** chases every detail and mistake in its particular examples. Train it on a slightly different sample and you get a very different model. That's overfitting.
+
+Think of throwing darts. High bias: your darts land close together, but all in the wrong place. High variance: they're scattered all over, centered roughly right. You want them tight **and** on target.
+
+Making a model more complex lowers bias but raises variance. Training is the search for the balance between the two.
+
+### Watching it happen during training
+
+During training, you track the loss on the training set and on the validation set after each epoch. A typical overfitting run looks like this:
+
+| Epoch | Training loss | Validation loss | What's happening |
+| --- | --- | --- | --- |
+| 1 | 2.10 | 2.15 | Learning the general pattern |
+| 2 | 1.20 | 1.30 | Still learning |
+| 3 | 0.80 | 1.05 | Best point: validation loss is lowest |
+| 4 | 0.45 | 1.12 | Starting to memorize |
+| 5 | 0.20 | 1.40 | Overfitting: training keeps improving, validation gets worse |
+
+*(Made-up numbers, showing the typical shape.)*
+
+The warning sign is the **gap**: training loss keeps falling while validation loss turns around and climbs. The best model is the one from epoch 3.
+
+## How to fight overfitting
+
+| Fix | How it works |
+| --- | --- |
+| **More data** | Harder to memorize, easier to see the real pattern. Usually the best fix, if you can get it |
+| **A simpler model** | Fewer weights means less room to memorize |
+| **Early stopping** | Watch the validation loss and stop at its lowest point, epoch 3 above |
+| **Regularization** | Penalize the model for being too complex, for example for very large weights, or randomly switch off parts of it during training (called **dropout**) |
+| **Cleaner data** | Fix wrong labels and remove duplicates, so there's less noise to memorize |
+| **Data augmentation** | Make new examples from old ones: rephrase a question, flip a photo |
+
+## Overfitting in AI engineering
+
+You might think overfitting only matters when you train models. It shows up in everyday AI engineering work too, in three forms.
+
+### 1. A prompt tuned on 5 examples
+
+You write a prompt, try it on 5 inputs, and tweak it until all 5 come out perfect. You've just overfitted the prompt: it may handle exactly those 5 cases well and break on the next 50. The fix is the same as for models: build an eval set of 50 to 100 varied, real examples, and judge every change on that, not on the few you happen to remember. See [Building an Eval Set](../evals/eval-sets.mdx).
+
+This applies to [few-shot examples](../prompting/few-shot.mdx) too. If every example in the prompt is short and positive, the model leans toward short, positive answers.
+
+### 2. Fine-tuning for too many epochs
+
+Fine-tune a model on 500 examples for too many epochs, and it starts copying them: it repeats phrases word for word, and loses some of the general skills it had before. That second effect is called **catastrophic forgetting**. Fine-tuning dashboards show training and validation loss for exactly this reason. Watch for the gap, and keep the checkpoint where the validation loss was lowest. See [How Fine-Tuning Works](../fine-tuning/how-fine-tuning-works.mdx).
+
+### 3. Eval-set leakage
+
+**Leakage** means test data sneaks into what the model, or you, learned from. Then the score is too good to be true. Common ways it happens:
+
+- The same questions appear in your few-shot examples and in your eval set.
+- Eval questions end up in the fine-tuning data.
+- Near-duplicates: the same question reworded slightly, on both sides of the split.
+- **Benchmark contamination**: public benchmark questions were part of a model's pre-training data, so it has seen the answers. That's one reason your **own** eval set, built from your real users' questions, beats public leaderboards for choosing a model.
+
+A simple habit prevents most of this: keep a **held-out** part of your eval set that you never look at while tuning prompts, and only run it before a release.
+
+## In the interview
+
+"What is overfitting?" is a classic, and a strong answer connects it to LLM work: prompts tuned on a handful of examples, and fine-tuning for too long. See [ML Basics](../../ai-interviews/questions/ml-basics.mdx#what-is-overfitting).
+
+<Callout title="Remember this" type="success">
+  - **Overfitting** = memorizing instead of learning: great on training data, bad on new data. **Generalization** is the goal.
+  - The training score shows how well a model **remembers**. Only held-back data shows how well it **learned**.
+  - **Train** to learn, **validation** to choose and tune, **test** once at the end. Anything you make decisions with stops being a fair test.
+  - **Underfitting** = too simple (**high bias**). **Overfitting** = too sensitive to its examples (**high variance**).
+  - Warning sign: training loss falls while **validation loss rises**. Fixes: more data, simpler model, **early stopping**, regularization, cleaner data.
+  - In AI engineering: don't tune prompts on 5 examples, don't fine-tune for too many epochs, and keep eval data out of prompts and training data (**no leakage**).
+</Callout>

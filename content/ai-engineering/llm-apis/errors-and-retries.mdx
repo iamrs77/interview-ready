@@ -2,9 +2,484 @@
 title: "Rate Limits, Errors and Retries"
 description: "What to do when the API says no."
 icon: RefreshCw
-planned: true
 ---
 
-- Common errors: 429, 5xx, overloaded, timeouts
-- Retries with backoff and jitter
-- Falling back to another model
+Model APIs fail more often than most APIs you've used. Providers limit how much you can send per minute, popular models get overloaded at busy times, and a long answer can take minutes, so connections time out. None of this is rare. In a busy app it happens every day. The good news is that most of these failures are **temporary**, and a few rules handle them: know which errors to retry and which to fix, wait the right amount before retrying, and have a backup when retrying isn't enough.
+
+## The errors you'll see
+
+Errors come back as HTTP status codes. The most useful way to sort them is by **whose problem it is**: something wrong with your request, which a retry can't fix, or something temporary, which a retry usually fixes.
+
+| Code | Name | What it usually means | Retry? |
+| --- | --- | --- | --- |
+| **400** | Bad Request | Something in your request is wrong: a bad parameter, a broken schema, a prompt that's too long | **No.** Fix the request |
+| **401** | Unauthorized | Missing or wrong API key | **No** |
+| **403** | Forbidden | Your key can't use this model or feature | **No** |
+| **404** | Not Found | The model name is wrong, or the model has been retired | **No** |
+| **408** | Request Timeout | The server gave up waiting | **Yes** |
+| **409** | Conflict | A clash on the server's side | **Yes** |
+| **422** | Unprocessable | The request is well-formed but can't be done | **No** |
+| **429** | Too Many Requests | You hit a **rate limit**, or ran out of quota or credit | **Yes**, for rate limits. **No**, for quota and billing |
+| **500, 502, 503, 504** | Server errors | Something broke or is overloaded at the provider | **Yes** |
+| **529** | Overloaded | Some providers, like Anthropic, use this when the whole service is too busy | **Yes** |
+| none | Timeout or connection error | No answer in time, or the network failed | **Yes**, carefully |
+
+The 404 row is a good reason to read the model name from configuration, like `OPENAI_MODEL`, instead of writing it in the code. Providers retire models on a schedule. When a model is retired, every request to it fails, and changing a setting is much faster than shipping new code.
+
+### Rate limits, in plain words
+
+A **rate limit** is the provider's speed limit for your account. It is usually counted two ways at once:
+
+- **Requests per minute (RPM):** how many calls you make.
+- **Tokens per minute (TPM):** how many tokens those calls use, input and output.
+
+You can hit either one. A few huge requests can run out of tokens per minute while the request count is low. Providers also send headers that tell you how close you are. OpenAI's include `x-ratelimit-remaining-requests` and `x-ratelimit-remaining-tokens`.
+
+**Not every 429 is a rate limit.** The same code can mean you've used up your quota or reached a spending cap. Waiting won't fix that, so retrying just wastes time. Check the error's `code` or message, and alert a person instead.
+
+## Errors in the SDK
+
+The OpenAI SDKs turn each kind of error into its own **error class**, so your code can react to each one differently:
+
+| Situation | JavaScript | Python |
+| --- | --- | --- |
+| Any error the API sent back | `OpenAI.APIError` | `openai.APIStatusError` |
+| 429 | `OpenAI.RateLimitError` | `openai.RateLimitError` |
+| 5xx | `OpenAI.InternalServerError` | `openai.InternalServerError` |
+| 400, 401, 403, 404 | `BadRequestError`, `AuthenticationError`, `PermissionDeniedError`, `NotFoundError` | The same names |
+| No answer in time | `OpenAI.APIConnectionTimeoutError` | `openai.APITimeoutError` |
+| Network failure | `OpenAI.APIConnectionError` | `openai.APIConnectionError` |
+
+Catch the specific ones first, and the general one last:
+
+```js tab="JavaScript" tab-group="lang" noRun
+import OpenAI from "openai";
+
+const client = new OpenAI();
+
+try {
+    const response = await client.responses.create({
+        model: process.env.OPENAI_MODEL,
+        input: "Say hello.",
+    });
+    console.log(response.output_text);
+} catch (error) {
+    if (error instanceof OpenAI.RateLimitError) {
+        console.log("429: rate limited. The SDK already retried. Retry-After:", error.headers.get("retry-after"));
+    } else if (error instanceof OpenAI.APIConnectionTimeoutError) {
+        console.log("Timed out. The SDK already retried.");
+    } else if (error instanceof OpenAI.APIConnectionError) {
+        console.log("Network problem:", error.message);
+    } else if (error instanceof OpenAI.APIError) {
+        // Any other error response: 400, 401, 403, 404, 422, 5xx...
+        console.log(`API error ${error.status}, code ${error.code}, request ID ${error.requestID}`);
+    } else {
+        throw error; // not an API error: a bug in our own code, so don't hide it
+    }
+}
+// Example output, with a wrong API key:
+// API error 401, code invalid_api_key, request ID req_abc123
+```
+
+```python tab="Python" tab-group="lang"
+import os
+
+import openai
+from openai import OpenAI
+
+client = OpenAI()
+
+try:
+    response = client.responses.create(
+        model=os.environ["OPENAI_MODEL"],
+        input="Say hello.",
+    )
+    print(response.output_text)
+except openai.RateLimitError as error:
+    print("429: rate limited. The SDK already retried. Retry-After:", error.response.headers.get("retry-after"))
+except openai.APITimeoutError:
+    print("Timed out. The SDK already retried.")
+except openai.APIConnectionError as error:
+    print("Network problem:", error)
+except openai.APIStatusError as error:
+    # Any other error response: 400, 401, 403, 404, 422, 5xx...
+    print(f"API error {error.status_code}, code {error.code}, request ID {error.request_id}")
+# Example output, with a wrong API key:
+# API error 401, code invalid_api_key, request ID req_abc123
+```
+
+Log the **request ID** with every error. If you ever need the provider's support team, it's the first thing they ask for.
+
+## The SDK already retries for you
+
+You don't have to write retries from scratch. The official OpenAI SDKs retry **automatically**:
+
+| Setting | Default |
+| --- | --- |
+| Retries | **2**, so up to 3 attempts in total |
+| Retried | Connection errors, timeouts, 408, 409, 429 and all 5xx |
+| Not retried | 400, 401, 403, 404, 422 |
+| Wait between retries | Starts at about 0.5 seconds and doubles, up to 8 seconds, with a little randomness |
+| Retry-After | Followed when the server sends it, unless it's very long (over a minute or two, depending on the SDK) |
+| Timeout per attempt | **10 minutes** |
+
+That last line matters. Ten minutes is fine for a nightly batch job, and far too long for a chat where a person is waiting. **Set your own timeouts**, for the whole client and for each kind of request:
+
+```js tab="JavaScript" tab-group="lang" noRun
+import OpenAI from "openai";
+
+// For the whole client: 3 retries, and give up on any attempt after 20 seconds.
+const client = new OpenAI({ maxRetries: 3, timeout: 20 * 1000 });
+
+// For one request: a quick classification shouldn't wait long, or retry much.
+const response = await client.responses.create(
+    { model: process.env.OPENAI_MODEL, input: "Is this message spam? Answer yes or no: ..." },
+    { timeout: 5 * 1000, maxRetries: 1 },
+);
+console.log(response.output_text);
+```
+
+```python tab="Python" tab-group="lang"
+import os
+
+from openai import OpenAI
+
+# For the whole client: 3 retries, and give up on any attempt after 20 seconds.
+client = OpenAI(max_retries=3, timeout=20.0)
+
+# For one request: a quick classification shouldn't wait long, or retry much.
+response = client.with_options(timeout=5.0, max_retries=1).responses.create(
+    model=os.environ["OPENAI_MODEL"],
+    input="Is this message spam? Answer yes or no: ...",
+)
+print(response.output_text)
+```
+
+Note the units: JavaScript counts **milliseconds**, and Python counts **seconds**.
+
+How to pick a timeout: look at how long that kind of call takes for the slowest 1% of requests, and set the timeout a bit above that. A two-word classification and a long report need very different numbers. For streamed answers, you can watch time to first token separately, and give up early if nothing has arrived. See [Tokens, Cost and Latency](./tokens-cost-latency.mdx).
+
+One gap to know about: the SDK retries a request that fails **before** the answer starts. If a [stream](./streaming.mdx) breaks halfway through an answer, handling that is up to you.
+
+## Backoff and jitter: how long to wait
+
+When you retry, **how long you wait** matters as much as whether you retry. Two ideas, the same ones the SDK uses:
+
+- **Exponential backoff:** wait longer after each failure, like 0.5 s, then 1 s, 2 s, 4 s, up to a **cap**. A struggling server gets time to recover instead of being hammered.
+- **Jitter:** add randomness to the wait. If a thousand clients failed at the same moment and all waited exactly 1 second, they would all retry at the same moment again, and knock the server over a second time. With **full jitter**, each one waits a random time between 0 and the backoff number, so the retries spread out.
+
+The wait before retry number n is: **random(0 … min(cap, base × 2ⁿ⁻¹))**. And if the server sends a **Retry-After** header, that wins: the server knows best when it will be ready.
+
+This demo puts it all together, with a fake API that fails in a planned way, so it prints the same thing every time. The main model fails four times, and the code falls back to a backup model:
+
+```js tab="JavaScript" tab-group="lang"
+// A fake API that fails in a planned way, so this demo prints the same thing every time.
+const plan = {
+    "main-model": [503, 429, 503, 503],
+    "backup-model": [200],
+};
+const calls = {};
+
+function fakeApi(model) {
+    calls[model] = (calls[model] ?? 0) + 1;
+    const status = plan[model][calls[model] - 1];
+    if (status === 200) {
+        return `Hello from ${model}!`;
+    }
+    const error = new Error(`HTTP ${status}`);
+    error.status = status;
+    error.retryAfterSeconds = status === 429 ? 2 : null; // the server said "Retry-After: 2"
+    throw error;
+}
+
+const RETRYABLE = [408, 409, 429, 500, 502, 503, 504];
+const MAX_ATTEMPTS = 4;
+const BASE_MS = 500;
+const CAP_MS = 8000;
+
+// Fixed "random" numbers, so the output never changes. Real code uses Math.random().
+const randoms = [0.8, 0.3, 0.6];
+let nextRandom = 0;
+const random = () => randoms[nextRandom++ % randoms.length];
+
+function waitBefore(retry, error) {
+    if (error.retryAfterSeconds !== null) {
+        return error.retryAfterSeconds * 1000; // the server knows best
+    }
+    const ceiling = Math.min(CAP_MS, BASE_MS * 2 ** (retry - 1));
+    return Math.round(random() * ceiling); // full jitter: anywhere from 0 to the ceiling
+}
+
+function callWithRetries(model) {
+    for (let attempt = 1; ; attempt++) {
+        try {
+            return fakeApi(model);
+        } catch (error) {
+            if (!RETRYABLE.includes(error.status) || attempt === MAX_ATTEMPTS) {
+                console.log(`${model}, attempt ${attempt}: ${error.status}. Giving up on this model.`);
+                throw error;
+            }
+            const wait = waitBefore(attempt, error);
+            console.log(`${model}, attempt ${attempt}: ${error.status}. Waiting ${wait} ms.`);
+            // Real code waits here: await new Promise((resolve) => setTimeout(resolve, wait));
+        }
+    }
+}
+
+function answer() {
+    for (const model of ["main-model", "backup-model"]) {
+        try {
+            return callWithRetries(model);
+        } catch (error) {
+            if (!RETRYABLE.includes(error.status)) {
+                throw error; // our own mistake: another model won't fix it
+            }
+        }
+    }
+    return "Sorry, please try again in a minute.";
+}
+
+console.log(answer());
+// main-model, attempt 1: 503. Waiting 400 ms.
+// main-model, attempt 2: 429. Waiting 2000 ms.
+// main-model, attempt 3: 503. Waiting 600 ms.
+// main-model, attempt 4: 503. Giving up on this model.
+// Hello from backup-model!
+```
+
+```python tab="Python" tab-group="lang"
+# A fake API that fails in a planned way, so this demo prints the same thing every time.
+plan = {
+    "main-model": [503, 429, 503, 503],
+    "backup-model": [200],
+}
+calls = {}
+
+
+class ApiError(Exception):
+    def __init__(self, status, retry_after_seconds=None):
+        super().__init__(f"HTTP {status}")
+        self.status = status
+        self.retry_after_seconds = retry_after_seconds
+
+
+def fake_api(model):
+    calls[model] = calls.get(model, 0) + 1
+    status = plan[model][calls[model] - 1]
+    if status == 200:
+        return f"Hello from {model}!"
+    retry_after = 2 if status == 429 else None  # the server said "Retry-After: 2"
+    raise ApiError(status, retry_after)
+
+
+RETRYABLE = [408, 409, 429, 500, 502, 503, 504]
+MAX_ATTEMPTS = 4
+BASE_MS = 500
+CAP_MS = 8000
+
+# Fixed "random" numbers, so the output never changes. Real code uses random.random().
+randoms = [0.8, 0.3, 0.6]
+next_random = 0
+
+
+def random():
+    global next_random
+    value = randoms[next_random % len(randoms)]
+    next_random += 1
+    return value
+
+
+def wait_before(retry, error):
+    if error.retry_after_seconds is not None:
+        return error.retry_after_seconds * 1000  # the server knows best
+    ceiling = min(CAP_MS, BASE_MS * 2 ** (retry - 1))
+    return round(random() * ceiling)  # full jitter: anywhere from 0 to the ceiling
+
+
+def call_with_retries(model):
+    attempt = 1
+    while True:
+        try:
+            return fake_api(model)
+        except ApiError as error:
+            if error.status not in RETRYABLE or attempt == MAX_ATTEMPTS:
+                print(f"{model}, attempt {attempt}: {error.status}. Giving up on this model.")
+                raise
+            wait = wait_before(attempt, error)
+            print(f"{model}, attempt {attempt}: {error.status}. Waiting {wait} ms.")
+            # Real code waits here: time.sleep(wait / 1000)
+            attempt += 1
+
+
+def answer():
+    for model in ["main-model", "backup-model"]:
+        try:
+            return call_with_retries(model)
+        except ApiError as error:
+            if error.status not in RETRYABLE:
+                raise  # our own mistake: another model won't fix it
+    return "Sorry, please try again in a minute."
+
+
+print(answer())
+# main-model, attempt 1: 503. Waiting 400 ms.
+# main-model, attempt 2: 429. Waiting 2000 ms.
+# main-model, attempt 3: 503. Waiting 600 ms.
+# main-model, attempt 4: 503. Giving up on this model.
+# Hello from backup-model!
+```
+
+Follow the waits: 400 ms is a random point below the first ceiling of 500 ms. The 429 came with "Retry-After: 2", so the code waited exactly 2 seconds. The third wait is a random point below 2,000 ms. Writing this loop from scratch is a classic coding question: see [Retry with Backoff](../../ai-interviews/coding-rounds/retry-with-backoff.mdx).
+
+In real code, you rarely write this loop for the model call itself, because the SDK already does it. You write your own when you need something the SDK doesn't do: a **total time budget** across all attempts, retries for a [reply that failed validation](./structured-output.mdx), or a **fallback** to another model.
+
+## Don't retry everything
+
+Retries can make things worse:
+
+- **Retrying errors that can't fix themselves.** A 400 or 401 fails the same way every time. Retrying only adds delay and noise to your logs.
+- **Retrying instantly, in a loop.** Failed requests usually count against your rate limit too, so instant retries keep you over the limit.
+- **Retries on top of retries.** If the SDK retries 3 times, your code retries 3 times, and the caller retries 3 times, one failure turns into 27 calls. Retry at **one** layer.
+- **Retrying forever.** Always have a maximum number of attempts and a total time limit. A user won't wait two minutes.
+
+When a provider is clearly down, many teams add a **circuit breaker**. After many failures in a row, it stops calling that provider for a short while and goes straight to the fallback, instead of making every request wait through its retries.
+
+## Idempotency: a retry can do the work twice
+
+A **timeout** doesn't mean the request failed. It means **you** stopped waiting. The provider may have finished the work anyway, and billed you for it. So a retry after a timeout can mean paying for the same answer twice.
+
+For a model call, that costs a little money. For an **action**, it can be a real problem. If an [agent's tool](../agents/tool-calling.mdx) refunds an order, and the call times out and is retried, the customer might get refunded twice. The fix is an **idempotency key**: a unique ID sent with the request. If the same key arrives twice, the server does the action only once. Any tool that changes something should use one.
+
+## Falling back to another model or provider
+
+Sometimes retrying the same model isn't enough: the model is overloaded for minutes, or the whole provider is down. A **fallback chain** tries the next option instead:
+
+```mermaid
+flowchart LR
+  Req["Request"]:::client --> M1["Main model<br/>(with retries)"]:::service
+  M1 -->|"still failing"| M2["Another model,<br/>same provider"]:::service
+  M2 -->|"still failing"| M3["Another provider"]:::external
+  M3 -->|"still failing"| Sorry["A cached answer,<br/>or a friendly error"]:::client
+```
+
+Because many providers now speak the same Responses API format, a second provider can often be just a second client with a different base URL and key:
+
+```js tab="JavaScript" tab-group="lang" noRun
+import OpenAI from "openai";
+
+// The main provider, and a backup that speaks the same API: another provider, or your own server.
+const main = new OpenAI({ timeout: 15 * 1000 });
+const backup = new OpenAI({
+    baseURL: process.env.BACKUP_BASE_URL,
+    apiKey: process.env.BACKUP_API_KEY,
+    timeout: 15 * 1000,
+});
+
+// Tried in order. Each one already gets the SDK's own retries first.
+const options = [
+    { client: main, model: process.env.OPENAI_MODEL },
+    { client: main, model: process.env.OPENAI_FALLBACK_MODEL }, // a different model, same provider
+    { client: backup, model: process.env.BACKUP_MODEL },        // a different provider
+];
+
+function isTemporary(error) {
+    return (
+        error instanceof OpenAI.APIConnectionError || // network problems and timeouts
+        error instanceof OpenAI.RateLimitError ||     // 429
+        error instanceof OpenAI.InternalServerError   // 5xx
+    );
+}
+
+async function answer(input) {
+    for (const { client, model } of options) {
+        try {
+            const response = await client.responses.create({ model, input });
+            return response.output_text;
+        } catch (error) {
+            if (!isTemporary(error)) {
+                throw error; // a bad request fails everywhere: fix it, don't fall back
+            }
+            console.log(`${model} failed (${error.status ?? error.message}). Trying the next option.`);
+        }
+    }
+    return "Sorry, I can't answer right now. Please try again in a minute.";
+}
+
+console.log(await answer("Where is my order?"));
+// Example output, when the main model is down and the fallback model is rate limited:
+// main-model failed (503). Trying the next option.
+// fallback-model failed (429). Trying the next option.
+// Hello! Your order A-1042 is on its way...
+```
+
+```python tab="Python" tab-group="lang"
+import os
+
+import openai
+from openai import OpenAI
+
+# The main provider, and a backup that speaks the same API: another provider, or your own server.
+main = OpenAI(timeout=15.0)
+backup = OpenAI(
+    base_url=os.environ["BACKUP_BASE_URL"],
+    api_key=os.environ["BACKUP_API_KEY"],
+    timeout=15.0,
+)
+
+# Tried in order. Each one already gets the SDK's own retries first.
+options = [
+    (main, os.environ["OPENAI_MODEL"]),
+    (main, os.environ["OPENAI_FALLBACK_MODEL"]),  # a different model, same provider
+    (backup, os.environ["BACKUP_MODEL"]),          # a different provider
+]
+
+TEMPORARY = (
+    openai.APIConnectionError,   # network problems and timeouts
+    openai.RateLimitError,       # 429
+    openai.InternalServerError,  # 5xx
+)
+
+
+def answer(input_text):
+    for client, model in options:
+        try:
+            response = client.responses.create(model=model, input=input_text)
+            return response.output_text
+        except TEMPORARY as error:
+            reason = getattr(error, "status_code", None) or error
+            print(f"{model} failed ({reason}). Trying the next option.")
+        # Any other error (400, 401...) is raised: it fails everywhere, so fix it instead.
+    return "Sorry, I can't answer right now. Please try again in a minute."
+
+
+print(answer("Where is my order?"))
+# Example output, when the main model is down and the fallback model is rate limited:
+# main-model failed (503). Trying the next option.
+# fallback-model failed (429). Trying the next option.
+# Hello! Your order A-1042 is on its way...
+```
+
+Fallbacks have a catch: **a different model is a different model.** The same prompt can give different answers, the context window can be smaller, and the structured output support can differ. Run your [evals](../evals/why-evals.mdx) on every model in the chain before you trust it. In a bigger system, this logic usually lives in one shared place, an **LLM gateway**, so every feature gets the same retries, timeouts and fallbacks. See [How an LLM App Fits Together](../production/llm-app-architecture.mdx).
+
+## Other providers
+
+The rules are the same everywhere. The details differ:
+
+| Provider | What's different |
+| --- | --- |
+| **Anthropic** | Uses **529** (`overloaded_error`) when the whole service is busy, separate from **429** (`rate_limit_error`) for your own limits, which comes with a `retry-after` header. Its SDKs also retry twice by default |
+| **Google Gemini** | Rate limits come back as **429 `RESOURCE_EXHAUSTED`**, and overload as **503 `UNAVAILABLE`**. Its SDKs retry these with backoff |
+| **Ollama (local)** | No rate limits, because it's your machine. Expect errors when a model isn't downloaded yet, or doesn't fit in memory, and slow first answers while a model loads |
+
+## In the interview
+
+Timeouts, rate limits and failed tool calls are favorite follow-up questions. The short answers are in [Cost, Speed and Scale](../../ai-interviews/questions/production.mdx#how-do-you-handle-llm-api-timeouts) (timeouts), [the rate limits answer](../../ai-interviews/questions/production.mdx#how-do-you-handle-rate-limits), and [AI Agents and Tool Calling](../../ai-interviews/questions/agents.mdx#how-do-you-handle-failed-tool-calls). The coding version is [Retry with Backoff](../../ai-interviews/coding-rounds/retry-with-backoff.mdx).
+
+<Callout title="Remember this" type="success">
+  - Sort errors by whose problem they are: **400, 401, 403, 404, 422 → fix the request**. **408, 409, 429, 5xx, timeouts → retry**.
+  - A **429** can mean a rate limit (wait and retry) or **no quota or credit** (retrying won't help, so alert a person).
+  - The SDK **already retries** twice, with backoff, and follows Retry-After. Its default timeout is **10 minutes**: set your own.
+  - Wait **random(0 … min(cap, base × 2ⁿ⁻¹))** between retries, and follow **Retry-After** when it's sent. Retry at **one** layer, with a limit.
+  - A timeout doesn't mean it didn't run. Use **idempotency keys** for actions that change things.
+  - When retries aren't enough, **fall back**: another model, another provider, then a friendly message. Run your evals on every model in the chain.
+</Callout>

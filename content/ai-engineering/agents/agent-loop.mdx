@@ -2,10 +2,550 @@
 title: "The Agent Loop"
 description: "Call the model, run its tools, and repeat until it's done."
 icon: Repeat
-planned: true
 ---
 
-- Agent vs a normal chatbot
-- The loop in ten lines
-- When to stop, and stopping infinite loops
-- A runnable agent with a fake model
+In [Tool Calling](./tool-calling.mdx), the model asked for one tool, got the answer, and replied. Real tasks need more. "Where is my order?" means looking up the order, finding its tracking number, then asking the shipping company where the package is. Each step depends on the one before, and you can't know the steps in advance. The fix is simple: **put the tool call in a loop**, and let the model keep asking for tools until it's done. That loop is what people mean by an **AI agent**. This lesson builds it, then makes it safe: limits, stopping rules, and a record of every step.
+
+## Agent vs a normal chatbot
+
+A chatbot answers. An agent **acts**, step by step, until a goal is reached.
+
+| | Chatbot | Agent |
+| --- | --- | --- |
+| You give it | A message | A goal: "refund my last order" |
+| Steps per request | Usually one model call | Many model calls and tool calls |
+| Who decides the next step | The user, one message at a time | The **model**, after each tool result |
+| A mistake looks like | A wrong sentence | A wrong **action**: a real refund, a deleted file |
+| Time and cost | Seconds, cheap | Can take minutes, and costs more |
+
+The line between them is the **loop**. A chatbot that calls one tool and answers is a chatbot with tools. It becomes an agent when it keeps going: picks a tool, reads the result, decides the next step, and repeats. And it's an agent only when **the model** picks those steps. If your code picks them, it's a **workflow**, which the [next lesson](./workflows-vs-agents.mdx) covers.
+
+## The loop in ten lines
+
+Every agent, from a toy to a coding assistant, runs this loop:
+
+```text
+messages = [the user's goal]
+repeat up to MAX_STEPS times:
+    reply = model(messages, tools)
+    if reply has no tool calls:
+        return reply's text                 # the model is done
+    for each tool call in reply:
+        result = run the tool               # errors become results
+        add the call and its result to messages
+return "Stopped: too many steps"
+```
+
+```mermaid
+flowchart LR
+  Goal["The user's goal"]:::client --> Call["Call the model<br/>with the history and the tools"]:::service
+  Call --> Check{"Tool calls?"}
+  Check -->|"no"| Done["Return the answer"]:::client
+  Check -->|"yes"| Run["Run each tool<br/>errors become results"]:::service
+  Run --> Add["Add the calls and results<br/>to the history"]:::service
+  Add --> Limit{"Under the limits?"}
+  Limit -->|"yes"| Call
+  Limit -->|"no"| Stop["Stop, and say why"]:::client
+```
+
+Three things make it work:
+
+- **The model decides when it's done**, by answering with text instead of a tool call.
+- **The history grows every step.** The API remembers nothing, so each call sends the goal, every tool call so far and every result. That's how the model knows what it already tried.
+- **Your code decides when to give up.** The model might never stop, so the loop has limits.
+
+Writing this loop from scratch, with a fake model, is a common coding question. It's worked through step by step in [Write an Agent Loop](../../ai-interviews/coding-rounds/agent-loop.mdx). Here, we'll build the real one, then harden it.
+
+## The real loop with the Responses API
+
+Two tools, and a task that needs both, in order: the tracking ID only comes from the first tool's result.
+
+```js tab="JavaScript" tab-group="lang" noRun
+import OpenAI from "openai";
+
+const client = new OpenAI();
+const MAX_STEPS = 8;
+
+const tools = [
+    {
+        type: "function",
+        name: "get_order",
+        description: "Look up an order by its ID. Returns its status and, once shipped, a tracking ID.",
+        parameters: {
+            type: "object",
+            properties: { order_id: { type: "string", description: "The order ID, like 'A-1042'" } },
+            required: ["order_id"],
+            additionalProperties: false,
+        },
+        strict: true,
+    },
+    {
+        type: "function",
+        name: "track_package",
+        description: "Find where a shipped package is now. Needs the tracking ID from get_order.",
+        parameters: {
+            type: "object",
+            properties: { tracking_id: { type: "string", description: "The tracking ID, like 'TRK-77'" } },
+            required: ["tracking_id"],
+            additionalProperties: false,
+        },
+        strict: true,
+    },
+];
+
+// The real functions. Pretend data here; in a real app they call your order and shipping APIs.
+const functions = {
+    get_order: ({ order_id }) =>
+        order_id === "A-1042" ? { status: "shipped", tracking_id: "TRK-77" } : { error: `Order ${order_id} not found` },
+    track_package: ({ tracking_id }) =>
+        tracking_id === "TRK-77" ? { location: "Lyon depot", eta: "tomorrow" } : { error: "Unknown tracking ID" },
+};
+
+function runTool(call) {
+    const fn = functions[call.name];
+    if (!fn) {
+        return JSON.stringify({ error: `Unknown tool ${call.name}` });
+    }
+    try {
+        return JSON.stringify(fn(JSON.parse(call.arguments)));
+    } catch (error) {
+        return JSON.stringify({ error: error.message });
+    }
+}
+
+async function runAgent(task) {
+    const input = [{ role: "user", content: task }];
+
+    for (let step = 1; step <= MAX_STEPS; step++) {
+        const response = await client.responses.create({
+            model: process.env.OPENAI_MODEL,
+            instructions: "You help customers with their orders. Use the tools to look things up. Never guess.",
+            input,
+            tools,
+        });
+
+        const calls = response.output.filter((item) => item.type === "function_call");
+        if (calls.length === 0) {
+            return response.output_text; // no tool calls: the model has finished
+        }
+
+        input.push(...response.output); // the model's calls (and any reasoning) stay in the history
+        for (const call of calls) {
+            const result = runTool(call);
+            console.log(`Step ${step}: ${call.name}(${call.arguments}) -> ${result}`);
+            input.push({ type: "function_call_output", call_id: call.call_id, output: result });
+        }
+    }
+
+    return `Stopped: hit the limit of ${MAX_STEPS} steps.`;
+}
+
+console.log(await runAgent("Where is my order A-1042?"));
+// Example output (yours will differ):
+// Step 1: get_order({"order_id":"A-1042"}) -> {"status":"shipped","tracking_id":"TRK-77"}
+// Step 2: track_package({"tracking_id":"TRK-77"}) -> {"location":"Lyon depot","eta":"tomorrow"}
+// Your order A-1042 has shipped. It's at the Lyon depot and should arrive tomorrow.
+```
+
+```python tab="Python" tab-group="lang"
+import json
+import os
+
+from openai import OpenAI
+
+client = OpenAI()
+MAX_STEPS = 8
+
+tools = [
+    {
+        "type": "function",
+        "name": "get_order",
+        "description": "Look up an order by its ID. Returns its status and, once shipped, a tracking ID.",
+        "parameters": {
+            "type": "object",
+            "properties": {"order_id": {"type": "string", "description": "The order ID, like 'A-1042'"}},
+            "required": ["order_id"],
+            "additionalProperties": False,
+        },
+        "strict": True,
+    },
+    {
+        "type": "function",
+        "name": "track_package",
+        "description": "Find where a shipped package is now. Needs the tracking ID from get_order.",
+        "parameters": {
+            "type": "object",
+            "properties": {"tracking_id": {"type": "string", "description": "The tracking ID, like 'TRK-77'"}},
+            "required": ["tracking_id"],
+            "additionalProperties": False,
+        },
+        "strict": True,
+    },
+]
+
+
+# The real functions. Pretend data here; in a real app they call your order and shipping APIs.
+def get_order(order_id):
+    if order_id == "A-1042":
+        return {"status": "shipped", "tracking_id": "TRK-77"}
+    return {"error": f"Order {order_id} not found"}
+
+
+def track_package(tracking_id):
+    if tracking_id == "TRK-77":
+        return {"location": "Lyon depot", "eta": "tomorrow"}
+    return {"error": "Unknown tracking ID"}
+
+
+functions = {"get_order": get_order, "track_package": track_package}
+
+
+def run_tool(call):
+    fn = functions.get(call.name)
+    if fn is None:
+        return json.dumps({"error": f"Unknown tool {call.name}"})
+    try:
+        return json.dumps(fn(**json.loads(call.arguments)), separators=(",", ":"))
+    except Exception as error:
+        return json.dumps({"error": str(error)})
+
+
+def run_agent(task):
+    input_items = [{"role": "user", "content": task}]
+
+    for step in range(1, MAX_STEPS + 1):
+        response = client.responses.create(
+            model=os.environ["OPENAI_MODEL"],
+            instructions="You help customers with their orders. Use the tools to look things up. Never guess.",
+            input=input_items,
+            tools=tools,
+        )
+
+        calls = [item for item in response.output if item.type == "function_call"]
+        if not calls:
+            return response.output_text  # no tool calls: the model has finished
+
+        input_items += response.output  # the model's calls (and any reasoning) stay in the history
+        for call in calls:
+            result = run_tool(call)
+            print(f"Step {step}: {call.name}({call.arguments}) -> {result}")
+            input_items.append({"type": "function_call_output", "call_id": call.call_id, "output": result})
+
+    return f"Stopped: hit the limit of {MAX_STEPS} steps."
+
+
+print(run_agent("Where is my order A-1042?"))
+# Example output (yours will differ):
+# Step 1: get_order({"order_id":"A-1042"}) -> {"status":"shipped","tracking_id":"TRK-77"}
+# Step 2: track_package({"tracking_id":"TRK-77"}) -> {"location":"Lyon depot","eta":"tomorrow"}
+# Your order A-1042 has shipped. It's at the Lyon depot and should arrive tomorrow.
+```
+
+Look at what one run sends. The input grows with every step:
+
+| Model call | What `input` holds | Items |
+| --- | --- | --- |
+| 1 | The question | 1 |
+| 2 | + the `get_order` call + its result | 3 |
+| 3 | + the `track_package` call + its result | 5 |
+
+Each call also resends the `instructions` and both tool descriptions. `instructions` isn't part of `input`, so it's easy to forget: send it on **every** call. Even when the API stores the history for you with `previous_response_id`, the instructions aren't carried over. So a 10-step agent pays for the start of the conversation 10 times, and the bill grows faster than the number of steps. Two things keep it in check: [prompt caching](../llm-apis/prompt-caching.mdx), which works because the instructions, the tools and the early history stay **unchanged at the start** of every request, and keeping tool results short.
+
+## When to stop
+
+A plain loop has one stopping rule: the model answers. That isn't enough. A model can get stuck retrying a failing tool, wander off on a vague goal, or loop between two tools forever, and every step costs money. So the stopping rules live **in your code**:
+
+| Stop when... | Why | What to do |
+| --- | --- | --- |
+| **The model answers with text** | The normal ending | Return the answer |
+| **The step limit is reached** | The last safety net against endless loops | Pick the limit from real traces: what normal tasks need, plus some room |
+| **The time budget runs out** | A user won't wait five minutes | Return what you have, or move the task to the background |
+| **The token or cost budget runs out** | A stuck agent burns money | Add up `usage` from every call, and check it before each step |
+| **The same call repeats** | The classic stuck loop: same tool, same arguments, same result | Allow a fair repeat (re-checking a status), then stop |
+| **An action needs approval** | Risky tools: payments, emails, deletes | Pause, and wait for a person |
+| **The user cancels** | They gave up, or changed their mind | Abort the model call, and stop |
+
+When a limit hits, **don't just crash**. Return a clear status, what was done so far, and what's missing. Hand over to a person if the task matters. And log the run, because a stuck agent is a bug report: often an unclear tool error, or a goal with no clear "done".
+
+## A runnable agent with budgets and a trace
+
+This version adds the guardrails from the table to the loop. It builds on the [coding round's agent](../../ai-interviews/coding-rounds/agent-loop.mdx), and adds:
+
+- a **token budget**, added up across model calls
+- a **repeat check** that allows one fair repeat, then stops on the third identical call
+- a **trace**: a record of every step
+
+The model is fake: scripted replies, each with a made-up token count, so it runs here without a key. Three runs show three endings: done, stuck, and too expensive.
+
+```js tab="JavaScript" tab-group="lang"
+// A FAKE model: scripted replies, one per call. Each reply says how many tokens that call used.
+// In a real app, this is the API call from the section above.
+function scriptedModel(replies) {
+    let i = 0;
+    return () => replies[Math.min(i++, replies.length - 1)];
+}
+
+const tools = {
+    get_order: ({ order_id }) =>
+        order_id === "A-1042" ? { status: "shipped", tracking_id: "TRK-77" } : { error: "not found" },
+    track_package: () => ({ location: "Lyon depot", eta: "tomorrow" }),
+};
+
+function runAgent(task, callModel, limits) {
+    const messages = [{ role: "user", content: task }];
+    const trace = [];
+    const timesSeen = new Map(); // "name + arguments" -> how often the model asked for it
+    let tokens = 0;
+    const stop = (status) => ({ status, tokens, trace });
+
+    for (let step = 1; step <= limits.maxSteps; step++) {
+        const reply = callModel(messages);
+        tokens += reply.tokens;
+        trace.push(`step ${step}: model call (${reply.tokens} tokens, ${tokens} so far)`);
+
+        if (tokens > limits.maxTokens) {
+            return stop("stopped: over the token budget");
+        }
+        if (reply.calls.length === 0) {
+            trace.push(`step ${step}: answer: ${reply.text}`);
+            return stop("done");
+        }
+
+        for (const call of reply.calls) {
+            const key = call.name + JSON.stringify(call.args);
+            const times = (timesSeen.get(key) ?? 0) + 1;
+            timesSeen.set(key, times);
+            if (times > 2) {
+                return stop(`stopped: ${call.name} asked for ${times} times with the same arguments`);
+            }
+            const result = JSON.stringify(tools[call.name](call.args));
+            messages.push({ role: "tool", content: result });
+            trace.push(`step ${step}: ${call.name}(${JSON.stringify(call.args)}) -> ${result}`);
+        }
+    }
+    return stop(`stopped: hit the limit of ${limits.maxSteps} steps`);
+}
+
+const limits = { maxSteps: 6, maxTokens: 3000 };
+
+const models = {
+    good: scriptedModel([
+        { calls: [{ name: "get_order", args: { order_id: "A-1042" } }], tokens: 400 },
+        { calls: [{ name: "track_package", args: { tracking_id: "TRK-77" } }], tokens: 450 },
+        { calls: [], text: "It's at the Lyon depot and arrives tomorrow.", tokens: 500 },
+    ]),
+    stuck: scriptedModel([
+        { calls: [{ name: "track_package", args: { tracking_id: "TRK-77" } }], tokens: 400 },
+    ]),
+    expensive: scriptedModel([
+        { calls: [{ name: "get_order", args: { order_id: "A-1" } }], tokens: 1100 },
+        { calls: [{ name: "get_order", args: { order_id: "A-2" } }], tokens: 1100 },
+        { calls: [{ name: "get_order", args: { order_id: "A-3" } }], tokens: 1100 },
+    ]),
+};
+
+for (const [name, model] of Object.entries(models)) {
+    const result = runAgent("Where is my order A-1042?", model, limits);
+    console.log(`--- ${name}: ${result.status} (${result.tokens} tokens)`);
+    for (const line of result.trace) {
+        console.log(`  ${line}`);
+    }
+}
+// --- good: done (1350 tokens)
+//   step 1: model call (400 tokens, 400 so far)
+//   step 1: get_order({"order_id":"A-1042"}) -> {"status":"shipped","tracking_id":"TRK-77"}
+//   step 2: model call (450 tokens, 850 so far)
+//   step 2: track_package({"tracking_id":"TRK-77"}) -> {"location":"Lyon depot","eta":"tomorrow"}
+//   step 3: model call (500 tokens, 1350 so far)
+//   step 3: answer: It's at the Lyon depot and arrives tomorrow.
+// --- stuck: stopped: track_package asked for 3 times with the same arguments (1200 tokens)
+//   step 1: model call (400 tokens, 400 so far)
+//   step 1: track_package({"tracking_id":"TRK-77"}) -> {"location":"Lyon depot","eta":"tomorrow"}
+//   step 2: model call (400 tokens, 800 so far)
+//   step 2: track_package({"tracking_id":"TRK-77"}) -> {"location":"Lyon depot","eta":"tomorrow"}
+//   step 3: model call (400 tokens, 1200 so far)
+// --- expensive: stopped: over the token budget (3300 tokens)
+//   step 1: model call (1100 tokens, 1100 so far)
+//   step 1: get_order({"order_id":"A-1"}) -> {"error":"not found"}
+//   step 2: model call (1100 tokens, 2200 so far)
+//   step 2: get_order({"order_id":"A-2"}) -> {"error":"not found"}
+//   step 3: model call (1100 tokens, 3300 so far)
+```
+
+```python tab="Python" tab-group="lang"
+import json
+
+
+def to_json(value):
+    return json.dumps(value, separators=(",", ":"))
+
+
+# A FAKE model: scripted replies, one per call. Each reply says how many tokens that call used.
+# In a real app, this is the API call from the section above.
+def scripted_model(replies):
+    calls = 0
+
+    def call_model(messages):
+        nonlocal calls
+        reply = replies[min(calls, len(replies) - 1)]
+        calls += 1
+        return reply
+
+    return call_model
+
+
+def get_order(order_id):
+    if order_id == "A-1042":
+        return {"status": "shipped", "tracking_id": "TRK-77"}
+    return {"error": "not found"}
+
+
+def track_package(tracking_id):
+    return {"location": "Lyon depot", "eta": "tomorrow"}
+
+
+tools = {"get_order": get_order, "track_package": track_package}
+
+
+def run_agent(task, call_model, limits):
+    messages = [{"role": "user", "content": task}]
+    trace = []
+    times_seen = {}  # "name + arguments" -> how often the model asked for it
+    tokens = 0
+
+    def stop(status):
+        return {"status": status, "tokens": tokens, "trace": trace}
+
+    for step in range(1, limits["max_steps"] + 1):
+        reply = call_model(messages)
+        tokens += reply["tokens"]
+        trace.append(f"step {step}: model call ({reply['tokens']} tokens, {tokens} so far)")
+
+        if tokens > limits["max_tokens"]:
+            return stop("stopped: over the token budget")
+        if not reply["calls"]:
+            trace.append(f"step {step}: answer: {reply['text']}")
+            return stop("done")
+
+        for call in reply["calls"]:
+            key = call["name"] + to_json(call["args"])
+            times = times_seen.get(key, 0) + 1
+            times_seen[key] = times
+            if times > 2:
+                return stop(f"stopped: {call['name']} asked for {times} times with the same arguments")
+            result = to_json(tools[call["name"]](**call["args"]))
+            messages.append({"role": "tool", "content": result})
+            trace.append(f"step {step}: {call['name']}({to_json(call['args'])}) -> {result}")
+
+    return stop(f"stopped: hit the limit of {limits['max_steps']} steps")
+
+
+limits = {"max_steps": 6, "max_tokens": 3000}
+
+models = {
+    "good": scripted_model([
+        {"calls": [{"name": "get_order", "args": {"order_id": "A-1042"}}], "tokens": 400},
+        {"calls": [{"name": "track_package", "args": {"tracking_id": "TRK-77"}}], "tokens": 450},
+        {"calls": [], "text": "It's at the Lyon depot and arrives tomorrow.", "tokens": 500},
+    ]),
+    "stuck": scripted_model([
+        {"calls": [{"name": "track_package", "args": {"tracking_id": "TRK-77"}}], "tokens": 400},
+    ]),
+    "expensive": scripted_model([
+        {"calls": [{"name": "get_order", "args": {"order_id": "A-1"}}], "tokens": 1100},
+        {"calls": [{"name": "get_order", "args": {"order_id": "A-2"}}], "tokens": 1100},
+        {"calls": [{"name": "get_order", "args": {"order_id": "A-3"}}], "tokens": 1100},
+    ]),
+}
+
+for name, model in models.items():
+    result = run_agent("Where is my order A-1042?", model, limits)
+    print(f"--- {name}: {result['status']} ({result['tokens']} tokens)")
+    for line in result["trace"]:
+        print(f"  {line}")
+# --- good: done (1350 tokens)
+#   step 1: model call (400 tokens, 400 so far)
+#   step 1: get_order({"order_id":"A-1042"}) -> {"status":"shipped","tracking_id":"TRK-77"}
+#   step 2: model call (450 tokens, 850 so far)
+#   step 2: track_package({"tracking_id":"TRK-77"}) -> {"location":"Lyon depot","eta":"tomorrow"}
+#   step 3: model call (500 tokens, 1350 so far)
+#   step 3: answer: It's at the Lyon depot and arrives tomorrow.
+# --- stuck: stopped: track_package asked for 3 times with the same arguments (1200 tokens)
+#   step 1: model call (400 tokens, 400 so far)
+#   step 1: track_package({"tracking_id":"TRK-77"}) -> {"location":"Lyon depot","eta":"tomorrow"}
+#   step 2: model call (400 tokens, 800 so far)
+#   step 2: track_package({"tracking_id":"TRK-77"}) -> {"location":"Lyon depot","eta":"tomorrow"}
+#   step 3: model call (400 tokens, 1200 so far)
+# --- expensive: stopped: over the token budget (3300 tokens)
+#   step 1: model call (1100 tokens, 1100 so far)
+#   step 1: get_order({"order_id":"A-1"}) -> {"error":"not found"}
+#   step 2: model call (1100 tokens, 2200 so far)
+#   step 2: get_order({"order_id":"A-2"}) -> {"error":"not found"}
+#   step 3: model call (1100 tokens, 3300 so far)
+```
+
+Read the three traces:
+
+- **good** finishes in 3 model calls and 2 tool calls, well inside both limits.
+- **stuck** keeps asking for the same tracking check. The second identical call is allowed, because checking again can be fair. The third is stopped, and the run ends after 1,200 tokens instead of burning through all 6 steps.
+- **expensive** never repeats itself, so the repeat check doesn't catch it, but the token budget does, on step 3, before more money is spent.
+
+Notice that the budget check runs **after** a model call, so the run can overshoot a little: 3,300 tokens against a budget of 3,000. Real systems check before each call too, using the size of the input they're about to send. That's a good exercise.
+
+## Logging each step as a trace
+
+The `trace` above is a list of strings. In production, record each step as structured data, called a **trace**. A trace is the full story of one agent run, made of **spans**: one per model call, and one per tool call. Without traces, an agent that gave a wrong answer is a black box. With them, you can open the run and see exactly which step went wrong.
+
+What one step's record might look like:
+
+```json
+{
+  "run_id": "run_8f2c",
+  "step": 2,
+  "type": "tool_call",
+  "tool": "track_package",
+  "arguments": { "tracking_id": "TRK-77" },
+  "result": { "location": "Lyon depot", "eta": "tomorrow" },
+  "error": null,
+  "duration_ms": 182,
+  "model_call": { "input_tokens": 1450, "output_tokens": 38, "cached_tokens": 1024, "latency_ms": 640 }
+}
+```
+
+What traces are for:
+
+| Use | What you look at |
+| --- | --- |
+| **Debugging** | The exact prompt, tool arguments and results at the step where it went wrong |
+| **Cost** | Tokens per step and per run, and which tools make the history grow |
+| **Limits** | How many steps normal tasks take, so you can set a sensible step limit |
+| **Evals** | Judging the **path**, not just the answer: did it call the right tools, in a sensible order, without wasted steps? See [Evaluating RAG and Agents](../evals/rag-agent-evals.mdx) |
+| **Safety reviews** | Every action the agent took, and who approved it |
+
+Most teams send traces to an LLM observability tool, or use the OpenTelemetry conventions for generative AI, so traces from models, tools and the rest of the app show up in one place. See [Logging, Tracing and Monitoring](../production/observability.mdx).
+
+## Common mistakes
+
+| Mistake | What goes wrong | Fix |
+| --- | --- | --- |
+| Sending back only your results, not the model's calls | The API rejects the request, or the model loses track | Add the model's whole `output` to the input, then the results |
+| A result with the wrong `call_id`, or a missing one | The API rejects it | Send one `function_call_output` per `call_id` |
+| No step limit | One stuck run loops until it hits a timeout or a huge bill | Always cap steps, time and tokens |
+| Raw stack traces as tool results | Wasted tokens, and a confused model | A short, clear error. Log the full one yourself |
+| Huge tool results | Every later call pays for them again | Return only the fields the model needs |
+| Forgetting `instructions` on later calls | The model loses its rules from step 2 on | Send `instructions` on every call |
+| Trusting "Done!" from the model | It can say it succeeded when a tool failed | Check the tool results in code |
+
+## In the interview
+
+Expect "What is an AI agent?", "What is the agent execution loop?" and "How do you stop it looping forever?". The crisp answers are in [What is an AI agent?](../../ai-interviews/questions/agents.mdx#what-is-an-ai-agent), [AI agent vs a normal LLM chatbot](../../ai-interviews/questions/agents.mdx#ai-agent-vs-a-normal-llm-chatbot), [What is the agent execution loop?](../../ai-interviews/questions/agents.mdx#what-is-the-agent-execution-loop) and [How do you prevent infinite loops?](../../ai-interviews/questions/agents.mdx#how-do-you-prevent-infinite-loops). For a design question with an agent, see [Common Interview Questions #8](../../ai-interviews/common-questions.mdx#q8).
+
+<Callout title="Remember this" type="success">
+  - An agent = **an LLM in a loop with tools**, where **the model** decides the next step. Your code runs the tools and enforces the limits.
+  - The loop: call the model → no tool calls? **done** → otherwise run each tool, add the calls and results to the history → repeat.
+  - The history **grows every step**, and every call pays for it again. Keep the start of the prompt fixed for caching, and keep tool results small.
+  - Send `instructions` on **every** call, and send back the model's **whole output** with your results.
+  - Stopping rules live **in code**: a final answer, **max steps**, time and **token budgets**, repeated identical calls, approvals, and cancel.
+  - When a limit hits, return a clear status and what's missing, not a crash.
+  - Record a **trace** of every step: for debugging, cost, sensible limits, and evals that judge the path.
+</Callout>

@@ -2,10 +2,600 @@
 title: "Keeping Costs Down"
 description: "Routing, caching, shorter prompts and batch jobs."
 icon: PiggyBank
-planned: true
 ---
 
-- Where the money goes
-- Sending easy work to small models
-- Batch APIs
-- Budgets and alerts
+An AI feature that costs a fraction of a cent per request can still cost thousands of dollars a month once real users arrive. And the bill often grows in places nobody looks: chat history sent again on every turn, agents that loop, retries, and judges that grade every answer. [Tokens, Cost and Latency](../llm-apis/tokens-cost-latency.mdx) showed how to price **one** request. This lesson is about the bill for a **whole app**: finding where the money really goes, then cutting it with routing, fewer tokens, caching, batch jobs, and budgets that stop surprises, without making the answers worse.
+
+## Measure first
+
+You can't cut what you can't see. Before changing anything, log the `usage` of every model call together with:
+
+- the **feature** it belongs to: support chat, summaries, the nightly tagging job;
+- the **user or customer** it was for;
+- the **model** and the **prompt version**.
+
+Then add up the cost per feature and sort it. Almost always, one or two features make up most of the bill, and that's where to start. [Logging, Tracing and Monitoring](./observability.mdx#what-to-log-for-every-model-call) shows what such a log record looks like.
+
+Two numbers are more useful than "cost per request":
+
+- **Cost per feature per day**, to see what's growing.
+- **Cost per successful outcome**, like the cost per resolved support ticket. A cheap model that needs three attempts, or that sends twice as many users to a human, isn't cheap.
+
+## Where the money goes
+
+A request is never just "the question plus the answer". These are the usual hidden costs:
+
+| Source | Why it adds up | Typical fix |
+| --- | --- | --- |
+| **Instructions and tool definitions** | Sent again on **every** call. Twenty detailed tools can be thousands of tokens | Shorter instructions, only the tools this request needs, [prompt caching](../llm-apis/prompt-caching.mdx) |
+| **Chat history** | Sent again on every turn, so each turn costs more than the last | Keep the last few turns, and summarize the older ones |
+| **Retrieved chunks** | Often the biggest part of a RAG prompt | Fewer, better chunks, picked by a [reranker](../rag/better-retrieval.mdx#reranking-find-50-keep-5) |
+| **Reasoning tokens** | Billed as output tokens, the expensive kind, and never shown | Lower reasoning effort, or a non-reasoning model for easy tasks |
+| **Agent loops** | Every step sends everything so far again, plus the new tool results | Step limits, small tool results, a smaller model for simple steps |
+| **Retries** | Each attempt is paid again. A request your code gave up on may still finish, and be billed, on the provider's side | Retry only errors worth retrying, cap the attempts, and give slow calls enough time |
+| **Evals, judges and guardrails** | Extra model calls around every answer, and on every CI run | Cache them, run judges on a sample, use small models for checks |
+
+### Chat history: the cost that grows every turn
+
+The API has no memory, so a chat app sends the [whole conversation](../llm-apis/conversations.mdx) on every turn. Each turn's input is bigger than the one before, and the total grows much faster than the number of turns. Take a 20-turn chat with 800 tokens of instructions and tools, 60-token questions and 250-token answers, at made-up prices of $2 per million input tokens and $8 per million output tokens. Here it is sent in full, and then trimmed to the last 4 turns plus a 200-token summary of the rest:
+
+| Turn | Input tokens, full history | Input tokens, last 4 turns + summary |
+| --- | --- | --- |
+| 1 | 860 | 860 |
+| 5 | 2,100 | 2,100 |
+| 10 | 3,650 | 2,300 |
+| 20 | 6,750 | 2,300 |
+| **All 20 turns** | **76,100 input + 5,000 output = $0.192** | **41,900 input + 5,000 output = $0.124** |
+
+What the numbers show:
+
+- At turn 20, the model reads **6,750 tokens to answer a 60-token question**.
+- Output tokens cost 4 times more each, yet the 5,000 output tokens cost only $0.04. The other $0.15 is input, mostly old messages sent again and again.
+- Trimming kept the input per turn flat, and cut this chat's bill by about a third. The longer the chat, the bigger the gap.
+
+The catch: the model forgets whatever the summary left out. The [Trimming and summarizing long chats](../llm-apis/conversations.mdx#trimming-and-summarizing-long-chats) lesson shows how to do it well.
+
+### Agents multiply everything
+
+An [agent](../agents/agent-loop.mdx) makes the same mistake on a bigger scale. Every step sends the instructions, the tools, the task, and **every earlier tool result** again. Say the instructions and tools are 2,000 tokens and each step adds 1,000 tokens of tool results. Then a 6-step run reads 2,000 + 3,000 + 4,000 + 5,000 + 6,000 + 7,000 = **27,000 input tokens**, about 13 times more than one call. A tool that returns a whole 3,000-token customer record, when the model needed two fields, is paid for on every step after it.
+
+## The levers, in order
+
+Work down this list. The first levers usually save the most, for the least effort:
+
+| Lever | Typical saving | What to watch |
+| --- | --- | --- |
+| **The smallest model that passes your evals** | Often 5 to 20 times cheaper per token | Hard requests fail: route them to a bigger model |
+| **Fewer input tokens** | Depends on the app. Often a third or more | Removing context the model needed |
+| **Shorter answers, and a cap** | Output is the expensive kind of token | Answers cut off in the middle |
+| **Prompt caching** | A big discount on the cached part of the input | Only works if the fixed part comes first. See [Prompt Caching](../llm-apis/prompt-caching.mdx) |
+| **Caching whole answers** | The whole call, on every cache hit | Stale answers, or the wrong answer to a slightly different question |
+| **Batch or flex processing** | About half price | Slow: only for work that can wait |
+| **Fine-tuning or distilling a small model** | Large, at high volume | Upfront work and upkeep. See [Distillation and Small Models](../fine-tuning/distillation.mdx) |
+
+**The one rule: re-run your evals after every cost change.** A cheaper setup that quietly gives worse answers isn't a saving. It just moves the cost to your users and your support team. See [Why Evals Matter](../evals/why-evals.mdx).
+
+## Sending easy work to small models
+
+Most traffic is easy: "where is my order?", "how do I reset my password?". A small model answers those as well as a big one, at a fraction of the price. **Routing** sends each request to the cheapest model that can handle it. [Choosing a Model](../llm-apis/choosing-a-model.mdx#routing-different-models-for-different-requests) introduced the three ways to route: **rules**, a **classifier**, and **escalation** (try the small model first, and go to the big one if its answer fails a check).
+
+Here are four strategies on the same 10 requests. From the eval set, we know which requests the small model gets right:
+
+```js tab="JavaScript" tab-group="lang"
+// Made-up prices, in dollars per million tokens: the big model costs 10 times more.
+const PRICE = {
+    small: { input: 0.2, output: 0.8 },
+    big: { input: 2.0, output: 8.0 },
+};
+
+// A sample of 10 requests. smallPasses: does the small model's answer pass our check?
+// (We know this from running the eval set on both models.)
+const sample = [
+    { kind: "faq", input: 1500, output: 150, smallPasses: true },
+    { kind: "faq", input: 1500, output: 150, smallPasses: true },
+    { kind: "faq", input: 1500, output: 150, smallPasses: true },
+    { kind: "faq", input: 1500, output: 150, smallPasses: true },
+    { kind: "faq", input: 1500, output: 150, smallPasses: false },
+    { kind: "order", input: 2000, output: 100, smallPasses: true },
+    { kind: "order", input: 2000, output: 100, smallPasses: true },
+    { kind: "order", input: 2000, output: 100, smallPasses: true },
+    { kind: "complaint", input: 3000, output: 400, smallPasses: false },
+    { kind: "complaint", input: 3000, output: 400, smallPasses: false },
+];
+
+const cost = (model, r) => (r.input * PRICE[model].input + r.output * PRICE[model].output) / 1_000_000;
+
+// Each strategy returns the models called for one request, in order.
+const strategies = {
+    "big model only": () => ["big"],
+    "small model only": () => ["small"],
+    "small first, escalate": (r) => (r.smallPasses ? ["small"] : ["small", "big"]),
+    "rules, then escalate": (r) => (r.kind === "complaint" ? ["big"] : r.smallPasses ? ["small"] : ["small", "big"]),
+};
+
+for (const [name, route] of Object.entries(strategies)) {
+    let dollars = 0;
+    let good = 0;
+    let twice = 0;
+    for (const r of sample) {
+        const models = route(r);
+        dollars += models.reduce((sum, m) => sum + cost(m, r), 0);
+        const last = models[models.length - 1];
+        if (last === "big" || r.smallPasses) good++; // we assume the big model passes everything
+        if (models.length === 2) twice++;
+    }
+    const per1000 = (dollars / sample.length) * 1000;
+    console.log(`${name.padEnd(22)} $${per1000.toFixed(2)} per 1,000   good answers ${good}/10   paid twice ${twice}/10`);
+}
+// big model only         $5.38 per 1,000   good answers 10/10   paid twice 0/10
+// small model only       $0.54 per 1,000   good answers 7/10   paid twice 0/10
+// small first, escalate  $2.80 per 1,000   good answers 10/10   paid twice 3/10
+// rules, then escalate   $2.61 per 1,000   good answers 10/10   paid twice 1/10
+```
+
+```python tab="Python" tab-group="lang"
+# Made-up prices, in dollars per million tokens: the big model costs 10 times more.
+PRICE = {
+    "small": {"input": 0.2, "output": 0.8},
+    "big": {"input": 2.0, "output": 8.0},
+}
+
+# A sample of 10 requests. small_passes: does the small model's answer pass our check?
+# (We know this from running the eval set on both models.)
+sample = [
+    {"kind": "faq", "input": 1500, "output": 150, "small_passes": True},
+    {"kind": "faq", "input": 1500, "output": 150, "small_passes": True},
+    {"kind": "faq", "input": 1500, "output": 150, "small_passes": True},
+    {"kind": "faq", "input": 1500, "output": 150, "small_passes": True},
+    {"kind": "faq", "input": 1500, "output": 150, "small_passes": False},
+    {"kind": "order", "input": 2000, "output": 100, "small_passes": True},
+    {"kind": "order", "input": 2000, "output": 100, "small_passes": True},
+    {"kind": "order", "input": 2000, "output": 100, "small_passes": True},
+    {"kind": "complaint", "input": 3000, "output": 400, "small_passes": False},
+    {"kind": "complaint", "input": 3000, "output": 400, "small_passes": False},
+]
+
+
+def cost(model, r):
+    return (r["input"] * PRICE[model]["input"] + r["output"] * PRICE[model]["output"]) / 1_000_000
+
+
+def small_first(r):
+    return ["small"] if r["small_passes"] else ["small", "big"]
+
+
+# Each strategy returns the models called for one request, in order.
+strategies = {
+    "big model only": lambda r: ["big"],
+    "small model only": lambda r: ["small"],
+    "small first, escalate": small_first,
+    "rules, then escalate": lambda r: ["big"] if r["kind"] == "complaint" else small_first(r),
+}
+
+for name, route in strategies.items():
+    dollars = 0
+    good = 0
+    twice = 0
+    for r in sample:
+        models = route(r)
+        dollars += sum(cost(m, r) for m in models)
+        if models[-1] == "big" or r["small_passes"]:  # we assume the big model passes everything
+            good += 1
+        if len(models) == 2:
+            twice += 1
+    per_1000 = dollars / len(sample) * 1000
+    print(f"{name:<22} ${per_1000:.2f} per 1,000   good answers {good}/10   paid twice {twice}/10")
+# big model only         $5.38 per 1,000   good answers 10/10   paid twice 0/10
+# small model only       $0.54 per 1,000   good answers 7/10   paid twice 0/10
+# small first, escalate  $2.80 per 1,000   good answers 10/10   paid twice 3/10
+# rules, then escalate   $2.61 per 1,000   good answers 10/10   paid twice 1/10
+```
+
+Read it line by line:
+
+- **Small only** is 10 times cheaper, but 3 users in 10 get a bad answer. That's not a saving.
+- **Escalation** gets every answer right at about half the price. But it **pays twice** for the 3 hard requests, and those users wait for two calls.
+- **Rules first** sends complaints, which we know are hard, straight to the big model. That avoids most double payments. Rules are cheap to write when you know your traffic.
+
+Also notice that the two complaints are most of the remaining bill. In real apps, too, a small share of hard requests often costs as much as all the easy ones.
+
+### What makes routing work
+
+- **A check you trust.** Escalation is only as good as its check. A schema check, a rule in code, or a small classifier are good checks. If the check lets a bad small-model answer through, the user gets that bad answer.
+- **Evals for each route.** Run the eval set on each model for each kind of request. Routing decisions should come from those numbers, not from guesses.
+- **Watch the escalation rate.** If 60% of requests escalate, you're paying twice most of the time, and routing more of them straight to the big model is cheaper.
+- **The same output format from every model.** Use the same [structured output](../llm-apis/structured-output.mdx) schema, so the rest of the app can't tell which model answered.
+
+## Fewer tokens in, fewer tokens out
+
+**Input.** Every token you send is paid for, so send only what the model needs:
+
+- **Instructions:** cut repetition and examples that don't help. Your evals tell you which ones do.
+- **Tools:** send only the tools that fit this request, with short descriptions. Make tool results small: return the two fields the model needs, not the whole database row.
+- **Retrieval:** send fewer, better chunks. A reranker that picks the best 4 of 50 is cheaper than sending all 20 "maybe relevant" ones.
+- **History:** trim and summarize, as above.
+- **Images:** use a lower **detail** setting, or crop to the part that matters, when the task allows it. See [Images, Audio and Multimodal Models](../how-llms-work/multimodal.mdx#how-an-image-becomes-tokens).
+
+**Output.** Output tokens cost several times more than input tokens, and they also make the answer slower:
+
+- **Ask for the length you need:** "Answer in at most three sentences." With structured output, ask only for the fields you use.
+- **Set `max_output_tokens` as a safety cap, not as a way to make answers short.** The model doesn't plan around the cap. When it hits the cap, the answer just stops mid-sentence, with `status: "incomplete"`. See [The stop reason](../llm-apis/first-api-call.mdx#the-stop-reason).
+- **For reasoning models, the cap includes the thinking.** Set it too low, and the model can use the whole budget thinking, leaving little or no visible answer.
+- **Lower the reasoning effort** for easy tasks, or use a non-reasoning model. Thinking tokens are often most of a reasoning model's bill. See [Reasoning Models](../how-llms-work/reasoning-models.mdx#cost-and-speed-trade-offs).
+
+## Caching: don't pay twice for the same work
+
+Many requests repeat work that was already paid for. There are several places to cache:
+
+| What you cache | Where | What it saves |
+| --- | --- | --- |
+| **The start of the prompt** | At the provider, often automatically | A big discount on the cached input tokens, plus a faster first token. See [Prompt Caching](../llm-apis/prompt-caching.mdx) |
+| **Whole answers** | In your app: an [exact cache](./latency.mdx#the-exact-cache), or a [semantic cache](./latency.mdx#the-semantic-cache) that matches similar questions | The whole call, on every hit |
+| **Embeddings** | In your database, keyed by a hash of the chunk text and the embedding model's name | Embedding unchanged documents again on every import |
+| **Tool results** | In your app, for a short time | An agent looking up the same thing twice |
+| **Eval runs** | In CI | Thousands of identical calls on every pull request. See [Evals in CI and Production](../evals/evals-in-ci.mdx#cutting-the-cost-cache-model-calls) |
+
+Two rules apply to every cache of model answers. The key must include **everything that can change the answer**: the model, the prompt version, the input and the settings. And an answer built from one user's private data must **never** be served to another user.
+
+## Batch APIs: half price for work that can wait
+
+Plenty of AI work has no user waiting for it: tagging last month's tickets, summarizing every document in a library, embedding a whole knowledge base, running the nightly [full eval suite](../evals/evals-in-ci.mdx#two-suites-smoke-and-full). For this kind of work, providers offer a **Batch API**. You send many requests at once, and you get the results back later, within a time window, at a big discount.
+
+At the time of writing (December 2026), OpenAI's Batch API:
+
+- costs **50% less** than the same requests sent one at a time, for input and output tokens;
+- finishes each batch **within 24 hours**, often much sooner. Any requests not done in 24 hours are cancelled, and the finished ones are returned and billed;
+- has **its own rate limits**, separate from your normal ones, so a big overnight job doesn't use up the limits your live traffic needs.
+
+How it works:
+
+1. Write a **JSONL** file: one JSON request per line. Each request has a **`custom_id`** that you choose.
+2. Upload the file, and create a batch from it.
+3. Check on the batch now and then, until it's finished.
+4. Download the output file. Each line holds one response and its `custom_id`. The lines can come back in **any order**, so always match them by `custom_id`.
+
+One line of the input file looks like this:
+
+```json
+{"custom_id": "T-101", "method": "POST", "url": "/v1/responses", "body": {"model": "your-model", "instructions": "Classify the support ticket...", "input": "My parcel arrived damaged. I want a refund."}}
+```
+
+The whole flow, classifying three support tickets:
+
+```js tab="JavaScript" tab-group="lang" noRun
+import OpenAI, { toFile } from "openai";
+
+const client = new OpenAI();
+
+// 1. Write one line per request. custom_id is how you match each answer to its request later.
+const tickets = [
+    { id: "T-101", text: "My parcel arrived damaged. I want a refund." },
+    { id: "T-102", text: "How do I change my delivery address?" },
+    { id: "T-103", text: "The app logs me out every five minutes." },
+];
+const lines = tickets.map((ticket) =>
+    JSON.stringify({
+        custom_id: ticket.id,
+        method: "POST",
+        url: "/v1/responses",
+        body: {
+            model: process.env.OPENAI_MODEL,
+            instructions: "Classify the support ticket as refund, delivery, account or bug. Reply with the one word.",
+            input: ticket.text,
+        },
+    }),
+);
+
+// 2. Upload the lines as a file, and start the batch.
+const file = await client.files.create({
+    file: await toFile(Buffer.from(lines.join("\n")), "tickets.jsonl"),
+    purpose: "batch",
+});
+const batch = await client.batches.create({
+    input_file_id: file.id,
+    endpoint: "/v1/responses",
+    completion_window: "24h",
+});
+console.log("started", batch.id, batch.status);
+
+// 3. Wait until it's finished. In a real app, a scheduled job checks now and then instead.
+const FINISHED = ["completed", "failed", "expired", "cancelled"];
+let current = await client.batches.retrieve(batch.id);
+while (!FINISHED.includes(current.status)) {
+    await new Promise((resolve) => setTimeout(resolve, 60_000)); // check once a minute
+    current = await client.batches.retrieve(batch.id);
+}
+const counts = current.request_counts;
+console.log(`finished: ${current.status} (${counts.completed} of ${counts.total} succeeded)`);
+
+// 4. Read the results. Each line holds the full response for one custom_id, in any order.
+if (current.output_file_id) {
+    const content = await client.files.content(current.output_file_id);
+    for (const line of (await content.text()).trim().split("\n")) {
+        const result = JSON.parse(line);
+        const text = result.response.body.output
+            .filter((item) => item.type === "message")
+            .flatMap((item) => item.content)
+            .filter((part) => part.type === "output_text")
+            .map((part) => part.text)
+            .join("");
+        console.log(result.custom_id, text);
+    }
+}
+// Failed requests, if any, are listed in a separate file: current.error_file_id.
+// Example output (yours will differ):
+// started batch_abc123 validating
+// finished: completed (3 of 3 succeeded)
+// T-103 bug
+// T-102 delivery
+// T-101 refund
+```
+
+```python tab="Python" tab-group="lang"
+import json
+import os
+import time
+
+from openai import OpenAI
+
+client = OpenAI()
+
+# 1. Write one line per request. custom_id is how you match each answer to its request later.
+tickets = [
+    {"id": "T-101", "text": "My parcel arrived damaged. I want a refund."},
+    {"id": "T-102", "text": "How do I change my delivery address?"},
+    {"id": "T-103", "text": "The app logs me out every five minutes."},
+]
+lines = [
+    json.dumps({
+        "custom_id": ticket["id"],
+        "method": "POST",
+        "url": "/v1/responses",
+        "body": {
+            "model": os.environ["OPENAI_MODEL"],
+            "instructions": "Classify the support ticket as refund, delivery, account or bug. Reply with the one word.",
+            "input": ticket["text"],
+        },
+    })
+    for ticket in tickets
+]
+
+# 2. Upload the lines as a file, and start the batch.
+file = client.files.create(file=("tickets.jsonl", "\n".join(lines).encode()), purpose="batch")
+batch = client.batches.create(input_file_id=file.id, endpoint="/v1/responses", completion_window="24h")
+print("started", batch.id, batch.status)
+
+# 3. Wait until it's finished. In a real app, a scheduled job checks now and then instead.
+FINISHED = ("completed", "failed", "expired", "cancelled")
+current = client.batches.retrieve(batch.id)
+while current.status not in FINISHED:
+    time.sleep(60)  # check once a minute
+    current = client.batches.retrieve(batch.id)
+counts = current.request_counts
+print(f"finished: {current.status} ({counts.completed} of {counts.total} succeeded)")
+
+# 4. Read the results. Each line holds the full response for one custom_id, in any order.
+if current.output_file_id:
+    content = client.files.content(current.output_file_id)
+    for line in content.text.strip().split("\n"):
+        result = json.loads(line)
+        text = "".join(
+            part["text"]
+            for item in result["response"]["body"]["output"]
+            if item["type"] == "message"
+            for part in item["content"]
+            if part["type"] == "output_text"
+        )
+        print(result["custom_id"], text)
+# Failed requests, if any, are listed in a separate file: current.error_file_id.
+# Example output (yours will differ):
+# started batch_abc123 validating
+# finished: completed (3 of 3 succeeded)
+# T-103 bug
+# T-102 delivery
+# T-101 refund
+```
+
+Notice that the results came back in a different order from the requests. That's why `custom_id` exists. The output file holds plain JSON, not SDK objects, so the code collects the text from the `output` items itself.
+
+| Good fits for batch | Bad fits for batch |
+| --- | --- |
+| Tagging, classifying or summarizing a backlog | Anything a user is waiting for |
+| Embedding a whole knowledge base | Steps in a chain where the next step needs the answer now |
+| The nightly full eval suite, and its judge calls | Work that must finish by a fixed time, with no slack |
+| Creating test data or training data | A handful of requests: the effort isn't worth it |
+
+### Flex processing and Fast mode
+
+OpenAI also sells the **same normal API call** at different speeds, chosen with the `service_tier` setting. At the time of writing:
+
+| Tier | Price | Speed | Use it for |
+| --- | --- | --- | --- |
+| **Batch** | About half price | Within 24 hours | Big jobs you can hand in as a file |
+| **Flex** (`service_tier: "flex"`) | About half price, like batch | Slower, and it can fail when capacity is short | Background work that can wait minutes, written as normal calls |
+| **Standard** (the default) | Normal price | Normal | Most traffic |
+| **Fast mode** (`"fast"`; it used to be called priority processing) | Costs more | Faster and steadier | Paths where speed matters more than price. See [Making It Fast](./latency.mdx#smaller-and-faster-models) |
+
+Flex is in beta and only works with some models, so check the provider's docs. Two things to plan for:
+
+- **It can fail when capacity is short.** The call then returns a **429 "Resource Unavailable"** error, and you aren't charged. The SDK [retries 429 errors by itself](../llm-apis/errors-and-retries.mdx#the-sdk-already-retries-for-you) a couple of times, so a short gap often heals on its own. For work that must finish, catch the error and send the same request again with `service_tier: "default"`, paying the normal price.
+- **It can be slow.** Give the client a longer timeout than the SDK's default of 10 minutes, for example `new OpenAI({ timeout: 15 * 60 * 1000 })` in JavaScript or `OpenAI(timeout=15 * 60)` in Python.
+
+Log `response.service_tier` with each call, so you know how much traffic really ran at the cheap price.
+
+## Budgets and alerts
+
+Routing and caching lower the **normal** bill. Budgets protect you from the **abnormal** one: a bug that calls the model in a loop, an agent that never stops, or one user who scripts thousands of requests. Put limits at every level:
+
+| Level | Example | Protects against |
+| --- | --- | --- |
+| **Each call** | `max_output_tokens`, a step limit for agents, at most 3 retries | One runaway answer or agent run. See [The Agent Loop](../agents/agent-loop.mdx#when-to-stop) |
+| **Each user or customer** | $0.50, or 200,000 tokens, per user per day | One heavy or abusive user. See [Safe and Reliable Agents](../agents/agent-safety.mdx#limits-on-steps-time-and-cost) |
+| **Each feature** | A monthly budget per feature, with alerts | One feature quietly getting expensive |
+| **The whole app** | A budget and alerts in the provider's dashboard, plus a **kill switch** you can flip without a deploy | A bug that burns money all night |
+
+Here is a per-user daily limit with spend alerts. Before each call, we don't know how long the answer will be, so the check uses the **worst case**: the input plus the full `max_output_tokens`. After the call, we charge what it really cost:
+
+```js tab="JavaScript" tab-group="lang"
+// Made-up prices, in dollars per million tokens.
+const PRICE = { input: 2.0, output: 8.0 };
+const MAX_OUTPUT = 1000; // max_output_tokens, set on every call
+const USER_DAILY_LIMIT = 0.03; // dollars per user per day
+const APP_DAILY_BUDGET = 0.045; // dollars for the whole app per day
+const ALERT_AT = [50, 80, 100]; // alert at these percentages of the app's budget
+
+const cost = (input, output) => (input * PRICE.input + output * PRICE.output) / 1_000_000;
+const spentByUser = {};
+let appSpent = 0;
+const alertsSent = new Set();
+
+function handle(user, inputTokens, outputTokens) {
+    const spent = spentByUser[user] ?? 0;
+    // Before the call, we don't know how long the answer will be. So check the worst case.
+    const worstCase = cost(inputTokens, MAX_OUTPUT);
+    if (spent + worstCase > USER_DAILY_LIMIT) {
+        console.log(`${user.padEnd(5)} blocked: spent $${spent.toFixed(4)}, this call could cost $${worstCase.toFixed(4)}`);
+        return;
+    }
+    // ...make the model call here. After it, charge what it really cost, from usage.
+    const actual = cost(inputTokens, outputTokens);
+    spentByUser[user] = spent + actual;
+    appSpent += actual;
+    console.log(`${user.padEnd(5)} ok:      cost $${actual.toFixed(4)}, today $${spentByUser[user].toFixed(4)}`);
+
+    for (const percent of ALERT_AT) {
+        if (appSpent >= (APP_DAILY_BUDGET * percent) / 100 && !alertsSent.has(percent)) {
+            alertsSent.add(percent);
+            console.log(`      ALERT: the app has used ${percent}% of today's budget ($${appSpent.toFixed(4)})`);
+        }
+    }
+}
+
+handle("alice", 2000, 300);
+handle("alice", 2000, 300);
+handle("bob", 1500, 200);
+handle("alice", 2000, 300);
+handle("alice", 2000, 300);
+handle("carol", 6000, 900);
+handle("bob", 1500, 200);
+// alice ok:      cost $0.0064, today $0.0064
+// alice ok:      cost $0.0064, today $0.0128
+// bob   ok:      cost $0.0046, today $0.0046
+// alice ok:      cost $0.0064, today $0.0192
+//       ALERT: the app has used 50% of today's budget ($0.0238)
+// alice blocked: spent $0.0192, this call could cost $0.0120
+// carol ok:      cost $0.0192, today $0.0192
+//       ALERT: the app has used 80% of today's budget ($0.0430)
+// bob   ok:      cost $0.0046, today $0.0092
+//       ALERT: the app has used 100% of today's budget ($0.0476)
+```
+
+```python tab="Python" tab-group="lang"
+# Made-up prices, in dollars per million tokens.
+PRICE = {"input": 2.0, "output": 8.0}
+MAX_OUTPUT = 1000  # max_output_tokens, set on every call
+USER_DAILY_LIMIT = 0.03  # dollars per user per day
+APP_DAILY_BUDGET = 0.045  # dollars for the whole app per day
+ALERT_AT = [50, 80, 100]  # alert at these percentages of the app's budget
+
+
+def cost(input_tokens, output_tokens):
+    return (input_tokens * PRICE["input"] + output_tokens * PRICE["output"]) / 1_000_000
+
+
+spent_by_user = {}
+app_spent = 0
+alerts_sent = set()
+
+
+def handle(user, input_tokens, output_tokens):
+    global app_spent
+    spent = spent_by_user.get(user, 0)
+    # Before the call, we don't know how long the answer will be. So check the worst case.
+    worst_case = cost(input_tokens, MAX_OUTPUT)
+    if spent + worst_case > USER_DAILY_LIMIT:
+        print(f"{user:<5} blocked: spent ${spent:.4f}, this call could cost ${worst_case:.4f}")
+        return
+    # ...make the model call here. After it, charge what it really cost, from usage.
+    actual = cost(input_tokens, output_tokens)
+    spent_by_user[user] = spent + actual
+    app_spent += actual
+    print(f"{user:<5} ok:      cost ${actual:.4f}, today ${spent_by_user[user]:.4f}")
+
+    for percent in ALERT_AT:
+        if app_spent >= APP_DAILY_BUDGET * percent / 100 and percent not in alerts_sent:
+            alerts_sent.add(percent)
+            print(f"      ALERT: the app has used {percent}% of today's budget (${app_spent:.4f})")
+
+
+handle("alice", 2000, 300)
+handle("alice", 2000, 300)
+handle("bob", 1500, 200)
+handle("alice", 2000, 300)
+handle("alice", 2000, 300)
+handle("carol", 6000, 900)
+handle("bob", 1500, 200)
+# alice ok:      cost $0.0064, today $0.0064
+# alice ok:      cost $0.0064, today $0.0128
+# bob   ok:      cost $0.0046, today $0.0046
+# alice ok:      cost $0.0064, today $0.0192
+#       ALERT: the app has used 50% of today's budget ($0.0238)
+# alice blocked: spent $0.0192, this call could cost $0.0120
+# carol ok:      cost $0.0192, today $0.0192
+#       ALERT: the app has used 80% of today's budget ($0.0430)
+# bob   ok:      cost $0.0046, today $0.0092
+#       ALERT: the app has used 100% of today's budget ($0.0476)
+```
+
+Things to notice:
+
+- Alice's fourth request was blocked, even though she still had $0.0108 left. That call **could** have cost $0.0120. Checking the worst case keeps the limit a real limit.
+- Each alert fires **once**, when spending crosses its level, and not again on every request after that.
+- Carol's one big request moved the app from 50% to 80% by itself. A single heavy user is a common cause of a spending spike.
+
+In a real app, the counters live in a shared store like Redis, so every server sees the same numbers, and they reset each day. The natural place for these checks is the [LLM gateway](./llm-app-architecture.mdx#the-llm-gateway), the one service every model call passes through.
+
+### When a limit is hit
+
+Don't fail silently. Pick a response that fits the feature:
+
+- **Degrade:** switch to a smaller model, shorter answers or fewer chunks for the rest of the day.
+- **Queue:** move work that can wait into the next batch run. See [Queues and backpressure](./llm-app-architecture.mdx#queues-and-backpressure).
+- **Tell the user:** "You've reached today's limit. It resets at midnight UTC." A clear message beats an error page.
+- **Stop:** for the whole app at 100%, pause the free or non-essential features first.
+
+### Alerts worth having
+
+A fixed budget catches the end of the month too late. These alerts catch problems on the day they start:
+
+- **Spend rate:** spending in the last hour is, say, 3 times the usual for that hour.
+- **Cost per request jumps after a deploy.** A prompt change that doubled the tokens shows up here first. Log the prompt version, so you can see which change did it.
+- **One customer uses an outsized share**, like 30% of all spend.
+- **Agent runs hitting their step limit** more often than usual, a sign of a loop.
+
+## Other providers
+
+The ideas are the same everywhere. The products differ:
+
+| Provider | Batch | Other cost levers |
+| --- | --- | --- |
+| **Anthropic** (Claude) | Message Batches API: 50% off, within 24 hours, and most batches finish within an hour | Prompt caching with explicit cache breakpoints, and cheaper cache reads |
+| **Google** (Gemini) | Batch Mode: 50% off, results within 24 hours | Context caching for long, repeated content |
+| **Open models you host** (vLLM, Ollama) | No per-token bill. The server batches requests together on the GPU by itself | You pay for GPUs by the hour, so keep them busy. Smaller and **quantized** models cut the hardware you need. See [Running Models on Your Own Machine](../llm-apis/open-models-locally.mdx) |
+
+Discounts and tiers change often. Check each provider's pricing page before you plan around a number.
+
+## In the interview
+
+"How do you reduce token costs?" comes up in almost every AI system design round. Start with **measuring** cost per feature, then go down the list: the smallest model that passes the evals, routing, fewer input tokens, shorter answers, prompt caching, answer caching, batch for work that can wait, and per-user budgets. End with "and I re-run the evals after every change". See [How do you reduce token costs?](../../ai-interviews/questions/production.mdx#how-do-you-reduce-token-costs) and [Common Interview Questions #10](../../ai-interviews/common-questions.mdx#q10).
+
+<Callout title="Remember this" type="success">
+  - **Measure first:** cost per feature, per user and per prompt version. Fix the biggest spender. Track **cost per successful outcome**, not just per call.
+  - Hidden costs: instructions and tools on **every** call, **chat history** sent again every turn, retrieved chunks, **reasoning tokens**, **agent loops**, retries, and judge calls.
+  - **Route:** easy requests to a small model, hard ones to a big one. Escalation is only as good as its **check**, and escalated requests are **paid twice**.
+  - Send **fewer tokens**, ask for **shorter answers**, and use `max_output_tokens` as a **safety cap** (for reasoning models, it includes the thinking).
+  - Cache at every level: the **prompt prefix**, whole **answers**, **embeddings**, tool results and eval runs.
+  - **Batch** and **flex** cost about **half price** for work that can wait. Match batch results by **`custom_id`**.
+  - **Budgets** at every level (call, user, feature, app), checked against the **worst case**, with **alerts** on spend rate and a **kill switch**.
+  - **Re-run the evals after every cost change.** Cheaper and worse isn't a saving.
+</Callout>

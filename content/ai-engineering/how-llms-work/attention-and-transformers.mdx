@@ -2,11 +2,251 @@
 title: "Attention and Transformers"
 description: "The idea that lets a model work out which earlier words matter for the next one."
 icon: Eye
-planned: true
 ---
 
-- The problem: what does "it" refer to?
-- Attention: which words should I look at?
-- Self-attention: every word looks at every other word
-- Layers stacked on layers
-- Why transformers train fast on GPUs
+The tiny model in [What Is an LLM?](./what-is-an-llm.mdx) looked back at only one word. Real language needs much more: the word that decides what comes next can be ten words back, or a hundred. **Attention** is the idea that solves this. It lets every token look at every other token and decide which ones matter to it. A **transformer** is the network design built around attention, and it's inside almost every LLM. You don't need the maths to use LLMs, but understanding attention explains a lot: why long prompts cost more, why models read prompts fast but write answers slowly, and why prompt caching exists.
+
+## The problem: what does "it" refer to?
+
+Read this sentence:
+
+> *"The animal didn't cross the street because **it** was too tired."*
+
+What is "it"? The animal, obviously. Now change one word:
+
+> *"The animal didn't cross the street because **it** was too wide."*
+
+Now "it" is the street. To understand "it", you had to look back several words and use the word **after** it, "tired" or "wide", to decide. Your brain did that instantly.
+
+A model has the same job at every token. To predict what comes after "it was too", it needs to know what "it" is. That information is several tokens back, and which earlier token matters depends on the meaning, not on the distance.
+
+Older designs read text one word at a time, carrying a running summary along, like reading a book and only keeping notes. They were slow, because each word had to wait for the one before. And they forgot: by the end of a long paragraph, the early words had faded from the notes. Attention fixes both problems.
+
+## Attention: which words should I look at?
+
+Think of a meeting where you need an answer. You have a **question** in your head. Everyone in the room wears a **name tag** that says what they know about. You look around, see whose tag matches your question best, and listen mostly to them, and a little to the others.
+
+Attention works the same way. For every token, the model makes three vectors:
+
+| Vector | Plays the part of | Means |
+| --- | --- | --- |
+| **Query** | Your question | "What am I looking for?" |
+| **Key** | A name tag | "What do I contain?" |
+| **Value** | What the person says | "What I pass on if you listen to me" |
+
+Then, for each token:
+
+1. **Score:** compare its query with every token's key, using a **dot product** (multiply the numbers pair by pair and add them up). A good match gives a big score.
+2. **Scale:** divide each score by the square root of the vector size. Without this, scores get huge in long vectors, and the next step becomes all-or-nothing.
+3. **Softmax:** turn the scores into **weights** between 0 and 1 that add up to 1. Each token now has 100% of its attention to share out.
+4. **Mix:** add up all the value vectors, each multiplied by its weight. The result is the token's **new vector**: its own meaning, enriched with information from the tokens it attended to.
+
+Where do the query, key and value come from? The model multiplies each token's vector by three **weight matrices**, grids of numbers learned in training. Training teaches these matrices which questions to ask and which tags to wear. Nobody programs "pronouns look for nouns". It's learned, because it helps predict the next token.
+
+## A worked example
+
+Here are three tokens from our sentence, with made-up 2-number vectors. "it" asks a question that matches "animal" well. The code runs the four steps for every token:
+
+```js tab="JavaScript" tab-group="lang"
+// Three tokens from "The animal didn't cross the street because it was too tired".
+const tokens = ["animal", "street", "it"];
+
+// Made-up vectors, 2 numbers each. A real model makes them by multiplying each token's
+// vector by three learned weight matrices, and they have hundreds of numbers.
+const queries = [[1, 0], [0, 1], [3, 0]];      // "what am I looking for?"
+const keys = [[1, 0], [0, 1], [0.5, 0.5]];     // "what do I contain?"
+const values = [[1, 0], [0, 1], [0.2, 0.2]];   // "what I pass on"
+
+const dot = (a, b) => a.reduce((sum, x, i) => sum + x * b[i], 0);
+
+function softmax(scores) {
+    const exps = scores.map((s) => Math.exp(s));
+    const total = exps.reduce((sum, x) => sum + x, 0);
+    return exps.map((x) => x / total);
+}
+
+for (let i = 0; i < tokens.length; i++) {
+    // Causal mask: a token only looks at itself and the tokens before it.
+    const visible = tokens.slice(0, i + 1);
+
+    // 1. Score: how well does my query match each key? Then scale by √(vector size).
+    const scores = visible.map((_, j) => dot(queries[i], keys[j]) / Math.sqrt(2));
+
+    // 2. Softmax: turn the scores into weights that add up to 1.
+    const weights = softmax(scores);
+
+    // 3. Weighted sum of the values: the token's new vector.
+    const output = [0, 0];
+    weights.forEach((w, j) => {
+        output[0] += w * values[j][0];
+        output[1] += w * values[j][1];
+    });
+
+    const shown = visible.map((t, j) => `${t} ${weights[j].toFixed(2)}`).join(", ");
+    console.log(`${tokens[i]}: looks at ${shown} -> new vector [${output.map((x) => x.toFixed(2)).join(", ")}]`);
+}
+// animal: looks at animal 1.00 -> new vector [1.00, 0.00]
+// street: looks at animal 0.33, street 0.67 -> new vector [0.33, 0.67]
+// it: looks at animal 0.68, street 0.08, it 0.24 -> new vector [0.73, 0.13]
+```
+
+```python tab="Python" tab-group="lang"
+import math
+
+# Three tokens from "The animal didn't cross the street because it was too tired".
+tokens = ["animal", "street", "it"]
+
+# Made-up vectors, 2 numbers each. A real model makes them by multiplying each token's
+# vector by three learned weight matrices, and they have hundreds of numbers.
+queries = [[1, 0], [0, 1], [3, 0]]      # "what am I looking for?"
+keys = [[1, 0], [0, 1], [0.5, 0.5]]     # "what do I contain?"
+values = [[1, 0], [0, 1], [0.2, 0.2]]   # "what I pass on"
+
+
+def dot(a, b):
+    return sum(x * y for x, y in zip(a, b))
+
+
+def softmax(scores):
+    exps = [math.exp(s) for s in scores]
+    total = sum(exps)
+    return [x / total for x in exps]
+
+
+for i, token in enumerate(tokens):
+    # Causal mask: a token only looks at itself and the tokens before it.
+    visible = tokens[: i + 1]
+
+    # 1. Score: how well does my query match each key? Then scale by √(vector size).
+    scores = [dot(queries[i], keys[j]) / math.sqrt(2) for j in range(len(visible))]
+
+    # 2. Softmax: turn the scores into weights that add up to 1.
+    weights = softmax(scores)
+
+    # 3. Weighted sum of the values: the token's new vector.
+    output = [sum(w * values[j][d] for j, w in enumerate(weights)) for d in range(2)]
+
+    shown = ", ".join(f"{t} {w:.2f}" for t, w in zip(visible, weights))
+    print(f"{token}: looks at {shown} -> new vector [{', '.join(f'{x:.2f}' for x in output)}]")
+# animal: looks at animal 1.00 -> new vector [1.00, 0.00]
+# street: looks at animal 0.33, street 0.67 -> new vector [0.33, 0.67]
+# it: looks at animal 0.68, street 0.08, it 0.24 -> new vector [0.73, 0.13]
+```
+
+Follow the "it" line:
+
+- Its query `[3, 0]` matches the key of "animal" `[1, 0]` best, so "animal" gets **68%** of its attention. "street" gets only 8%.
+- Its new vector `[0.73, 0.13]` is mostly the value of "animal". In this toy, the first number means "animal-ness", so "it" now **carries the meaning of the animal**.
+- What about "tired" vs "wide"? In a GPT-style model, "it" can't see those words yet. They come later, and the [causal mask](#the-causal-mask-only-look-back) below means a token only looks **back**. So the model settles the question a few tokens later: when it reaches "tired" or "wide", that token looks back at "it", "animal" and "street", and the layers above link "it" to the right noun. Models that read the whole sentence at once, like BERT, let "it" look ahead to "tired" directly.
+
+That's attention: **each token takes a weighted mix of the tokens that matter to it.**
+
+## Self-attention: every word looks at every other word
+
+In the example, **every** token did the calculation, not just "it". That's **self-attention**: the tokens of one text attend to each other. The text attends to itself. All tokens do it at the same time, so you can picture the result as a grid of weights, one row per token:
+
+| Looking from ↓ at → | animal | street | it |
+| --- | --- | --- | --- |
+| **animal** | 1.00 | | |
+| **street** | 0.33 | 0.67 | |
+| **it** | 0.68 | 0.08 | 0.24 |
+
+Each row adds up to 1. A real model builds this grid for every token in the prompt.
+
+### The causal mask: only look back
+
+Why are the top-right cells empty? Because chat models, GPT-style models, use a **causal mask**: a token may only look at itself and the tokens **before** it, never after.
+
+It has to be that way. The model's job is to predict the next token, so it must not peek at the answer. When the model writes text, the later tokens don't exist yet anyway. In training, the mask lets every position learn to predict its own next token at the same time, without cheating.
+
+### Multi-head attention
+
+One attention calculation can only follow one kind of relationship at a time. So each layer runs several in parallel, called **heads**, each with its own query, key and value matrices. Each head learns to follow something different. One might link pronouns to nouns. Another might look at the word just before. Another might match an opening bracket in code to its closing one. Their results are joined and mixed back into one vector per token. A large model has dozens of heads in every layer.
+
+### Where position comes in
+
+There's a catch. Look at the four steps again: nothing in them knows **where** a token is. On its own, attention would treat "dog bites man" and "man bites dog" as the same bag of words.
+
+So the model adds **position information**. The original transformer added a "position vector" to each token's embedding. Most modern LLMs use a method called **RoPE** (rotary position embeddings). It rotates each query and key by an angle that depends on the token's position, so the attention score between two tokens depends on **how far apart** they are.
+
+## The transformer block: attention, then feed-forward
+
+Attention is one half of the basic building block, the **transformer block**. The other half is a **feed-forward network**: a small neural network that each token's vector goes through **on its own**.
+
+```mermaid
+flowchart LR
+  In["Token vectors in"]:::client --> Attn["Self-attention<br/>tokens share information"]:::service --> FF["Feed-forward<br/>each token on its own"]:::service --> Out["Token vectors out"]:::client
+```
+
+The two halves have different jobs:
+
+- **Attention** moves information **between** tokens: "it" picks up "animal".
+- **Feed-forward** works on each token **by itself**, transforming what it gathered. Researchers think much of a model's stored knowledge, the "Paris is the capital of France" kind, lives in these layers.
+
+Two small details make deep stacks of blocks work. Each half **adds** its result to the token's vector instead of replacing it, called a **residual connection**, so information from earlier layers isn't lost. And the numbers are re-scaled to a steady size between steps, called **normalization**, which keeps training stable.
+
+## Layers stacked on layers
+
+One block isn't enough. A transformer stacks **dozens** of identical blocks, each with its own learned weights. The output of one is the input to the next:
+
+```mermaid
+flowchart TB
+  Text["Text: 'The sky is'"]:::client --> Tok["Tokens → embeddings<br/>+ position information"]:::service
+  Tok --> L1["Block 1: attention + feed-forward"]:::service
+  L1 --> L2["Block 2: attention + feed-forward"]:::service
+  L2 --> LN["... dozens more blocks ..."]:::service
+  LN --> Last["The last token's vector"]:::service
+  Last --> Probs["A probability for every possible next token<br/>blue 66%, clear 24%, ..."]:::external
+```
+
+Each block refines every token's vector a little more. Roughly speaking, early blocks handle local patterns, like grammar and which words go together, and later blocks build more abstract meaning, like who did what to whom. By the top of the stack, each token's vector holds its **meaning in context**.
+
+Finally, the vector of the **last** token is turned into a score for every token in the vocabulary, and softmax turns the scores into probabilities. That's the "predict the next token" step from the first lesson, and the [Temperature and Sampling](./sampling-and-temperature.mdx) lesson shows how one token is picked.
+
+## Why the cost grows with the square of the length
+
+Self-attention compares every token with every other token. With **n** tokens, that's an n × n grid of scores, for every head in every layer:
+
+| Tokens in the prompt | Scores in one grid |
+| --- | --- |
+| 1,000 | 1 million |
+| 10,000 | 100 million |
+| 100,000 | 10 billion |
+
+Double the length and the grid gets **four times** bigger. The causal mask fills only about half of it, but it still grows with the square. That's a big reason long prompts are slower and cost more, and why the [context window](./context-window.mdx) has a limit at all.
+
+It also explains a trick every LLM uses when writing. When the model adds a new token, the earlier tokens' keys and values haven't changed. So the model **saves** them, in what's called the **KV cache**, and each new token only computes its own query and compares it with the saved keys. Reading your prompt fills the cache in one big parallel step. Writing the answer then adds one token at a time. Providers go one step further: if many requests start with the same text, they can reuse the saved work for that start. That's [prompt caching](../llm-apis/prompt-caching.mdx).
+
+## Why transformers train fast on GPUs
+
+Attention is almost all **matrix multiplication**: big grids of numbers multiplied together. That's exactly what GPUs are built for: thousands of multiplications at the same time.
+
+Even better, a transformer handles **all the tokens of a text at once**. Older designs had to read word 1 before word 2. Thanks to the causal mask, a transformer can train on every position of a passage in **one pass**: a 1,000-token passage gives 1,000 "predict the next token" examples at the same time. That parallelism is what made it practical to train on trillions of tokens, and it's the main reason transformers took over.
+
+There's a flip side when the model **writes**. Reading your prompt is fast, because all its tokens are processed together. Writing the answer is slower, because each new token depends on the one before. That's why a long prompt costs less time than a long answer.
+
+## Encoder, decoder, and both
+
+The original transformer had two halves, and today's models use one or both:
+
+| Type | Attention looks | Good at | Examples of use |
+| --- | --- | --- | --- |
+| **Decoder-only** (GPT-style) | Back only (causal mask) | Writing text, one token at a time | Almost every chat LLM |
+| **Encoder-only** (BERT-style) | Both ways, at the whole text | Understanding a text all at once | Classification, many embedding models for search |
+| **Encoder-decoder** | The encoder reads the input, the decoder writes the output | Turning one text into another | Translation, some summarization models |
+
+When people say "LLM" today, they almost always mean a **decoder-only** transformer.
+
+## In the interview
+
+"How do transformers work?" and "What is attention?" are classic questions, and the attention cost trap comes up often. The crisp answers are in LLM Fundamentals: [How do transformers work?](../../ai-interviews/questions/llm-fundamentals.mdx#how-do-transformers-work) and [What is attention, and what is self-attention?](../../ai-interviews/questions/llm-fundamentals.mdx#what-is-attention-and-what-is-self-attention).
+
+<Callout title="Remember this" type="success">
+  - **Attention** lets each token decide which other tokens matter to it, and take a **weighted mix** of them.
+  - Each token has a **query** (what am I looking for?), a **key** (what do I contain?) and a **value** (what I pass on). Score = query · key, scale, **softmax**, then a weighted sum of values.
+  - **Self-attention**: the tokens of one text attend to each other. GPT-style models use a **causal mask**: look back only.
+  - **Multi-head** attention follows several kinds of relationships at once. **Position information**, today usually RoPE, tells attention the order of the words.
+  - A **transformer block** = self-attention (between tokens) + feed-forward (each token alone). LLMs stack **dozens** of blocks, then turn the last token's vector into next-token probabilities.
+  - Attention cost grows with the **square** of the length. The **KV cache** saves the earlier tokens' work while writing, and **prompt caching** reuses it across requests.
+  - Transformers train fast because every token is processed **in parallel** with GPU-friendly matrix maths. Writing is still **one token at a time**.
+</Callout>

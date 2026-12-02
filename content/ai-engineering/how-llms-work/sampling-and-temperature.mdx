@@ -2,10 +2,366 @@
 title: "Temperature and Sampling"
 description: "Why the same prompt can give different answers, and how to control it."
 icon: Thermometer
-planned: true
 ---
 
-- From scores to probabilities
-- Temperature: careful vs creative
-- Top-p and top-k
-- Which settings to use when
+Ask a model the same question twice, and you can get two different answers. That's not a bug. At every step, the model produces a probability for every possible next token, and then one token is **picked**. How that pick happens is called **sampling**, and a few settings, mainly **temperature**, let you control it. Get them right, and your extraction code gets the same JSON every time while your brainstorming tool stays creative.
+
+## From scores to probabilities
+
+When the model has read your text, its last step gives every token in its vocabulary a **score**. The vocabulary has tens of thousands to a few hundred thousand tokens, so that's a lot of scores. These raw scores are called **logits**. A higher score means "more likely to come next", but logits aren't probabilities yet: they can be negative, and they don't add up to 1.
+
+A function called **softmax** turns them into probabilities:
+
+1. Raise *e* (about 2.718) to the power of each score. Every result is now positive, and bigger scores grow much bigger.
+2. Divide each result by the total, so they add up to 1.
+
+Say the text so far is "The sky is", and the model gives three candidate words these scores:
+
+| Word | Score (logit) | e^score | Probability |
+| --- | --- | --- | --- |
+| blue | 2.0 | 7.39 | 7.39 ÷ 11.21 = **66%** |
+| clear | 1.0 | 2.72 | 2.72 ÷ 11.21 = **24%** |
+| green | 0.1 | 1.11 | 1.11 ÷ 11.21 = **10%** |
+
+A real model does this for every token in its vocabulary at once, and most of them get a tiny probability.
+
+## Greedy vs sampling
+
+Now one token must be chosen. There are two basic ways:
+
+- **Greedy decoding:** always take the most likely token. Here, always "blue". It's predictable, but often dull, and it can get stuck repeating itself, like the tiny model in [What Is an LLM?](./what-is-an-llm.mdx#build-a-tiny-language-model).
+- **Sampling:** pick at random, weighted by the probabilities. Picture a spinning wheel where "blue" has 66% of the rim, "clear" 24% and "green" 10%. Spin it, and see where it stops. "Blue" wins most often, but not always.
+
+Sampling is why the same prompt gives different answers. Chat apps sample by default, because it makes the text more natural and varied.
+
+## Temperature: careful vs creative
+
+**Temperature** changes the shape of the probabilities before the pick. It's one number, usually between 0 and 2, and the model **divides every score by it** before softmax:
+
+- **Temperature below 1** makes the gaps between scores bigger, so the top token gets even more likely. Answers become **focused and repeatable**.
+- **Temperature 1** leaves the probabilities as the model made them.
+- **Temperature above 1** makes the gaps smaller, so unlikely tokens get picked more often. Answers become **varied and creative**, and also more likely to wander off.
+
+```js tab="JavaScript" tab-group="lang"
+// Scores (logits) for the next word after "The sky is".
+const words = ["blue", "clear", "green"];
+const scores = [2.0, 1.0, 0.1];
+
+// Softmax: make every score positive with exp(), then divide by the total so they add up to 1.
+// Temperature divides the scores first.
+function softmax(scores, temperature = 1) {
+    const exps = scores.map((score) => Math.exp(score / temperature));
+    const total = exps.reduce((sum, x) => sum + x, 0);
+    return exps.map((x) => x / total);
+}
+
+for (const temperature of [0.2, 0.5, 1.0, 2.0]) {
+    const probabilities = softmax(scores, temperature);
+    const shown = words.map((word, i) => `${word} ${(probabilities[i] * 100).toFixed(0)}%`);
+    console.log(`T=${temperature.toFixed(1)}: ${shown.join(", ")}`);
+}
+// T=0.2: blue 99%, clear 1%, green 0%
+// T=0.5: blue 86%, clear 12%, green 2%
+// T=1.0: blue 66%, clear 24%, green 10%
+// T=2.0: blue 50%, clear 30%, green 19%
+```
+
+```python tab="Python" tab-group="lang"
+import math
+
+# Scores (logits) for the next word after "The sky is".
+words = ["blue", "clear", "green"]
+scores = [2.0, 1.0, 0.1]
+
+
+# Softmax: make every score positive with exp(), then divide by the total so they add up to 1.
+# Temperature divides the scores first.
+def softmax(scores, temperature=1.0):
+    exps = [math.exp(score / temperature) for score in scores]
+    total = sum(exps)
+    return [x / total for x in exps]
+
+
+for temperature in [0.2, 0.5, 1.0, 2.0]:
+    probabilities = softmax(scores, temperature)
+    shown = [f"{word} {p * 100:.0f}%" for word, p in zip(words, probabilities)]
+    print(f"T={temperature:.1f}: {', '.join(shown)}")
+# T=0.2: blue 99%, clear 1%, green 0%
+# T=0.5: blue 86%, clear 12%, green 2%
+# T=1.0: blue 66%, clear 24%, green 10%
+# T=2.0: blue 50%, clear 30%, green 19%
+```
+
+Why does dividing do this? At temperature 0.2, the scores 2.0, 1.0 and 0.1 become 10, 5 and 0.5. Now "blue" is 5 points ahead instead of 1, and after `exp()` that gap is huge. At temperature 2, they become 1.0, 0.5 and 0.05: the gaps shrink, so the probabilities even out.
+
+**Temperature 0** would mean dividing by zero, so APIs treat it as a special case: plain greedy decoding, always the top token.
+
+### Watching it pick
+
+Here the wheel is spun 20 times at three temperatures. The random numbers come from a tiny generator with a fixed **seed**, a starting number, so every run prints the same result:
+
+```js tab="JavaScript" tab-group="lang"
+// A tiny random number generator with a seed, so every run prints the same thing.
+function makeRandom(seed) {
+    let state = seed;
+    return function () {
+        state = (state * 1664525 + 1013904223) % 4294967296;
+        return state / 4294967296; // a number from 0 up to (not including) 1
+    };
+}
+
+function softmax(scores, temperature) {
+    const exps = scores.map((score) => Math.exp(score / temperature));
+    const total = exps.reduce((sum, x) => sum + x, 0);
+    return exps.map((x) => x / total);
+}
+
+// Spin the wheel: each word gets a slice as big as its probability.
+function sample(probabilities, random) {
+    const r = random();
+    let cumulative = 0;
+    for (let i = 0; i < probabilities.length; i++) {
+        cumulative += probabilities[i];
+        if (r < cumulative) return i;
+    }
+    return probabilities.length - 1;
+}
+
+const words = ["blue", "clear", "green"];
+const scores = [2.0, 1.0, 0.1];
+
+// Greedy: always the top word.
+console.log("greedy:", words[scores.indexOf(Math.max(...scores))]);
+
+// Sampling: pick 20 times at each temperature, and count the picks.
+for (const temperature of [0.2, 1.0, 2.0]) {
+    const random = makeRandom(42);
+    const probabilities = softmax(scores, temperature);
+    const counts = { blue: 0, clear: 0, green: 0 };
+    for (let i = 0; i < 20; i++) {
+        counts[words[sample(probabilities, random)]] += 1;
+    }
+    console.log(`T=${temperature.toFixed(1)}:`, counts);
+}
+// greedy: blue
+// T=0.2: { blue: 19, clear: 1, green: 0 }
+// T=1.0: { blue: 13, clear: 4, green: 3 }
+// T=2.0: { blue: 10, clear: 3, green: 7 }
+```
+
+```python tab="Python" tab-group="lang"
+import math
+
+
+# A tiny random number generator with a seed, so every run prints the same thing.
+def make_random(seed):
+    state = seed
+
+    def random():
+        nonlocal state
+        state = (state * 1664525 + 1013904223) % 4294967296
+        return state / 4294967296  # a number from 0 up to (not including) 1
+
+    return random
+
+
+def softmax(scores, temperature):
+    exps = [math.exp(score / temperature) for score in scores]
+    total = sum(exps)
+    return [x / total for x in exps]
+
+
+# Spin the wheel: each word gets a slice as big as its probability.
+def sample(probabilities, random):
+    r = random()
+    cumulative = 0
+    for i, p in enumerate(probabilities):
+        cumulative += p
+        if r < cumulative:
+            return i
+    return len(probabilities) - 1
+
+
+words = ["blue", "clear", "green"]
+scores = [2.0, 1.0, 0.1]
+
+# Greedy: always the top word.
+print("greedy:", words[scores.index(max(scores))])
+
+# Sampling: pick 20 times at each temperature, and count the picks.
+for temperature in [0.2, 1.0, 2.0]:
+    random = make_random(42)
+    probabilities = softmax(scores, temperature)
+    counts = {"blue": 0, "clear": 0, "green": 0}
+    for _ in range(20):
+        counts[words[sample(probabilities, random)]] += 1
+    print(f"T={temperature:.1f}:", counts)
+# greedy: blue
+# T=0.2: {'blue': 19, 'clear': 1, 'green': 0}
+# T=1.0: {'blue': 13, 'clear': 4, 'green': 3}
+# T=2.0: {'blue': 10, 'clear': 3, 'green': 7}
+```
+
+At 0.2, almost every pick is "blue". At 2.0, "green" is picked 7 times out of 20. In a real answer of hundreds of tokens, those occasional surprising picks add up: one unusual word sends the rest of the sentence somewhere new.
+
+## Top-k and top-p
+
+Temperature alone has a weakness. A real model gives a tiny probability to tens of thousands of tokens. Each one is unlikely on its own, but together that **long tail** can add up to a few percent. Over a long answer, the model will eventually pick something absurd, and once it's in the text, every later token builds on it.
+
+Two settings cut off the tail before the pick:
+
+- **Top-k:** keep only the **k** most likely tokens, say the top 40, and pick among them.
+- **Top-p**, also called **nucleus sampling:** keep the smallest group of top tokens whose probabilities **add up to p**, say 0.9, and pick among them.
+
+After cutting, the kept probabilities are scaled up again so they add up to 1.
+
+```js tab="JavaScript" tab-group="lang"
+// Probabilities for the next word after "I'd like a cup of", most likely first.
+const options = [
+    ["tea", 0.50],
+    ["coffee", 0.30],
+    ["water", 0.10],
+    ["hot", 0.05],
+    ["soup", 0.03],
+    ["glue", 0.02],
+];
+
+// Top-k: keep the k most likely words.
+function topK(options, k) {
+    return options.slice(0, k);
+}
+
+// Top-p: keep the most likely words until their probabilities add up to p.
+function topP(options, p) {
+    const kept = [];
+    let cumulative = 0;
+    for (const option of options) {
+        kept.push(option);
+        cumulative += option[1];
+        if (cumulative >= p) break;
+    }
+    return kept;
+}
+
+// Rescale the kept words so their probabilities add up to 1 again.
+function show(kept) {
+    const total = kept.reduce((sum, [, p]) => sum + p, 0);
+    return kept.map(([word, p]) => `${word} ${((p / total) * 100).toFixed(1)}%`).join(", ");
+}
+
+console.log("top-k = 2:  ", show(topK(options, 2)));
+console.log("top-p = 0.9:", show(topP(options, 0.9)));
+console.log("top-p = 0.5:", show(topP(options, 0.5)));
+// top-k = 2:   tea 62.5%, coffee 37.5%
+// top-p = 0.9: tea 55.6%, coffee 33.3%, water 11.1%
+// top-p = 0.5: tea 100.0%
+```
+
+```python tab="Python" tab-group="lang"
+# Probabilities for the next word after "I'd like a cup of", most likely first.
+options = [
+    ("tea", 0.50),
+    ("coffee", 0.30),
+    ("water", 0.10),
+    ("hot", 0.05),
+    ("soup", 0.03),
+    ("glue", 0.02),
+]
+
+
+# Top-k: keep the k most likely words.
+def top_k(options, k):
+    return options[:k]
+
+
+# Top-p: keep the most likely words until their probabilities add up to p.
+def top_p(options, p):
+    kept = []
+    cumulative = 0
+    for option in options:
+        kept.append(option)
+        cumulative += option[1]
+        if cumulative >= p:
+            break
+    return kept
+
+
+# Rescale the kept words so their probabilities add up to 1 again.
+def show(kept):
+    total = sum(p for _, p in kept)
+    return ", ".join(f"{word} {p / total * 100:.1f}%" for word, p in kept)
+
+
+print("top-k = 2:  ", show(top_k(options, 2)))
+print("top-p = 0.9:", show(top_p(options, 0.9)))
+print("top-p = 0.5:", show(top_p(options, 0.5)))
+# top-k = 2:   tea 62.5%, coffee 37.5%
+# top-p = 0.9: tea 55.6%, coffee 33.3%, water 11.1%
+# top-p = 0.5: tea 100.0%
+```
+
+Both remove "glue". The difference is how they adapt:
+
+| | Top-k | Top-p |
+| --- | --- | --- |
+| Keeps | A fixed **number** of tokens | Enough tokens to cover a fixed **share** of the probability |
+| When the model is sure (one token at 95%) | Still keeps k tokens, including poor ones | Keeps just one or two |
+| When many tokens are fine (a creative story) | May cut good options if k is small | Keeps more |
+| Common values | 40 to 100 | 0.9 to 0.95 |
+
+Because top-p adapts to how sure the model is, it's the more common of the two: the major APIs offer top-p, while some don't offer top-k at all.
+
+The usual order is: apply temperature, cut the tail with top-k or top-p, then spin the wheel. Most providers advise changing **temperature or top-p, not both**, because they push in similar directions and their combined effect is hard to predict.
+
+## Other settings that shape the output
+
+A few more settings live next to temperature in every API:
+
+| Setting | What it does | Watch out for |
+| --- | --- | --- |
+| **Max tokens** (max output tokens) | A hard limit on how long the answer can be | If it's hit, the answer stops mid-sentence. Check the **stop reason** in the response: it says whether the model finished or ran out of room |
+| **Stop sequences** | Text that ends the answer when the model writes it, like `</answer>` or a blank line | The stop text itself is usually not included in the answer |
+| **Frequency and presence penalties** | Lower the scores of tokens that already appeared, to reduce repetition. Frequency grows with each repeat; presence applies once | Not every API has them. Too high, and the model avoids words it needs, like a product name |
+| **Seed** | Some APIs accept a seed to make sampling repeatable | Best effort only. See the next section |
+
+## Why the output can still vary at temperature 0
+
+Temperature 0 means greedy decoding, so in theory the same prompt gives exactly the same answer every time. In practice, hosted APIs don't promise that, and you will see small differences.
+
+The main reason is how the servers work. To be efficient, a provider runs your request in a **batch** with other people's requests, and the batch changes from moment to moment. Depending on the batch, the GPU adds up numbers in a slightly different order, and floating-point maths gives slightly different results in a different order. Usually that changes nothing. But when two tokens are almost tied, a tiny difference can flip which one is on top. After that one different token, the rest of the answer goes its own way.
+
+It can be fixed, at a cost in speed, by using calculations that give the same result whatever the batch, but hosted APIs generally don't. So the practical rule is: **don't build anything that needs byte-identical output**. Test for properties instead: is it valid JSON, is the key fact there, is the category right. See [Why Evals Matter](../evals/why-evals.mdx).
+
+## Reasoning models and sampling settings
+
+[Reasoning models](./reasoning-models.mdx) often don't let you set these knobs. Many reject `temperature` and `top_p` with an error, or accept only the default value. The model's thinking was trained with particular sampling settings, so the provider keeps them fixed. Instead, you control **how much the model thinks**, through a setting usually called **reasoning effort** or a thinking budget.
+
+This changes from model to model and even between settings of the same model, so check the provider's docs for the exact model you call. Some libraries quietly drop the unsupported settings for you, which can hide that your temperature isn't doing anything.
+
+## Which settings to use when
+
+| Task | Temperature | Why |
+| --- | --- | --- |
+| Extraction, classification, JSON output | 0 to 0.2 | You want the single most likely answer, the same every time |
+| Code fixes, SQL, maths with a normal model | 0 to 0.3 | One right answer; creativity only adds bugs |
+| Answers from documents (RAG) | 0 to 0.3 | Stick closely to the sources |
+| A general chat assistant | The provider's default, often around 0.7 to 1 | Natural, varied wording |
+| Brainstorming, names, creative writing | 0.8 to 1.2 | Variety is the point |
+| Several drafts to compare or vote on | 0.7 to 1 | The drafts must differ, or comparing them is useless |
+| Reasoning models | Leave the default | Use the reasoning effort setting instead |
+
+Start from the provider's default, change **one setting at a time**, and check the effect on your eval set, not on two or three tries by hand.
+
+## In the interview
+
+"What does temperature do?" is one of the most common LLM questions. The usual follow-ups are top-p, and whether temperature 0 makes answers identical. The crisp answers are in [LLM Fundamentals: What is temperature?](../../ai-interviews/questions/llm-fundamentals.mdx#what-is-temperature).
+
+<Callout title="Remember this" type="success">
+  - The model gives every token a **score** (a logit). **Softmax** turns scores into probabilities. Then **one token is picked**.
+  - **Greedy** always takes the top token. **Sampling** picks at random, weighted by the probabilities. Sampling is why answers vary.
+  - **Temperature** divides the scores first: low = focused and repeatable, high = varied and riskier. **0** means greedy.
+  - **Top-k** keeps a fixed number of top tokens. **Top-p** keeps enough to cover a share of the probability, so it adapts. Tune temperature **or** top-p, not both.
+  - **Max tokens** can cut an answer off: check the stop reason. **Stop sequences** end it early. **Penalties** reduce repetition.
+  - Temperature 0 is **not guaranteed** to be identical on hosted APIs, because of batching. Test properties, not exact text.
+  - Many **reasoning models** fix the sampling settings. Use reasoning effort instead.
+</Callout>

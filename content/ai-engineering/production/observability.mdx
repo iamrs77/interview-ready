@@ -2,9 +2,600 @@
 title: "Logging, Tracing and Monitoring"
 description: "Seeing what your AI app actually did."
 icon: Activity
-planned: true
 ---
 
-- What to log
-- Traces for chains and agents
-- What to watch in production
+When normal code breaks, it usually says so: an exception, a stack trace, a 500 error. An AI app usually fails quietly. The request returns "200 OK" with a fluent, confident, **wrong** answer, and nothing in your error logs changes. To find out why, you need to see what the model saw: which prompt version, which retrieved chunks, which tool results, and in what order. This lesson covers the three tools for that: **logs** (a record of each model call), **traces** (the story of one request through every step), and **monitoring** (dashboards and alerts over all requests). It builds on the trace idea from [The Agent Loop](../agents/agent-loop.mdx#logging-each-step-as-a-trace). The general version of logs, metrics and traces for any system is in [Observability](../../system-design/production/observability.mdx).
+
+## Why AI apps need more than normal logs
+
+| | A normal web app | An LLM app |
+| --- | --- | --- |
+| **A failure looks like** | An error and a 500 status | A polite, wrong answer with a 200 status |
+| **The same input gives** | The same output | Different outputs from run to run |
+| **Cost per request** | About the same every time | Can vary 100 times, with prompt size, answer length and agent steps |
+| **What decides the behavior** | The code in git | The code, **plus** the prompt version, the model version, the retrieved documents and the tool results |
+| **To debug, you need** | The stack trace | The exact input the model got, and every step it took |
+
+So an AI app needs three extra things: **log what went into the model**, not just what came out; **trace** requests that take several steps; and **monitor quality and cost**, not just errors.
+
+## What to log for every model call
+
+Write one structured record (JSON) per model call. If every call goes through an [LLM gateway](./llm-app-architecture.mdx#the-llm-gateway), that's the one place to write it. These are the fields that pay off:
+
+| Group | Fields | What they're for |
+| --- | --- | --- |
+| **Identity** | Request or trace ID, user or customer ID (an internal ID), feature | Finding one request; grouping cost and errors |
+| **Version** | Prompt version, the model you asked for, the model that answered (`response.model`), settings like temperature, reasoning effort and `max_output_tokens` | Tying a change in behavior to a change you made |
+| **Usage** | Input, cached, output and reasoning tokens; the cost | Cost per feature, the cache hit rate |
+| **Timing** | Total latency; time to first token when streaming | Speed dashboards, by percentile |
+| **Outcome** | Status and stop reason (`completed`, or `incomplete` and why), errors, how many retries | Cut-off answers, error rates |
+| **Context** | Retrieved chunk IDs and scores; each tool call's name, arguments, result size, duration and error | Debugging wrong answers |
+| **Safety** | Which guardrails ran, and whether they blocked anything | How often guardrails trigger |
+| **Text** | The input and the output, with personal data removed | Reading what happened; building eval cases |
+| **Feedback** | Thumbs up or down, linked later through the request ID | The users' view of quality |
+
+Here is a wrapper that makes a model call and writes one such record. It measures the time, reads the usage, works out the cost, and removes obvious personal data from the text before logging it:
+
+```js tab="JavaScript" tab-group="lang" noRun
+import OpenAI from "openai";
+
+const client = new OpenAI();
+const PRICE = { input: 2.0, cachedInput: 0.2, output: 8.0 }; // made-up dollars per million tokens
+
+// Hide obvious personal data before any text goes into the logs.
+function redact(text) {
+    return text
+        .replace(/[\w.+-]+@[\w-]+(?:\.[\w-]+)+/g, "[email]")
+        .replace(/\d[\d -]{7,}\d/g, "[number]");
+}
+
+async function loggedCall({ feature, promptVersion, userId, instructions, input, maxOutputTokens }) {
+    const record = {
+        request_id: crypto.randomUUID(), // also returned to the browser, so feedback can be linked later
+        feature,
+        prompt_version: promptVersion,
+        user_id: userId, // an internal ID, never a name or an email
+        model: process.env.OPENAI_MODEL,
+        max_output_tokens: maxOutputTokens,
+    };
+    const start = performance.now();
+    try {
+        const response = await client.responses.create({
+            model: process.env.OPENAI_MODEL,
+            instructions,
+            input,
+            max_output_tokens: maxOutputTokens,
+        });
+        const usage = response.usage;
+        const cached = usage.input_tokens_details.cached_tokens;
+        const dollars =
+            ((usage.input_tokens - cached) * PRICE.input + cached * PRICE.cachedInput + usage.output_tokens * PRICE.output) / 1e6;
+        Object.assign(record, {
+            response_model: response.model, // the exact version that answered
+            status: response.status, // "completed", or "incomplete" if it was cut off
+            incomplete_reason: response.incomplete_details?.reason ?? null,
+            input_tokens: usage.input_tokens,
+            cached_tokens: cached,
+            output_tokens: usage.output_tokens,
+            reasoning_tokens: usage.output_tokens_details.reasoning_tokens,
+            cost_usd: Number(dollars.toFixed(6)),
+            input_preview: redact(input).slice(0, 200),
+            output_preview: redact(response.output_text).slice(0, 200),
+        });
+        return { requestId: record.request_id, text: response.output_text };
+    } catch (error) {
+        record.error = `${error.name}: ${error.message}`;
+        throw error;
+    } finally {
+        record.latency_ms = Math.round(performance.now() - start);
+        console.log(JSON.stringify(record, null, 2)); // in production: one line, sent to your log pipeline
+    }
+}
+
+await loggedCall({
+    feature: "support-chat",
+    promptVersion: "support-v7",
+    userId: "user_8231",
+    instructions: "You are a support assistant. Answer in at most three sentences.",
+    input: "Hi, I'm jane@example.com. Card 4111 1111 1111 1111 was charged twice for order A-1042.",
+    maxOutputTokens: 300,
+});
+// Example output (yours will differ), with some fields left out:
+// {
+//   "request_id": "5f0c2a9e-3b7d-4c1e-9a52-8d1f6e0b4c27",
+//   "feature": "support-chat",
+//   "prompt_version": "support-v7",
+//   "response_model": "your-model-2026-08-01",
+//   "status": "completed",
+//   "input_tokens": 1850,
+//   "cached_tokens": 1536,
+//   "output_tokens": 120,
+//   "cost_usd": 0.001895,
+//   "input_preview": "Hi, I'm [email]. Card [number] was charged twice for order A-1042.",
+//   "latency_ms": 1240
+// }
+```
+
+```python tab="Python" tab-group="lang"
+import json
+import os
+import re
+import time
+import uuid
+
+from openai import OpenAI
+
+client = OpenAI()
+PRICE = {"input": 2.0, "cached_input": 0.2, "output": 8.0}  # made-up dollars per million tokens
+
+
+# Hide obvious personal data before any text goes into the logs.
+def redact(text):
+    text = re.sub(r"[\w.+-]+@[\w-]+(?:\.[\w-]+)+", "[email]", text)
+    return re.sub(r"\d[\d -]{7,}\d", "[number]", text)
+
+
+def logged_call(feature, prompt_version, user_id, instructions, input, max_output_tokens):
+    record = {
+        "request_id": str(uuid.uuid4()),  # also returned to the browser, so feedback can be linked later
+        "feature": feature,
+        "prompt_version": prompt_version,
+        "user_id": user_id,  # an internal ID, never a name or an email
+        "model": os.environ["OPENAI_MODEL"],
+        "max_output_tokens": max_output_tokens,
+    }
+    start = time.perf_counter()
+    try:
+        response = client.responses.create(
+            model=os.environ["OPENAI_MODEL"],
+            instructions=instructions,
+            input=input,
+            max_output_tokens=max_output_tokens,
+        )
+        usage = response.usage
+        cached = usage.input_tokens_details.cached_tokens
+        dollars = (
+            (usage.input_tokens - cached) * PRICE["input"] + cached * PRICE["cached_input"]
+            + usage.output_tokens * PRICE["output"]
+        ) / 1e6
+        record.update({
+            "response_model": response.model,  # the exact version that answered
+            "status": response.status,  # "completed", or "incomplete" if it was cut off
+            "incomplete_reason": response.incomplete_details.reason if response.incomplete_details else None,
+            "input_tokens": usage.input_tokens,
+            "cached_tokens": cached,
+            "output_tokens": usage.output_tokens,
+            "reasoning_tokens": usage.output_tokens_details.reasoning_tokens,
+            "cost_usd": round(dollars, 6),
+            "input_preview": redact(input)[:200],
+            "output_preview": redact(response.output_text)[:200],
+        })
+        return record["request_id"], response.output_text
+    except Exception as error:
+        record["error"] = f"{type(error).__name__}: {error}"
+        raise
+    finally:
+        record["latency_ms"] = round((time.perf_counter() - start) * 1000)
+        print(json.dumps(record, indent=2))  # in production: one line, sent to your log pipeline
+
+
+logged_call(
+    feature="support-chat",
+    prompt_version="support-v7",
+    user_id="user_8231",
+    instructions="You are a support assistant. Answer in at most three sentences.",
+    input="Hi, I'm jane@example.com. Card 4111 1111 1111 1111 was charged twice for order A-1042.",
+    max_output_tokens=300,
+)
+# Example output (yours will differ), with some fields left out:
+# {
+#   "request_id": "5f0c2a9e-3b7d-4c1e-9a52-8d1f6e0b4c27",
+#   "feature": "support-chat",
+#   "prompt_version": "support-v7",
+#   "response_model": "your-model-2026-08-01",
+#   "status": "completed",
+#   "input_tokens": 1850,
+#   "cached_tokens": 1536,
+#   "output_tokens": 120,
+#   "cost_usd": 0.001895,
+#   "input_preview": "Hi, I'm [email]. Card [number] was charged twice for order A-1042.",
+#   "latency_ms": 1240
+# }
+```
+
+Details worth copying:
+
+- **The `finally` block logs every call**, including the ones that fail. Failed calls are the ones you most need to see.
+- **The request ID goes back to the browser.** When the user clicks thumbs down, the browser sends that ID with the rating, and the feedback joins the log record.
+- **`response.model` can differ from the name you asked for.** A short model name often points to a dated version, and providers move it to newer versions. Logging the exact version explains "it got worse on Tuesday".
+- With [streaming](../llm-apis/streaming.mdx), also log the **time to first token**. [Tokens, Cost and Latency](../llm-apis/tokens-cost-latency.mdx#measuring-it-for-real) shows how to measure it.
+- If you call several providers, convert their usage fields into one shape before logging. Their names differ, as the [provider table](../llm-apis/tokens-cost-latency.mdx#other-providers) shows.
+
+### Personal data in logs
+
+Prompts and answers hold whatever users type: emails, card numbers, health details. Logs are read by many people and kept for a long time, so treat them with care:
+
+- **Log IDs, not names or emails.**
+- **Remove personal data before storing text.** The two patterns above only catch the obvious cases. Real apps use a proper detector. See [Guardrails](./guardrails.mdx).
+- **Keep full text for a short time**, like 30 days, with limited access. Numbers like tokens and latency can be kept much longer.
+- **Delete a user's logs when they ask**, and keep each customer's logs apart in a multi-tenant app.
+- **Never log secrets:** API keys, auth headers, or tool credentials.
+
+Some teams log full text only for a sample of requests, or only for conversations that got feedback.
+
+## Traces: following one request through every step
+
+One user question can cause many steps: a guardrail check, an embedding call, a vector search, a model call, three tool calls, a second model call. Separate log lines for each step are hard to put back together. A **trace** ties them into one story:
+
+- A **trace** is one request, from start to finish. It has a **trace ID**.
+- A **span** is one timed step inside it: a model call, a search, a tool call. Each span has a start, a duration, a **parent span**, and **attributes**: facts like the token counts or the tool's name.
+- Because each span knows its parent, the spans form a **tree**. You can see at a glance which step took the time, which one failed, and what each one was given.
+
+The trace ID is passed along to every service, queue and worker the request touches, so their spans join the same tree.
+
+Here is a tiny tracer. It records nested spans and prints the tree of one agent run. A fake clock makes the timings the same on every run:
+
+```js tab="JavaScript" tab-group="lang"
+// A fake clock, so the durations are the same on every run. Real code reads performance.now().
+let now = 0;
+const work = (ms) => (now += ms);
+
+// The tracer: each span knows its parent, so spans form a tree.
+const roots = [];
+const open = []; // the spans that are running right now, innermost last
+function span(name, fn) {
+    const s = { name, start: now, attrs: {}, children: [] };
+    const parent = open[open.length - 1];
+    (parent ? parent.children : roots).push(s);
+    open.push(s);
+    try {
+        return fn(s);
+    } finally {
+        open.pop();
+        s.ms = now - s.start;
+    }
+}
+
+// An agent run: "Where is my order A-1042?"
+span("agent run", () => {
+    span("step 1", () => {
+        span("model call", (s) => {
+            work(900);
+            s.attrs = { in: 1200, out: 40, asks: "get_order" };
+        });
+        span("tool get_order", () => work(120));
+    });
+    span("step 2", () => {
+        span("model call", (s) => {
+            work(850);
+            s.attrs = { in: 1350, out: 35, asks: "track_package" };
+        });
+        span("tool track_package", (s) => {
+            work(2400);
+            s.attrs = { error: "timeout" };
+        });
+        span("tool track_package", (s) => {
+            work(300);
+            s.attrs = { retry: 1 };
+        });
+    });
+    span("step 3", () => {
+        span("model call", (s) => {
+            work(740);
+            s.attrs = { in: 1520, out: 65, final: "yes" };
+        });
+    });
+});
+
+// Print the tree, with each span's duration and attributes.
+function print(s, prefix = "", isLast = true, isRoot = true) {
+    const branch = isRoot ? "" : isLast ? "└─ " : "├─ ";
+    const label = (prefix + branch + s.name).padEnd(30);
+    const attrs = Object.entries(s.attrs).map(([k, v]) => `${k}=${v}`).join(" ");
+    console.log(`${label} ${(s.ms / 1000).toFixed(2)} s  ${attrs}`.trimEnd());
+    const childPrefix = isRoot ? "" : prefix + (isLast ? "   " : "│  ");
+    s.children.forEach((c, i) => print(c, childPrefix, i === s.children.length - 1, false));
+}
+roots.forEach((s) => print(s));
+// agent run                      5.31 s
+// ├─ step 1                      1.02 s
+// │  ├─ model call               0.90 s  in=1200 out=40 asks=get_order
+// │  └─ tool get_order           0.12 s
+// ├─ step 2                      3.55 s
+// │  ├─ model call               0.85 s  in=1350 out=35 asks=track_package
+// │  ├─ tool track_package       2.40 s  error=timeout
+// │  └─ tool track_package       0.30 s  retry=1
+// └─ step 3                      0.74 s
+//    └─ model call               0.74 s  in=1520 out=65 final=yes
+```
+
+```python tab="Python" tab-group="lang"
+from contextlib import contextmanager
+
+# A fake clock, so the durations are the same on every run. Real code reads time.perf_counter().
+clock = {"now": 0}
+
+
+def work(ms):
+    clock["now"] += ms
+
+
+# The tracer: each span knows its parent, so spans form a tree.
+roots = []
+open_spans = []  # the spans that are running right now, innermost last
+
+
+@contextmanager
+def span(name):
+    s = {"name": name, "start": clock["now"], "attrs": {}, "children": []}
+    (open_spans[-1]["children"] if open_spans else roots).append(s)
+    open_spans.append(s)
+    try:
+        yield s
+    finally:
+        open_spans.pop()
+        s["ms"] = clock["now"] - s["start"]
+
+
+# An agent run: "Where is my order A-1042?"
+with span("agent run"):
+    with span("step 1"):
+        with span("model call") as s:
+            work(900)
+            s["attrs"] = {"in": 1200, "out": 40, "asks": "get_order"}
+        with span("tool get_order"):
+            work(120)
+    with span("step 2"):
+        with span("model call") as s:
+            work(850)
+            s["attrs"] = {"in": 1350, "out": 35, "asks": "track_package"}
+        with span("tool track_package") as s:
+            work(2400)
+            s["attrs"] = {"error": "timeout"}
+        with span("tool track_package") as s:
+            work(300)
+            s["attrs"] = {"retry": 1}
+    with span("step 3"):
+        with span("model call") as s:
+            work(740)
+            s["attrs"] = {"in": 1520, "out": 65, "final": "yes"}
+
+
+# Print the tree, with each span's duration and attributes.
+def show(s, prefix="", is_last=True, is_root=True):
+    branch = "" if is_root else ("└─ " if is_last else "├─ ")
+    label = f"{prefix + branch + s['name']:<30}"
+    attrs = " ".join(f"{k}={v}" for k, v in s["attrs"].items())
+    print(f"{label} {s['ms'] / 1000:.2f} s  {attrs}".rstrip())
+    child_prefix = "" if is_root else prefix + ("   " if is_last else "│  ")
+    for i, c in enumerate(s["children"]):
+        show(c, child_prefix, i == len(s["children"]) - 1, False)
+
+
+for s in roots:
+    show(s)
+# agent run                      5.31 s
+# ├─ step 1                      1.02 s
+# │  ├─ model call               0.90 s  in=1200 out=40 asks=get_order
+# │  └─ tool get_order           0.12 s
+# ├─ step 2                      3.55 s
+# │  ├─ model call               0.85 s  in=1350 out=35 asks=track_package
+# │  ├─ tool track_package       2.40 s  error=timeout
+# │  └─ tool track_package       0.30 s  retry=1
+# └─ step 3                      0.74 s
+#    └─ model call               0.74 s  in=1520 out=65 final=yes
+```
+
+One look at the tree answers questions that would take an hour of reading log lines:
+
+- **Where did the time go?** Almost half the 5.3 seconds was one tool call that timed out. The model wasn't the slow part. A shorter tool timeout would help more than a faster model.
+- **What failed?** `track_package` timed out once, and the retry worked. Without the trace, the user saw a slow answer and nobody knew why.
+- **Where do the tokens go?** The input grows on each step, 1,200 then 1,350 then 1,520, because each step sends the earlier results again. See [Keeping Costs Down](./cost.mdx#agents-multiply-everything).
+
+Real tracers work the same way, with real clocks, and with spans sent to a tracing tool instead of printed.
+
+### What to look for in agent traces
+
+| What the trace shows | What it usually means | Fix |
+| --- | --- | --- |
+| The same tool called with the same arguments, again and again | The agent is stuck in a loop | Detect repeated calls, and cap the steps. See [When to stop](../agents/agent-loop.mdx#when-to-stop) |
+| Input tokens jumping by thousands on each step | Tool results are too big | Return only the fields the model needs |
+| Many steps for a simple task | Unclear tool descriptions or instructions | Rewrite them, and evaluate the path. See [Evaluating RAG and Agents](../evals/rag-agent-evals.mdx#evaluating-agents) |
+| A tool error, then the model carries on as if it worked | The error message wasn't clear | Return short, clear errors the model can act on |
+| Correct tool results, but a wrong final answer | The model misread the results | Improve the prompt, or use a stronger model for that step |
+
+### Debugging a wrong answer with a trace
+
+A user asks about refunds for gift cards, gets a wrong answer, and clicks thumbs down. With traces, the fix takes minutes:
+
+1. **The feedback carries the request ID.** Open that trace.
+2. **Look at the retrieval span.** The top chunk came from the 2024 refund policy, which ranked above the 2026 one.
+3. **So the model wasn't the problem.** It faithfully repeated an old document. The fix belongs in retrieval: remove the old file from the index, or filter on "current" documents. See [A stale index](../rag/rag-failures.mdx#a-stale-index).
+4. **Add the question to the eval set**, so this bug stays fixed. See [Close the loop](../evals/evals-in-ci.mdx#close-the-loop-production-failures-become-eval-cases).
+
+Without the trace, the usual guess is "the model hallucinated", followed by an afternoon of prompt changes that can't fix it.
+
+## OpenTelemetry and the GenAI conventions
+
+**OpenTelemetry (OTel)** is the open standard for traces, metrics and logs. Your app uses its SDK to create spans, and you can send them to almost any tracing tool. Most backend teams already use it for normal services.
+
+OTel's **GenAI semantic conventions** add standard names for AI work. A model call becomes a span named after the operation and the model, with attributes every tool understands:
+
+```json
+{
+  "name": "chat your-model",
+  "kind": "CLIENT",
+  "attributes": {
+    "gen_ai.operation.name": "chat",
+    "gen_ai.provider.name": "openai",
+    "gen_ai.request.model": "your-model",
+    "gen_ai.response.model": "your-model-2026-08-01",
+    "gen_ai.usage.input_tokens": 1850,
+    "gen_ai.usage.output_tokens": 120
+  }
+}
+```
+
+There are also operation names for agent work, like `execute_tool` for a tool call and `invoke_agent` for an agent run. With these, the model calls, tool calls and agent steps sit in the **same trace** as the HTTP request, the database queries and the queue messages around them.
+
+Two things to know at the time of writing (December 2026):
+
+- **The conventions are not stable yet.** They're still marked "Development", attribute names have changed several times, and in 2026 they moved to their own repository, `open-telemetry/semantic-conventions-genai`. So don't type the attribute names by hand all over your code. Use an **instrumentation library** for your SDK or framework, which keeps up with the changes for you.
+- **Prompt and answer text is usually not recorded by default**, because of personal data. Turn it on only together with redaction and short retention.
+
+## Tools
+
+You can build all of this yourself, but most teams use a tool. They all show traces as trees, add up tokens and cost, and let you search for one request. Many also run evals on logged traces and manage prompts:
+
+| Tool | What it is | Good to know |
+| --- | --- | --- |
+| **Langfuse** | Open-source LLM tracing, prompt management and evals | Self-host it or use the cloud version. Accepts OpenTelemetry |
+| **LangSmith** | LangChain's hosted platform for tracing and evals | Works without LangChain too |
+| **Arize Phoenix** | Open tracing and evals tool, built on OpenTelemetry | Free to self-host |
+| **Your existing tools** (Datadog, Grafana, Honeycomb, ...) | General observability platforms | Any of them can store OTel traces, and some show GenAI spans in a special view. One place for AI and non-AI traces |
+
+Tools in this space change quickly, so prefer one that accepts **OpenTelemetry**. Then switching tools later means changing where the spans are sent, not rewriting your code.
+
+## What to watch in production
+
+Logs and traces explain **one** request. **Monitoring** watches **all** of them, through dashboards and alerts. An AI app needs the usual signals plus a few of its own:
+
+| Metric | Why it matters | Alert when, for example |
+| --- | --- | --- |
+| **Requests and errors**, by type (429, 5xx, timeouts) | Provider trouble, rate limits | Errors above 2% for 5 minutes |
+| **Latency**: p50, p95, p99, and time to first token | Users feel the slow requests, not the average | p95 above your target for 10 minutes |
+| **Tokens and cost**, per request, feature and customer | Cost spikes and slow cost creep | See [Alerts worth having](./cost.mdx#alerts-worth-having) |
+| **Cached share of input tokens** | Prompt caching silently broke, for example when someone put the date at the top of the prompt | It drops well below its usual level |
+| **Stop reasons**: share of `incomplete` | Answers being cut off | Above 2% |
+| **Agents**: steps per run, tool error rate, runs that hit the step limit | Loops and broken tools | Step-limit hits double |
+| **Guardrails**: how often each one triggers | An attack, or a rule that's too strict | A sudden change in either direction |
+| **Quality**: thumbs-down rate, sampled judge scores, handovers to a person | The answers got worse | A clear drop after a release |
+
+The quality signals, and how to run judges on a sample of real traffic, are covered in [Evals in CI and Production](../evals/evals-in-ci.mdx#after-launch-monitoring-in-production).
+
+### Split every number by version
+
+One habit makes dashboards far more useful: **split every metric by prompt version and model**. Then the effect of each release is plain to see. Here, version 2 of a prompt lowered `max_output_tokens` from 800 to 200 to save money:
+
+```js tab="JavaScript" tab-group="lang"
+// One log record per request, as in the logged call above (trimmed to the fields we need).
+// v2 of the prompt asks for shorter answers, and lowers max_output_tokens from 800 to 200.
+const logs = [
+    ["v1", 1800, 0.0041, "completed", "up"], ["v1", 2100, 0.0043, "completed", "up"],
+    ["v1", 1950, 0.0040, "completed", null], ["v1", 2300, 0.0046, "completed", "up"],
+    ["v1", 2050, 0.0042, "completed", "down"], ["v1", 4100, 0.0069, "completed", null],
+    ["v1", 1900, 0.0040, "completed", "up"], ["v1", 2200, 0.0044, "completed", null],
+    ["v1", 2000, 0.0041, "completed", "up"], ["v1", 2150, 0.0043, "completed", null],
+    ["v2", 1100, 0.0022, "completed", "up"], ["v2", 1250, 0.0024, "incomplete", "down"],
+    ["v2", 1180, 0.0023, "completed", null], ["v2", 1300, 0.0024, "incomplete", "down"],
+    ["v2", 1150, 0.0022, "completed", "up"], ["v2", 1220, 0.0024, "incomplete", "down"],
+    ["v2", 1400, 0.0025, "completed", null], ["v2", 1120, 0.0022, "completed", "up"],
+    ["v2", 1260, 0.0023, "completed", "down"], ["v2", 1190, 0.0023, "completed", null],
+].map(([version, ms, cost, status, feedback]) => ({ version, ms, cost, status, feedback }));
+
+// Nearest-rank percentile: the value that p% of requests are at or below.
+function percentile(values, p) {
+    const sorted = [...values].sort((a, b) => a - b);
+    return sorted[Math.ceil((p / 100) * sorted.length) - 1];
+}
+
+console.log("version  p50 time  p95 time  avg cost  cut off  thumbs down");
+const alerts = [];
+for (const version of ["v1", "v2"]) {
+    const rows = logs.filter((r) => r.version === version);
+    const ms = rows.map((r) => r.ms);
+    const avgCost = rows.reduce((sum, r) => sum + r.cost, 0) / rows.length;
+    const cutOff = rows.filter((r) => r.status === "incomplete").length / rows.length;
+    const rated = rows.filter((r) => r.feedback !== null);
+    const down = rated.filter((r) => r.feedback === "down").length / rated.length;
+    console.log(
+        `${version.padEnd(7)}  ${(percentile(ms, 50) / 1000).toFixed(2)} s    ${(percentile(ms, 95) / 1000).toFixed(2)} s    ` +
+            `$${avgCost.toFixed(4)}   ${String(Math.round(cutOff * 100)).padStart(3)}%     ${String(Math.round(down * 100)).padStart(3)}%`,
+    );
+    if (cutOff > 0.05) alerts.push(`${version}: ${Math.round(cutOff * 100)}% of answers were cut off by max_output_tokens`);
+    if (down > 0.25) alerts.push(`${version}: ${Math.round(down * 100)}% of rated answers got a thumbs down`);
+}
+for (const alert of alerts) console.log(`ALERT ${alert}`);
+// version  p50 time  p95 time  avg cost  cut off  thumbs down
+// v1       2.05 s    4.10 s    $0.0045     0%      17%
+// v2       1.19 s    1.40 s    $0.0023    30%      57%
+// ALERT v2: 30% of answers were cut off by max_output_tokens
+// ALERT v2: 57% of rated answers got a thumbs down
+```
+
+```python tab="Python" tab-group="lang"
+import math
+
+# One log record per request, as in the logged call above (trimmed to the fields we need).
+# v2 of the prompt asks for shorter answers, and lowers max_output_tokens from 800 to 200.
+rows = [
+    ("v1", 1800, 0.0041, "completed", "up"), ("v1", 2100, 0.0043, "completed", "up"),
+    ("v1", 1950, 0.0040, "completed", None), ("v1", 2300, 0.0046, "completed", "up"),
+    ("v1", 2050, 0.0042, "completed", "down"), ("v1", 4100, 0.0069, "completed", None),
+    ("v1", 1900, 0.0040, "completed", "up"), ("v1", 2200, 0.0044, "completed", None),
+    ("v1", 2000, 0.0041, "completed", "up"), ("v1", 2150, 0.0043, "completed", None),
+    ("v2", 1100, 0.0022, "completed", "up"), ("v2", 1250, 0.0024, "incomplete", "down"),
+    ("v2", 1180, 0.0023, "completed", None), ("v2", 1300, 0.0024, "incomplete", "down"),
+    ("v2", 1150, 0.0022, "completed", "up"), ("v2", 1220, 0.0024, "incomplete", "down"),
+    ("v2", 1400, 0.0025, "completed", None), ("v2", 1120, 0.0022, "completed", "up"),
+    ("v2", 1260, 0.0023, "completed", "down"), ("v2", 1190, 0.0023, "completed", None),
+]
+logs = [dict(zip(["version", "ms", "cost", "status", "feedback"], row)) for row in rows]
+
+
+# Nearest-rank percentile: the value that p% of requests are at or below.
+def percentile(values, p):
+    ordered = sorted(values)
+    return ordered[math.ceil(p / 100 * len(ordered)) - 1]
+
+
+print("version  p50 time  p95 time  avg cost  cut off  thumbs down")
+alerts = []
+for version in ["v1", "v2"]:
+    group = [r for r in logs if r["version"] == version]
+    ms = [r["ms"] for r in group]
+    avg_cost = sum(r["cost"] for r in group) / len(group)
+    cut_off = sum(1 for r in group if r["status"] == "incomplete") / len(group)
+    rated = [r for r in group if r["feedback"] is not None]
+    down = sum(1 for r in rated if r["feedback"] == "down") / len(rated)
+    print(
+        f"{version:<7}  {percentile(ms, 50) / 1000:.2f} s    {percentile(ms, 95) / 1000:.2f} s    "
+        f"${avg_cost:.4f}   {round(cut_off * 100):>3}%     {round(down * 100):>3}%"
+    )
+    if cut_off > 0.05:
+        alerts.append(f"{version}: {round(cut_off * 100)}% of answers were cut off by max_output_tokens")
+    if down > 0.25:
+        alerts.append(f"{version}: {round(down * 100)}% of rated answers got a thumbs down")
+for alert in alerts:
+    print(f"ALERT {alert}")
+# version  p50 time  p95 time  avg cost  cut off  thumbs down
+# v1       2.05 s    4.10 s    $0.0045     0%      17%
+# v2       1.19 s    1.40 s    $0.0023    30%      57%
+# ALERT v2: 30% of answers were cut off by max_output_tokens
+# ALERT v2: 57% of rated answers got a thumbs down
+```
+
+Looking only at the cost and speed charts, version 2 is a big win: half the cost, and much faster. The stop reasons and the feedback tell the real story: almost a third of the answers stop mid-sentence, and users hate it. The fix is to ask for shorter answers **in the prompt** and keep a generous cap. Logging the stop reason, and splitting by version, is what made this visible.
+
+(With only 10 requests per version, the p95 is simply the slowest one. In production, percentiles are computed over thousands of requests.)
+
+### Alerts people don't ignore
+
+- **Alert on what users feel**: errors, slow answers, cost spikes, quality drops. Not on every small blip.
+- **Link each alert to example traces**, so whoever is on call can open a failing request straight away.
+- **Mark releases on the dashboards.** Most sudden changes line up with a prompt, model or config change.
+- **Review alerts that fired for no reason**, and loosen or remove them. An alert that's often wrong teaches people to ignore all of them.
+
+## In the interview
+
+"How do you monitor quality in production?" and "How would you debug an agent that gives a wrong answer?" both come up often. Mention a structured log per model call (prompt version, model, tokens, cost, latency, stop reason, retrieved chunks, tool calls, feedback), **traces** that tie every step together, personal data removed before logging, dashboards split by version, and quality signals alongside errors. See [How do you monitor quality in production?](../../ai-interviews/questions/evals.mdx#how-do-you-monitor-quality-in-production) and [Common Interview Questions #11](../../ai-interviews/common-questions.mdx#q11).
+
+<Callout title="Remember this" type="success">
+  - AI apps fail **politely**: a wrong answer with "200 OK". Error logs alone won't show it.
+  - Log one structured record per model call: **IDs, prompt version, model (asked and answered), tokens, cost, latency, stop reason, retrieved chunks, tool calls**, and later the **feedback**, linked by request ID.
+  - **Remove personal data** before logging, keep full text briefly, and never log secrets.
+  - A **trace** is one request; **spans** are its timed steps, in a tree. It shows where the time, the tokens and the errors are.
+  - Read agent traces for **loops, growing tokens, wasted steps and ignored errors**. Most "hallucinations" turn out to be retrieval or tool problems.
+  - **OpenTelemetry GenAI conventions** give standard names (`gen_ai.*`), but they're **not stable yet**: use an instrumentation library.
+  - Monitor errors, **p95 latency**, cost, cache share, **cut-off answers**, agent steps, guardrails and **quality**, all **split by prompt version and model**.
+</Callout>

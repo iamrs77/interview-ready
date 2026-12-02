@@ -2,9 +2,200 @@
 title: "Agent Frameworks"
 description: "What frameworks give you, the main ones, and when plain code is better."
 icon: Package
-planned: true
 ---
 
-- What a framework does for you
-- The main options
-- When to skip the framework
+In [The Agent Loop](./agent-loop.mdx) you built an agent in plain code: a loop, a few tools and some limits, in well under a hundred lines. Real projects soon want more: saved conversations, a person approving risky steps, several agents handing work to each other, and a trace of every step. **Agent frameworks** package the loop together with those extras. Whether to use one, and which, is one of the first decisions on an agent project. This lesson shows what a framework does for you, what the main ones are today, a real example you can run, and when plain code is the better choice.
+
+## What a framework does for you
+
+Think of web frameworks. You *could* write a web server that reads raw HTTP bytes, but most people use Express or FastAPI, so they can spend their time on the app instead of on parsing requests. Agent frameworks do the same for the agent loop: they handle the plumbing, and you write the tools and the instructions.
+
+Every row in this table is code you could write yourself. The framework hands you a tested version of it:
+
+| The job | In plain code, you write... | A framework gives you... |
+| --- | --- | --- |
+| **The loop**: call the model, run tools, repeat | About 30 lines (see [The Agent Loop](./agent-loop.mdx)) | One call, like `run(agent, input)` |
+| **Tool schemas** | JSON Schema by hand | Schemas built from your function's types, a Zod schema or a Pydantic model |
+| **Limits** | A step counter and budget checks | A "max turns" setting, and an error when it's hit |
+| **Memory** | Storing and resending the history | Session objects that save it for you |
+| **Several agents** | Your own routing code | **Handoffs** (one agent passes the conversation to another) and **agents as tools** |
+| **Human approval** | Pausing, saving the state, resuming later | An "approval needed" flag on a tool, and a saved run you can resume |
+| **Guardrails** | Checks before and after each step | Input and output guardrail hooks |
+| **Tracing** | Logging every step yourself | Traces of every model call and tool call, often with a dashboard |
+| **Streaming** | Parsing stream events | A stream of high-level events |
+| **MCP** | A client for each server | Connecting an [MCP](./mcp.mdx) server in a few lines |
+
+None of this is magic. The value is time saved and fewer bugs in the plumbing. The price is a new layer between you and the model API, which you'll have to learn, debug through and keep up to date.
+
+## Where a framework sits
+
+A framework doesn't replace the provider's SDK. It sits on top of it:
+
+```mermaid
+flowchart TB
+  You["Your code<br/>tools, instructions, business rules"]:::client --> FW["Agent framework<br/>loop, schemas, state, approvals, tracing"]:::service
+  FW --> SDK["Provider SDK<br/>(the openai package)"]:::service
+  SDK --> API["Model API"]:::external
+```
+
+The provider SDK, like the `openai` package from [Your First API Call](../llm-apis/first-api-call.mdx), only sends requests and reads responses. The framework decides **when** to send them, and what to do with what comes back.
+
+## A real example: the OpenAI Agents SDK
+
+To see what this looks like, here's the same kind of order-status agent as in the agent loop lesson, built with the **OpenAI Agents SDK**. It comes from the same company as the SDK this track uses, it's small, it exists for both JavaScript and Python, and it works with other providers too.
+
+Install it:
+
+```bash
+npm install @openai/agents zod
+pip install openai-agents
+```
+
+It uses the same environment variables as the rest of this track: `OPENAI_API_KEY`, and `OPENAI_MODEL` for the model name. The JavaScript version needs Node.js 22 or newer.
+
+```js tab="JavaScript" tab-group="lang" noRun
+import { Agent, run, tool } from "@openai/agents";
+import { z } from "zod";
+
+// A tool: a name, a description, a schema for the arguments, and the code to run.
+const getOrderStatus = tool({
+    name: "get_order_status",
+    description: "Look up the delivery status of an order by its ID.",
+    parameters: z.object({ order_id: z.string() }),
+    execute: async ({ order_id }) => {
+        // A real tool would call your orders API here.
+        return `Order ${order_id} shipped on Monday and arrives on Thursday.`;
+    },
+});
+
+const agent = new Agent({
+    name: "Support assistant",
+    instructions: "You help customers with their orders. Use the tools to look things up.",
+    model: process.env.OPENAI_MODEL,
+    tools: [getOrderStatus],
+});
+
+// run() is the whole agent loop: call the model, run tools, repeat until there's an answer.
+const result = await run(agent, "Where is my order A-1042?", { maxTurns: 5 });
+
+console.log(result.newItems.map((item) => item.type));
+console.log(result.finalOutput);
+// Example output (yours will differ):
+// [ 'tool_call_item', 'tool_call_output_item', 'message_output_item' ]
+// Your order A-1042 shipped on Monday and should arrive on Thursday.
+```
+
+```python tab="Python" tab-group="lang"
+import os
+
+from agents import Agent, Runner, function_tool
+
+
+# A tool: the function's name, docstring and type hints become the schema.
+@function_tool
+def get_order_status(order_id: str) -> str:
+    """Look up the delivery status of an order by its ID."""
+    # A real tool would call your orders API here.
+    return f"Order {order_id} shipped on Monday and arrives on Thursday."
+
+
+agent = Agent(
+    name="Support assistant",
+    instructions="You help customers with their orders. Use the tools to look things up.",
+    model=os.environ["OPENAI_MODEL"],
+    tools=[get_order_status],
+)
+
+# run_sync() is the whole agent loop: call the model, run tools, repeat until there's an answer.
+result = Runner.run_sync(agent, "Where is my order A-1042?", max_turns=5)
+
+print([item.type for item in result.new_items])
+print(result.final_output)
+# Example output (yours will differ):
+# ['tool_call_item', 'tool_call_output_item', 'message_output_item']
+# Your order A-1042 shipped on Monday and should arrive on Thursday.
+```
+
+Look at what you **didn't** write:
+
+- **No JSON Schema.** In JavaScript, the Zod schema became the tool's JSON Schema. In Python, the type hint `order_id: str` and the docstring did. The framework sent that schema to the model for you.
+- **No loop.** `run()` called the model, saw the tool call, ran `get_order_status`, sent the result back, and called the model again. The three items show it: a tool call, the tool's output, and the final message.
+- **No message bookkeeping.** It built each request's input, including the earlier tool call and its result, and used the Responses API under the hood.
+- **A turn limit.** `maxTurns: 5` caps the loop. The default is 10. When it's hit, the run stops with an error (`MaxTurnsExceededError` in JavaScript, `MaxTurnsExceeded` in Python) instead of looping forever.
+
+The same SDK also has handoffs between agents, agents used as tools, guardrails, sessions that store the history, tools that need a person's approval (see [Safe and Reliable Agents](./agent-safety.mdx#human-approval-for-risky-actions)), and MCP support.
+
+**Tracing is on by default.** It records every step and sends the trace to OpenAI's dashboard, which is very handy for debugging. Traces contain your prompts and tool data, so check that this is allowed for your data. You can turn it off with the environment variable `OPENAI_AGENTS_DISABLE_TRACING=1`, or with `setTracingDisabled(true)` in JavaScript and `set_tracing_disabled(True)` in Python.
+
+## The main frameworks today
+
+There are many frameworks, and the list changes every few months. These are the main ones that are actively developed as of late 2026:
+
+| Framework | Languages | Best at |
+| --- | --- | --- |
+| **OpenAI Agents SDK** | Python, JS/TS | A small set of building blocks: agents, tools, handoffs, guardrails, sessions, tracing. A lightweight default, especially with OpenAI models. |
+| **LangGraph** | Python, JS/TS | Long, stateful workflows drawn as a graph of steps. It saves progress at each step (**checkpoints**), so a run can wait days for a person, or carry on after a crash. |
+| **Vercel AI SDK** | JS/TS | AI features in web apps: many providers behind one interface, streaming to a React UI, and a tool-loop agent. |
+| **Mastra** | JS/TS | A full TypeScript framework: agents, workflows, memory and evals in one package. |
+| **Pydantic AI** | Python | Type-safe agents with validated, structured outputs. Switching models is a one-line change. |
+| **Google ADK** (Agent Development Kit) | Python, TypeScript, Go, Java, Kotlin | Multi-agent systems, especially on Google Cloud with Gemini models. |
+| **Microsoft Agent Framework** | Python, .NET | The successor to AutoGen and Semantic Kernel, for teams on Azure and .NET. |
+| **Claude Agent SDK** | Python, TS | The agent harness behind Claude Code: file, shell and web tools, and managing a long context. Built for coding-style agents. |
+| **CrewAI** | Python | Teams of agents with roles ("crews"). Quick multi-agent prototypes. |
+
+Two things to know when you read comparisons online:
+
+- **Frameworks come and go.** AutoGen, once one of the best known, went into maintenance mode when Microsoft folded it into its Agent Framework. Before you commit, check that releases are recent, the docs match the code, and the models you need are supported.
+- **Most speak the same protocols.** Many support [MCP](./mcp.mdx) for tools, and most can talk to several model providers. Your choice is less of a trap than it used to be.
+
+## Plain code or a framework?
+
+A framework is not automatically the grown-up choice. Plain code has real advantages:
+
+- **You see everything.** Some frameworks add their own text to your prompts, reorder messages or retry quietly. When an agent misbehaves, you want to see exactly what was sent. With plain code, that's one `console.log`.
+- **Fewer layers to debug.** A stack trace through your own 50 lines is easier to follow than one through a framework's internals.
+- **No lock-in.** Your agent's shape, and your tests, don't depend on one library's design.
+- **No upgrade churn.** Agent frameworks change fast. Each upgrade can change behavior, which means re-running your evals.
+
+And frameworks have real advantages:
+
+- **Speed.** Sessions, approvals, handoffs and tracing take days to build well yourself.
+- **Tested edge cases.** Parallel tool calls, streaming with tools, resuming a paused run. Others have already hit those bugs.
+- **Shared vocabulary.** A new teammate who knows the framework can read your code.
+
+Many teams start with plain code, then move to a framework once they need the second or third feature from the first table. That's a fine path, and it works best if you keep your tools as plain functions from the start.
+
+| Your situation | Good choice |
+| --- | --- |
+| One agent, a few tools, short tasks | **Plain code**, as in [The Agent Loop](./agent-loop.mdx) |
+| You need full control of every token sent | **Plain code** |
+| The steps are fixed and known in advance | **A plain-code workflow** (see [Workflows vs Agents](./workflows-vs-agents.mdx)) |
+| Long tasks that must survive restarts, or wait days for an approval | **A framework with durable state**, like LangGraph |
+| Several agents handing work to each other | **A framework with handoffs**, like the OpenAI Agents SDK or Google ADK |
+| Streaming chat in a React or Next.js app | **Vercel AI SDK** |
+| Your company is built on one cloud | **That cloud's framework**: Google ADK or Microsoft Agent Framework |
+| You want traces and dashboards without building them | **Any framework with built-in tracing**, or a tracing tool on top of plain code |
+
+## Using a framework well
+
+If you do pick one, these habits keep you in control:
+
+- **Keep tools as plain functions.** Put business rules and permission checks in your own functions, and let the framework only *wire them up*. Switching frameworks later then means rewriting the wiring, not the logic.
+- **Keep prompts in your own files**, not scattered through framework config. See [Prompt Templates and Versioning](../prompting/prompt-templates.mdx).
+- **Read what it sends.** Turn on debug logging, or point it at a local proxy, at least once. Know what extra instructions the framework adds.
+- **Set limits yourself.** Don't trust defaults for max turns, timeouts or retries. Choose them from your real traces.
+- **Pin the version, and run your evals on every upgrade.** A minor version can change how the loop behaves. See [Evals in CI and Production](../evals/evals-in-ci.mdx).
+- **Know where traces go.** Built-in tracing can send prompts and tool results to a vendor's service. Check that against your data rules.
+
+## In the interview
+
+"Would you use an agent framework?" usually comes as a follow-up to an agent design question. A strong answer names the trade-off instead of a favorite library: plain code for one agent and a few tools, a framework once you need durable state, approvals, handoffs or tracing. See the follow-up in [Common Interview Questions #8](../../ai-interviews/common-questions.mdx#q8), and [Workflow or agent: how do you choose?](../../ai-interviews/questions/agents.mdx#workflow-or-agent-how-do-you-choose).
+
+<Callout title="Remember this" type="success">
+  - A framework is the **agent loop plus plumbing**: tool schemas from your code, limits, sessions, handoffs, approvals, guardrails, tracing and streaming.
+  - It sits **on top of** the provider SDK. It decides when to call the model; the SDK makes the call.
+  - The OpenAI Agents SDK in a nutshell: `tool()` / `@function_tool`, `new Agent(...)`, `run(agent, input, { maxTurns })`. Tracing is on by default.
+  - Today's main options: **OpenAI Agents SDK**, **LangGraph** (durable state), **Vercel AI SDK** (web apps), **Mastra** (TypeScript), **Pydantic AI** (typed Python), **Google ADK**, **Microsoft Agent Framework**, **Claude Agent SDK**, **CrewAI**.
+  - **Plain code** for one agent and a few tools. A **framework** when you need durable state, approvals, handoffs or tracing.
+  - Keep tools as plain functions, read what the framework sends, set limits yourself, pin versions, and run evals on every upgrade.
+</Callout>

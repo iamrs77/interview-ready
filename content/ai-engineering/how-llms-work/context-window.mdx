@@ -2,9 +2,301 @@
 title: "The Context Window"
 description: "The model's short-term memory: everything it can see in one request."
 icon: PanelsTopLeft
-planned: true
 ---
 
-- What fits in the window
-- The model remembers nothing between calls
-- Long context: cost, speed and "lost in the middle"
+Picture the model working at a desk. Everything it needs for this task has to be on the desk: your instructions, the conversation so far, the documents, and room to write the answer. Anything not on the desk doesn't exist for it. The desk has a fixed size. And when the task is done, the desk is cleared completely. That desk is the **context window**. Most of the "why did it forget?", "why is this so expensive?" and "why did it ignore that paragraph?" questions you'll hit as an AI engineer come down to how you use it.
+
+## What fits in the window
+
+The **context window** is the most [tokens](./tokens.mdx) a model can handle in **one request**. Everything the model sees for that request has to fit inside it:
+
+| What goes in | Example for a support bot | Tokens |
+| --- | --- | --- |
+| **System prompt** | "You are the support assistant for Acme..." | 800 |
+| **Tool definitions** | Names, descriptions and schemas of the tools it can call | 1,200 |
+| **Chat history** | Every earlier question and answer | 6,000 |
+| **Documents and tool results** | Help articles from RAG, an order lookup | 4,000 |
+| **The new message** | "Where's my order?" | 50 |
+| **The answer** | Room for the reply | up to 1,000 |
+| | **Total** | **13,050** |
+
+The last row surprises people: for most models, the window has to hold the **answer** as well as the prompt. If your prompt fills the window, there's no room left to reply.
+
+There's also a separate, smaller limit on the answer alone, the **maximum output**. And on [reasoning models](./reasoning-models.mdx), the hidden thinking tokens count toward the output too, so leave them room, or the answer gets cut off before it starts.
+
+### How big are windows today?
+
+They've grown fast, so treat these as rough, general numbers:
+
+| | Typical size today |
+| --- | --- |
+| Context window of large models | About 128,000 to 1,000,000 tokens. A few claim more |
+| Maximum output | Usually far smaller: often tens of thousands of tokens |
+
+To get a feel for it: a token is about three-quarters of an English word, so 128,000 tokens is roughly 96,000 words, a long novel. A million tokens is several thick books.
+
+But the advertised size isn't the size you can use well. Tests regularly find that models get less accurate as the context fills up, often well before the limit. More on that below.
+
+## Counting the budget
+
+Before sending a request, a well-built app checks that everything fits. The rule of thumb is about **4 characters per token** in English. That's fine for planning, but use the provider's token counter when you need exact numbers, because every model splits text differently.
+
+Here is a small budget calculator. It keeps the system prompt and the new question, leaves room for the answer, and then keeps as many of the **newest** messages as fit, dropping the oldest:
+
+```js tab="JavaScript" tab-group="lang"
+const CONTEXT_WINDOW = 1000; // a tiny window, to keep the numbers small
+const ANSWER_BUDGET = 300;   // room kept free for the model's answer
+
+// A rough count: about 4 characters per token in English.
+// (For exact numbers, use the provider's token counter.)
+const countTokens = (text) => Math.ceil(text.length / 4);
+
+// Pretend text of a given size: "word" is 4 characters, so about 1 token.
+const text = (tokens) => "word".repeat(tokens);
+
+const system = { role: "system", content: text(100) };
+const history = [
+    { role: "user", content: text(200) },      // oldest
+    { role: "assistant", content: text(250) },
+    { role: "user", content: text(120) },
+    { role: "assistant", content: text(180) },
+    { role: "user", content: text(60) },
+    { role: "assistant", content: text(90) },  // newest
+];
+const question = { role: "user", content: text(40) };
+
+function fitToWindow(system, history, question) {
+    const promptBudget = CONTEXT_WINDOW - ANSWER_BUDGET;
+    // The system prompt and the new question are always sent.
+    let used = countTokens(system.content) + countTokens(question.content);
+
+    // Walk back from the newest message, and keep messages while they fit.
+    const kept = [];
+    for (let i = history.length - 1; i >= 0; i--) {
+        const tokens = countTokens(history[i].content);
+        if (used + tokens > promptBudget) break;
+        kept.unshift(history[i]);
+        used += tokens;
+    }
+
+    console.log(`Prompt budget: ${promptBudget} tokens (window ${CONTEXT_WINDOW} - answer ${ANSWER_BUDGET})`);
+    console.log(`Kept the newest ${kept.length} messages, dropped the oldest ${history.length - kept.length}`);
+    console.log(`Prompt size: ${used} tokens`);
+    return [system, ...kept, question];
+}
+
+const messages = fitToWindow(system, history, question);
+console.log(messages.map((m) => `${m.role}(${countTokens(m.content)})`).join(" "));
+// Prompt budget: 700 tokens (window 1000 - answer 300)
+// Kept the newest 4 messages, dropped the oldest 2
+// Prompt size: 590 tokens
+// system(100) user(120) assistant(180) user(60) assistant(90) user(40)
+```
+
+```python tab="Python" tab-group="lang"
+import math
+
+CONTEXT_WINDOW = 1000  # a tiny window, to keep the numbers small
+ANSWER_BUDGET = 300    # room kept free for the model's answer
+
+
+# A rough count: about 4 characters per token in English.
+# (For exact numbers, use the provider's token counter.)
+def count_tokens(text):
+    return math.ceil(len(text) / 4)
+
+
+# Pretend text of a given size: "word" is 4 characters, so about 1 token.
+def text(tokens):
+    return "word" * tokens
+
+
+system = {"role": "system", "content": text(100)}
+history = [
+    {"role": "user", "content": text(200)},       # oldest
+    {"role": "assistant", "content": text(250)},
+    {"role": "user", "content": text(120)},
+    {"role": "assistant", "content": text(180)},
+    {"role": "user", "content": text(60)},
+    {"role": "assistant", "content": text(90)},   # newest
+]
+question = {"role": "user", "content": text(40)}
+
+
+def fit_to_window(system, history, question):
+    prompt_budget = CONTEXT_WINDOW - ANSWER_BUDGET
+    # The system prompt and the new question are always sent.
+    used = count_tokens(system["content"]) + count_tokens(question["content"])
+
+    # Walk back from the newest message, and keep messages while they fit.
+    kept = []
+    for message in reversed(history):
+        tokens = count_tokens(message["content"])
+        if used + tokens > prompt_budget:
+            break
+        kept.insert(0, message)
+        used += tokens
+
+    print(f"Prompt budget: {prompt_budget} tokens (window {CONTEXT_WINDOW} - answer {ANSWER_BUDGET})")
+    print(f"Kept the newest {len(kept)} messages, dropped the oldest {len(history) - len(kept)}")
+    print(f"Prompt size: {used} tokens")
+    return [system, *kept, question]
+
+
+messages = fit_to_window(system, history, question)
+print(" ".join(f"{m['role']}({count_tokens(m['content'])})" for m in messages))
+# Prompt budget: 700 tokens (window 1000 - answer 300)
+# Kept the newest 4 messages, dropped the oldest 2
+# Prompt size: 590 tokens
+# system(100) user(120) assistant(180) user(60) assistant(90) user(40)
+```
+
+Three details worth copying into real code:
+
+- **Reserve the answer first.** The prompt budget is the window minus the room for the answer.
+- **Some parts are never dropped**: the system prompt and the new question.
+- **Drop from the oldest end, and stop at the first message that doesn't fit**, so the kept history is one unbroken stretch of the newest messages. Skipping around would leave the model with answers to questions it can't see.
+
+Dropping the oldest messages is the simplest strategy, and it has an obvious cost: the user's name from the first message is now gone. Better strategies come at the end of this lesson.
+
+## The model remembers nothing between calls
+
+Each API call is **independent**. The model doesn't keep anything from your last request: no conversation, no memory of you. In the desk picture, the desk is cleared after every task. This is called being **stateless**.
+
+So how do chat apps hold a conversation? **Your app sends the whole conversation again on every turn:**
+
+```mermaid
+sequenceDiagram
+  participant App
+  participant Model
+  App->>Model: system prompt + Q1
+  Model-->>App: A1
+  App->>Model: system prompt + Q1 + A1 + Q2
+  Model-->>App: A2
+  App->>Model: system prompt + Q1 + A1 + Q2 + A2 + Q3
+  Model-->>App: A3
+```
+
+This has a cost that grows quickly. Every turn re-sends everything before it, so the tokens you pay for pile up:
+
+```js tab="JavaScript" tab-group="lang"
+// Each turn adds a 100-token question and a 300-token answer.
+const TOKENS_PER_TURN = 400;
+const SYSTEM_PROMPT = 500;
+
+let total = 0;
+for (let turn = 1; turn <= 10; turn++) {
+    // The request for this turn: the system prompt, all earlier turns, and the new question.
+    const sent = SYSTEM_PROMPT + (turn - 1) * TOKENS_PER_TURN + 100;
+    total += sent;
+    if (turn === 1 || turn === 5 || turn === 10) {
+        console.log(`Turn ${turn}: sends ${sent} input tokens (running total ${total})`);
+    }
+}
+// Turn 1: sends 600 input tokens (running total 600)
+// Turn 5: sends 2200 input tokens (running total 7000)
+// Turn 10: sends 4200 input tokens (running total 24000)
+```
+
+```python tab="Python" tab-group="lang"
+# Each turn adds a 100-token question and a 300-token answer.
+TOKENS_PER_TURN = 400
+SYSTEM_PROMPT = 500
+
+total = 0
+for turn in range(1, 11):
+    # The request for this turn: the system prompt, all earlier turns, and the new question.
+    sent = SYSTEM_PROMPT + (turn - 1) * TOKENS_PER_TURN + 100
+    total += sent
+    if turn in (1, 5, 10):
+        print(f"Turn {turn}: sends {sent} input tokens (running total {total})")
+# Turn 1: sends 600 input tokens (running total 600)
+# Turn 5: sends 2200 input tokens (running total 7000)
+# Turn 10: sends 4200 input tokens (running total 24000)
+```
+
+After 10 turns, the conversation itself is only about 4,000 tokens long, but you've paid for **24,000** input tokens. Two things soften this: [prompt caching](../llm-apis/prompt-caching.mdx) makes the repeated start of each request much cheaper, and trimming or summarizing old turns keeps the history short.
+
+A few more consequences of statelessness:
+
+- **"Memory" features are your app's job.** When a chat app "remembers" your preferences across chats, the app saved notes and adds them to the prompt. See [Memory for Agents](../agents/agent-memory.mdx).
+- **Some APIs can store the conversation for you**, so you don't re-send it yourself. The model still reads the whole history on every call, it still counts toward the window, and you're still charged for it.
+- **Nothing you send trains the model on the spot.** Whatever you told it in one request is gone in the next, unless you send it again.
+
+The [Conversations and Memory](../llm-apis/conversations.mdx) lesson shows how to build this in code.
+
+## Long context: cost, speed and "lost in the middle"
+
+A bigger window lets you send more. That doesn't mean you should. Long prompts cost you in three ways.
+
+### Cost
+
+You pay for **every input token, on every request**. A 100,000-token prompt costs about 20 times as much as a 5,000-token one, every single time it's sent.
+
+### Speed
+
+Before the model writes its first token, it has to process the whole prompt. So a longer prompt means a longer wait before anything appears, called the **time to first token**.
+
+Part of the reason is [attention](./attention-and-transformers.mdx). Each token looks back at the tokens before it, so the work grows with the **square** of the length:
+
+| Prompt length | Pairs of tokens to compare (roughly) | Compared with 1,000 tokens |
+| --- | --- | --- |
+| 1,000 tokens | 1 million | 1× |
+| 10,000 tokens | 100 million | 100× |
+| 100,000 tokens | 10 billion | 10,000× |
+
+Ten times the tokens means about a hundred times the attention work. Real systems use many tricks to soften this, but long prompts stay slower and more expensive to serve.
+
+There's also a memory cost. While writing the answer, the model saves some intermediate results for every token it has already read, so it doesn't redo that work for each new token. This saved data is called the **KV cache**. It makes writing fast, but it grows with the length of the context and takes up GPU memory, which is another reason long requests are expensive to serve. [Prompt caching](../llm-apis/prompt-caching.mdx) is the same idea, kept around **between** requests that start with the same text.
+
+### Quality: lost in the middle
+
+Even when everything fits, the model doesn't use all of it equally well. A well-known study, *Lost in the Middle* by Liu and others (published in 2024), put the one document that held the answer at different positions among many documents. The models did best when that document was at the **start** or the **end** of the context, and noticeably worse when it was in the **middle**. Accuracy also dropped as the context got longer.
+
+Newer models handle long context better, but the lesson holds. Later tests keep finding that accuracy falls as the context fills up, often well before the advertised limit. So:
+
+- Put the **instructions at the start**.
+- Put the **question at the end**, after the documents. For long prompts, repeat the key instruction there too.
+- Put the **most relevant material** near the start or the end, not buried in the middle.
+- Above all, **send less**. A shorter, well-chosen context usually beats a huge one.
+
+## What happens when you go over
+
+If a request doesn't fit the window, different things happen in different places:
+
+| Where | What happens |
+| --- | --- |
+| **The API** | Most APIs **reject the request** with an error that says the context is too long. Your code must catch it and send less |
+| **Some frameworks and settings** | Quietly **truncate**: cut text from the start of the conversation to make it fit |
+| **Chat apps** | Quietly **drop or summarize** old messages. That's why a long chat "forgets" what you said at the start |
+| **The answer** | If the prompt fits but leaves little room, the answer is **cut off** when it reaches the limit. The stop reason says so |
+
+The silent cases are the dangerous ones: nothing fails, but the model has lost information, and its answers get worse without any error.
+
+## Strategies to stay within the window
+
+| Strategy | How it works | Good for | The catch |
+| --- | --- | --- | --- |
+| **Trim** | Keep only the newest messages, like the calculator above | Simple chats | Early facts are lost |
+| **Summarize** | Replace old turns with a short running summary, and keep the newest turns word for word | Long chats | The summary can drop details, and making it costs a model call |
+| **Pin key facts** | Save important facts, like the user's name or order number, and add them back on every request | Assistants, support bots | You have to pick out the facts |
+| **Retrieve (RAG)** | Store documents outside the prompt, and send only the parts relevant to this question | Big document sets | Retrieval can miss the right part. See [What Is RAG?](../rag/what-is-rag.mdx) |
+| **Chunk and combine** | Split a huge input into pieces, process each piece in its own call, then combine the results | Summarizing or analyzing a document too big for one call | More calls, and links between distant parts can be missed |
+| **Trim tool results** | Keep only the fields the model needs from big API responses | Agents | You must decide what matters |
+| **Use a bigger window** | Switch to a model with a larger context | When the content truly must be seen at once | Higher cost, slower, and "lost in the middle" still applies |
+
+In practice, apps combine them: a summary plus the newest turns, pinned facts, and RAG for documents. Reach for a bigger window last, not first.
+
+## In the interview
+
+Expect "What is a context window?" and "What happens when a prompt doesn't fit?". The crisp answers are in [What are tokens and context windows?](../../ai-interviews/questions/llm-fundamentals.mdx#what-are-tokens-and-context-windows) and [Common Interview Questions #2](../../ai-interviews/common-questions.mdx#q2).
+
+<Callout title="Remember this" type="success">
+  - The **context window** is the most tokens a model can handle in **one request**: system prompt, tools, history, documents, the new message and, for most models, the **answer**.
+  - Large models today take roughly **128K to 1M tokens**, but they use it less well as it fills up. The **maximum output** is much smaller.
+  - Count before you send: about **4 characters per token** for planning, the provider's counter for exact numbers. Reserve room for the answer first.
+  - The model is **stateless**: your app re-sends the conversation every turn, so input tokens pile up turn after turn.
+  - Long context costs **money** (every token, every request), **speed** (attention grows with the square of the length, plus the KV cache), and **quality** ("lost in the middle").
+  - Going over: the API usually **errors**, while apps often **silently drop** old messages.
+  - Stay within it: trim, summarize, pin key facts, retrieve, chunk and combine. Use a bigger window **last**.
+</Callout>

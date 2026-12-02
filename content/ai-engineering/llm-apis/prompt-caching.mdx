@@ -2,9 +2,308 @@
 title: "Prompt Caching"
 description: "Pay less and get faster answers when your prompts start the same way."
 icon: DatabaseZap
-planned: true
 ---
 
-- What gets cached: the start of the prompt
-- Ordering your prompt for cache hits
-- How much it saves
+Most AI apps send the same long text on every request: the system prompt, the tool definitions, a product manual, the chat so far. Only the last few lines change. Without caching, the model reads all of it again every time, and you pay for every one of those tokens again. **Prompt caching** lets the provider skip re-reading a start it has seen recently. It can make those repeated tokens much cheaper, often up to about 90% off, and the first words of the answer arrive sooner. Getting it mostly comes down to one habit: put the part that never changes **first**.
+
+## What gets cached: the start of the prompt
+
+Remember from [Attention and Transformers](../how-llms-work/attention-and-transformers.mdx#why-the-cost-grows-with-the-square-of-the-length) what happens when a model reads your prompt. For every token, it computes **keys and values**, the vectors that later tokens look at. That's real work, and it grows with the length of the prompt. While the model writes its answer, it keeps those keys and values in the **KV cache**, so it doesn't compute them twice.
+
+Prompt caching takes the same idea one step further, **across requests**. After your request, the provider keeps the computed keys and values for a while. If your next request **starts with exactly the same tokens**, it reuses the saved work for that start, and only computes the new part.
+
+Think of a teacher marking 30 essays that all begin with the same three-page assignment brief. Reading the brief once is enough. For every essay after the first, the teacher skips straight to the student's own writing.
+
+```mermaid
+flowchart LR
+  Req["New request"]:::client --> Check{"Does its start match<br/>a recent prompt?"}
+  Check -->|"yes"| Reuse["Reuse the saved work<br/>for the matching start"]:::cache --> New["Compute only<br/>the new tokens"]:::service
+  Check -->|"no"| All["Compute every token"]:::service --> Save["Save the start<br/>for next time"]:::cache
+  New --> Answer["Write the answer"]:::service
+  Save --> Answer
+```
+
+Three rules decide what gets reused:
+
+- **Only the start counts.** The cache matches a **prefix**: the tokens from the very beginning up to the first difference. Everything after that first difference is computed fresh, even if the rest is the same.
+- **It must match exactly.** One different character changes the tokens, and the match stops there.
+- **It must be long enough, and recent.** Providers only cache prefixes above a minimum length, and they throw entries away after a while.
+
+| Cached | Not cached |
+| --- | --- |
+| The work of **reading** a matching start of the prompt | The **answer**: output tokens are always written fresh, at full price |
+| Input tokens only | Anything after the first difference |
+
+Prompt caching is not the same as saving whole answers. A cache of answers, exact or by meaning, is something **you** build, and it skips the model call completely. Prompt caching is done by the **provider**, and the model still writes a new answer every time. The [Making It Fast](../production/latency.mdx) lesson covers caching answers.
+
+## How much it saves
+
+You get two kinds of savings:
+
+- **Cost.** Cached input tokens are billed at a big discount. Depending on the provider and the model, that's from about half price to about 90% off. Some providers charge a little extra the first time a prefix is **written** to the cache, and much less each time it's **read**.
+- **Speed.** The model skips the reading work for the cached part, so the **time to the first token** drops. On long prompts, providers report the wait shrinking by most of the reading time.
+
+Here's what that means for a support bot. Every request sends a 4,000-token guide plus a 100-token question, 10,000 times a day. With made-up prices of $1 per million input tokens, and 90% off for cached tokens:
+
+| | Tokens a day | Input cost a day (made-up prices) |
+| --- | --- | --- |
+| No caching | 4,100 × 10,000 = 41 million at $1 per million | **$41.00** |
+| Guide cached | 40 million cached at $0.10 per million + 1 million new at $1 per million | **$5.00** |
+
+The input bill falls by almost 90%. The output bill doesn't change, because answers are never cached.
+
+Caching only pays off when **many requests share a long start, close together in time**. A prompt that's different every time, or a feature used twice a day, gets little or nothing.
+
+## Try it: a toy cache
+
+This toy does what a provider does, with words instead of tokens. It remembers every prompt it has seen. For each new prompt, it finds the longest matching start, rounds it down to whole blocks, and charges cached words at a tenth of the price. It runs the same three questions twice: once with the fixed guide first, and once with a timestamp in front.
+
+```js tab="JavaScript" tab-group="lang"
+// A toy prompt cache. Real caches work on tokens; we use words to keep it small.
+const MIN_LENGTH = 8;      // shorter prefixes are never cached (OpenAI: 1,024 tokens)
+const BLOCK = 4;           // the cache matches in blocks (OpenAI: 128 tokens)
+const PRICE = 1.0;         // made-up price: 1 cent per word
+const CACHED_PRICE = 0.1;  // made-up price for a cached word: 90% off
+
+const guide = "You are the support assistant for Acme. Answer only from this guide. " +
+    "Refunds take 5 days. Shipping is free over $50. Returns are accepted within 30 days.";
+
+// How many words at the start of a and b are the same?
+function sharedPrefix(a, b) {
+    let n = 0;
+    while (n < a.length && n < b.length && a[n] === b[n]) {
+        n++;
+    }
+    return n;
+}
+
+function simulate(title, prompts) {
+    const seen = []; // the prompts the provider has already cached
+    let total = 0;
+    console.log(title);
+    for (const prompt of prompts) {
+        const words = prompt.split(" ");
+        const longest = Math.max(0, ...seen.map((old) => sharedPrefix(old, words)));
+        const cached = longest >= MIN_LENGTH ? Math.floor(longest / BLOCK) * BLOCK : 0;
+        const cost = cached * CACHED_PRICE + (words.length - cached) * PRICE;
+        total += cost;
+        seen.push(words);
+        console.log(`  ${words.length} words, ${cached} cached, cost ${cost.toFixed(1)} cents`);
+    }
+    console.log(`  total: ${total.toFixed(1)} cents`);
+}
+
+const questions = ["How long do refunds take?", "Is shipping free?", "Can I return shoes?"];
+
+// Good: the fixed guide first, the question last.
+simulate("Fixed part first:", questions.map((q) => `${guide} Question: ${q}`));
+
+// Bad: a timestamp at the very start makes every prompt different from word 2.
+const times = ["09:00:01", "09:00:07", "09:00:12"];
+simulate("Timestamp first:", questions.map((q, i) => `Time: ${times[i]} ${guide} Question: ${q}`));
+// Fixed part first:
+//   33 words, 0 cached, cost 33.0 cents
+//   31 words, 28 cached, cost 5.8 cents
+//   32 words, 28 cached, cost 6.8 cents
+//   total: 45.6 cents
+// Timestamp first:
+//   35 words, 0 cached, cost 35.0 cents
+//   33 words, 0 cached, cost 33.0 cents
+//   34 words, 0 cached, cost 34.0 cents
+//   total: 102.0 cents
+```
+
+```python tab="Python" tab-group="lang"
+# A toy prompt cache. Real caches work on tokens; we use words to keep it small.
+MIN_LENGTH = 8      # shorter prefixes are never cached (OpenAI: 1,024 tokens)
+BLOCK = 4           # the cache matches in blocks (OpenAI: 128 tokens)
+PRICE = 1.0         # made-up price: 1 cent per word
+CACHED_PRICE = 0.1  # made-up price for a cached word: 90% off
+
+guide = ("You are the support assistant for Acme. Answer only from this guide. "
+         "Refunds take 5 days. Shipping is free over $50. Returns are accepted within 30 days.")
+
+
+# How many words at the start of a and b are the same?
+def shared_prefix(a, b):
+    n = 0
+    while n < len(a) and n < len(b) and a[n] == b[n]:
+        n += 1
+    return n
+
+
+def simulate(title, prompts):
+    seen = []  # the prompts the provider has already cached
+    total = 0
+    print(title)
+    for prompt in prompts:
+        words = prompt.split(" ")
+        longest = max([0] + [shared_prefix(old, words) for old in seen])
+        cached = (longest // BLOCK) * BLOCK if longest >= MIN_LENGTH else 0
+        cost = cached * CACHED_PRICE + (len(words) - cached) * PRICE
+        total += cost
+        seen.append(words)
+        print(f"  {len(words)} words, {cached} cached, cost {cost:.1f} cents")
+    print(f"  total: {total:.1f} cents")
+
+
+questions = ["How long do refunds take?", "Is shipping free?", "Can I return shoes?"]
+
+# Good: the fixed guide first, the question last.
+simulate("Fixed part first:", [f"{guide} Question: {q}" for q in questions])
+
+# Bad: a timestamp at the very start makes every prompt different from word 2.
+times = ["09:00:01", "09:00:07", "09:00:12"]
+simulate("Timestamp first:", [f"Time: {t} {guide} Question: {q}" for t, q in zip(times, questions)])
+# Fixed part first:
+#   33 words, 0 cached, cost 33.0 cents
+#   31 words, 28 cached, cost 5.8 cents
+#   32 words, 28 cached, cost 6.8 cents
+#   total: 45.6 cents
+# Timestamp first:
+#   35 words, 0 cached, cost 35.0 cents
+#   33 words, 0 cached, cost 33.0 cents
+#   34 words, 0 cached, cost 34.0 cents
+#   total: 102.0 cents
+```
+
+What the toy shows:
+
+- **The first request always pays full price.** There's nothing in the cache yet. It **writes** the prefix; later requests **read** it.
+- **With the guide first**, the 28 words of guide plus "Question:" match, so the next two requests pay for only their own few words. Total: 45.6 cents.
+- **With the timestamp first**, the prompts differ at word 2, so nothing after it can match. The same guide, the same questions, more than twice the cost.
+
+## Ordering your prompt for cache hits
+
+The rule is simple: **things that never change first, things that change last.**
+
+```text
+┌ tool definitions and instructions   the same on every request   ← cached
+├ reference documents                 the same for this customer  ← cached
+├ examples                            the same on every request   ← cached
+├ earlier turns of the chat           grow, but never change      ← cached
+└ the new question                    different every time        ← computed fresh
+```
+
+| Put it first | Put it last |
+| --- | --- |
+| System prompt and rules | The user's new message |
+| Tool definitions | Today's date and time |
+| Long documents and manuals | The user's name, or other details for this one request |
+| Few-shot examples | Search results for this question |
+
+Conversations cache well on their own. Each new turn's prompt starts with the whole previous prompt, word for word, so every turn reuses the turns before it. That holds as long as you only **add** to the end.
+
+## What breaks the cache
+
+Anything that changes the **start** of the prompt. These are the usual surprises:
+
+| Cache breaker | Why it misses | Fix |
+| --- | --- | --- |
+| A timestamp or request ID at the top | Every prompt differs from the first line | Move it to the last message |
+| The user's name in the system prompt | Each user gets a different prefix | Put user details after the fixed part |
+| Few-shot examples in random order | The text differs each time | Keep a fixed order |
+| Tool definitions built in a different order, or JSON keys shuffled | Same meaning, different tokens | Build them the same way every time |
+| Trimming the **oldest** chat messages each turn | The start of the prompt moves every turn | Summarize old turns in batches, so the start stays still for a while |
+| Changing the model, the tools, the output format or the reasoning setting | The cache belongs to one exact setup | Expect a miss after any change |
+| A long gap between requests | The entry was thrown away | Nothing, or ask for a longer lifetime if your provider offers it |
+| A short prompt | It's below the minimum length | Nothing: short prompts are cheap anyway |
+
+The sneakiest one is trimming. A chat app that drops the oldest message to stay inside the [context window](../how-llms-work/context-window.mdx) changes the start of the prompt on every turn, so it never gets a cache hit. See [Conversations and Memory](./conversations.mdx).
+
+## Prompt caching with the OpenAI SDK
+
+With OpenAI, caching is **automatic**. There's nothing to turn on. It applies to prompts of **1,024 tokens or more**, and matches in blocks of 128 tokens. To see whether it worked, read `usage.input_tokens_details.cached_tokens` in the response: the number of input tokens that came from the cache.
+
+This example sends a long support guide as the fixed `instructions`, then asks two questions:
+
+```js tab="JavaScript" tab-group="lang" noRun
+import { readFileSync } from "node:fs";
+import OpenAI from "openai";
+
+const client = new OpenAI(); // reads OPENAI_API_KEY, and OPENAI_BASE_URL if it's set
+const model = process.env.OPENAI_MODEL;
+
+// The fixed part: a long support guide, the same on every request.
+const instructions = readFileSync("support-guide.txt", "utf8");
+
+async function ask(question) {
+    const response = await client.responses.create({
+        model,
+        instructions, // fixed, so it goes first and can be cached
+        input: question, // changes every time, so it goes last
+        prompt_cache_key: "support-bot", // optional: helps requests with the same start share a cache
+    });
+    const usage = response.usage;
+    const cached = usage.input_tokens_details?.cached_tokens ?? 0;
+    console.log(`${question} -> input tokens: ${usage.input_tokens}, cached: ${cached}`);
+}
+
+await ask("How do I reset my password?");
+await ask("Can I change my delivery address?");
+// Example output (yours will differ):
+// How do I reset my password? -> input tokens: 4168, cached: 0
+// Can I change my delivery address? -> input tokens: 4170, cached: 4096
+```
+
+```python tab="Python" tab-group="lang"
+import os
+from openai import OpenAI
+
+client = OpenAI()  # reads OPENAI_API_KEY, and OPENAI_BASE_URL if it's set
+model = os.environ["OPENAI_MODEL"]
+
+# The fixed part: a long support guide, the same on every request.
+with open("support-guide.txt", encoding="utf-8") as f:
+    instructions = f.read()
+
+
+def ask(question):
+    response = client.responses.create(
+        model=model,
+        instructions=instructions,  # fixed, so it goes first and can be cached
+        input=question,  # changes every time, so it goes last
+        prompt_cache_key="support-bot",  # optional: helps requests with the same start share a cache
+    )
+    usage = response.usage
+    cached = usage.input_tokens_details.cached_tokens
+    print(f"{question} -> input tokens: {usage.input_tokens}, cached: {cached}")
+
+
+ask("How do I reset my password?")
+ask("Can I change my delivery address?")
+# Example output (yours will differ):
+# How do I reset my password? -> input tokens: 4168, cached: 0
+# Can I change my delivery address? -> input tokens: 4170, cached: 4096
+```
+
+The first request has nothing cached. The second reuses 4,096 tokens of the guide: 32 blocks of 128.
+
+**What `prompt_cache_key` does:** a provider runs your requests on many machines, and a cache entry lives on one of them. Requests that share a key are more likely to land where their prefix is already cached. Use one key per prompt template, or per customer when each customer has their own documents.
+
+**How long entries last** depends on the model. By default, expect minutes to about half an hour after the last use, not days. Newer OpenAI models also let you mark the exact end of the reusable part with explicit breakpoints, ask for a minimum lifetime, and see how many tokens were **written** to the cache as well as read. They can even report why a request missed. These settings have changed between model generations, so check the docs for the model you use.
+
+A cache hit is never guaranteed, even with a perfect prompt. Treat caching as a discount you design for, not a promise.
+
+## Other providers
+
+| Provider | How you get it | What's different |
+| --- | --- | --- |
+| **OpenAI** | Automatic | 1,024 tokens minimum. Cached input is billed at a discount. Optional cache key; newer models add explicit breakpoints and lifetime settings |
+| **Anthropic (Claude)** | You mark the end of the reusable part with `cache_control`, or turn on automatic caching for the request | Up to 4 breakpoints. Writing to the cache costs a little more than normal input, and reading costs about 90% less. Entries last 5 minutes by default, refreshed each time they're used, with a paid 1-hour option |
+| **Google Gemini** | Implicit caching is automatic on newer models. You can also create an explicit cache with a lifetime you choose | Explicit caches are billed for storage for as long as they live |
+| **Ollama and other local servers** | Nothing to set up | There's no bill to cut, but reusing the same start usually still makes the answer begin sooner, because the server keeps recent work in memory |
+
+The habit that works everywhere is the same: **fixed content first, changing content last.**
+
+## In the interview
+
+When asked "How do you implement caching?", prompt caching is usually the first and easiest answer: order the prompt so the fixed part comes first, then check the cached-token count. The full answer, which also covers exact and semantic caches, is in [Cost, Speed and Scale](../../ai-interviews/questions/production.mdx#how-do-you-implement-caching). Prompt caching also comes up in [Common Interview Questions #10](../../ai-interviews/common-questions.mdx#q10), on reducing costs.
+
+<Callout title="Remember this" type="success">
+  - The provider saves the work of **reading the start of a prompt** (its keys and values), and reuses it when the next prompt **starts with exactly the same tokens**.
+  - It saves **input** cost (often up to about 90% off cached tokens) and **time to the first token**. Answers are never cached by it.
+  - **Fixed content first, changing content last:** tools and instructions, documents, examples, chat history, then the new message.
+  - Cache breakers: timestamps or user details at the top, shuffled examples or tools, **trimming the oldest messages**, changing the model or tools, long gaps, short prompts.
+  - OpenAI caches automatically above **1,024 tokens**. Check `usage.input_tokens_details.cached_tokens`. Anthropic needs `cache_control` breakpoints, or its automatic mode.
+</Callout>

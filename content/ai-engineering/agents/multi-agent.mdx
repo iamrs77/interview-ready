@@ -2,9 +2,269 @@
 title: "Multi-Agent Systems"
 description: "When splitting work across several agents helps, and when it hurts."
 icon: Users
-planned: true
 ---
 
-- A lead agent and sub-agents
-- What it is good for
-- The costs, and the new ways to fail
+One agent with a loop and a few tools can do a lot, as the earlier lessons showed. But some jobs are too big for one agent: the reading doesn't fit in one context window, or the work has parts that could run at the same time. A **multi-agent system** splits the job across several agents. It can be faster and better at broad tasks. It also costs many times more tokens, and fails in new ways. This lesson shows how multi-agent systems work, when they pay off, and how to keep them under control.
+
+## What a multi-agent system is
+
+Think of a project lead with a small team. The lead breaks the project into tasks and hands one to each person. Each person works on their part with their own notes, and reports back a **short summary**. The lead never reads every page the team read. They read the summaries and write the final report.
+
+A multi-agent system works the same way:
+
+- A **lead agent**, also called an **orchestrator**, plans the work, hands out sub-tasks, and combines the results.
+- **Sub-agents**, also called **workers**, each get their own **instructions**, their own **tools**, and their own **clean context**. Each one works on its sub-task in its own agent loop, and returns a short result.
+
+```mermaid
+flowchart TB
+  User["User's question"]:::client --> Lead["Lead agent<br/>plans and merges"]:::service
+  Lead -->|"sub-task 1"| A["Sub-agent<br/>research Shop A"]:::service
+  Lead -->|"sub-task 2"| B["Sub-agent<br/>research Shop B"]:::service
+  A -->|"short summary"| Lead
+  B -->|"short summary"| Lead
+  A --> Web1["Search and read pages"]:::external
+  B --> Web2["Search and read pages"]:::external
+  Lead --> Answer["Final answer"]:::client
+```
+
+Each sub-agent is a normal [agent loop](./agent-loop.mdx). The new part is the lead: an agent whose "tools" are other agents.
+
+## Why split the work
+
+There are three real reasons to use more than one agent.
+
+### 1. Parallel work
+
+Independent sub-tasks can run **at the same time**. Researching five companies one after another takes five times as long as researching them all at once. For broad research questions, this is the biggest win.
+
+### 2. Separate, clean contexts
+
+This is the most important reason, and the least obvious. A sub-agent might read 50,000 tokens of web pages, then return a 500-token summary. The lead's context only receives the summary. So:
+
+- the lead's context stays **small**, focused and cheap
+- each sub-agent's context holds **only its own task**, so it isn't distracted by the others' material
+- the total reading can be far more than any single context window could hold
+
+Each sub-agent works like a **filter**: lots of text goes in, a little useful text comes out.
+
+### 3. Specialization
+
+Each sub-agent can have its own instructions, tools and even model. A search sub-agent might use a small, cheap model with only search tools. A reviewer might use a stronger model with no tools at all. Each one has fewer tools to choose from, which makes its choices more reliable.
+
+### What the evidence says
+
+Anthropic published how it built its multi-agent research system. Its lead agent with several sub-agents beat a single agent by about **90%** on its internal research evaluation. The gains were biggest on **breadth-first** questions, the ones that need many independent directions explored at once. It also reported that **how many tokens were used explained most of the difference in quality**. A multi-agent system does better largely because it **spends more tokens**: many contexts, working in parallel. And it is expensive: agents used about **4 times** the tokens of a chat, and the multi-agent system about **15 times**.
+
+So multi-agent systems trade money for speed and breadth. That's worth it only when the task is valuable enough.
+
+## A tiny multi-agent system you can run
+
+Here is the shape in code. A lead agent splits a question into two sub-tasks, runs two pretend sub-agents **at the same time** (with `Promise.all` in JavaScript and `asyncio.gather` in Python), and merges their short results. A real system would call the model in each agent. Here they're stand-ins, so you can run it.
+
+```js tab="JavaScript" tab-group="lang"
+// Pretend web pages. Each one is long in real life; here, one line.
+const WEB = {
+    "Shop A": "Returns within 30 days. Free return shipping.",
+    "Shop B": "Returns within 14 days. You pay for return shipping.",
+};
+
+// A sub-agent: its own instructions, its own clean context, and one narrow job.
+// It returns a short summary, not everything it read.
+async function researchAgent(shop, seconds) {
+    const context = [
+        { role: "system", content: `Find ${shop}'s return policy. Reply in one line.` },
+    ];
+    await new Promise((resolve) => setTimeout(resolve, 20)); // pretend to search and read
+    context.push({ role: "tool", content: WEB[shop] });     // only this agent sees the page
+    return { shop, summary: WEB[shop], seconds, tokens: 6000 };
+}
+
+// The lead agent: splits the task, runs the sub-agents at the same time, merges the results.
+async function leadAgent(question) {
+    console.log(`Question: ${question}`);
+    const jobs = [["Shop A", 40], ["Shop B", 55]];
+    console.log(`Plan: one sub-agent per shop, running in parallel`);
+
+    const results = await Promise.all(jobs.map(([shop, seconds]) => researchAgent(shop, seconds)));
+    for (const r of results) {
+        console.log(`- ${r.shop} agent (${r.seconds} s): ${r.summary}`);
+    }
+
+    const parallel = Math.max(...results.map((r) => r.seconds));
+    const oneByOne = results.reduce((sum, r) => sum + r.seconds, 0);
+    const tokens = 2000 + results.reduce((sum, r) => sum + r.tokens, 0); // the lead's own 2,000 + each sub-agent
+    console.log(`Time: ${parallel} s in parallel, instead of ${oneByOne} s one after the other`);
+    console.log(`Tokens: ${tokens} in total, but no single context held more than 6000`);
+
+    // A real lead agent would ask the model to write this from the summaries.
+    return "Shop A: 30 days with free return shipping. Shop B: 14 days, and you pay. Shop A is more generous.";
+}
+
+console.log(await leadAgent("Which shop has the better return policy, A or B?"));
+// Question: Which shop has the better return policy, A or B?
+// Plan: one sub-agent per shop, running in parallel
+// - Shop A agent (40 s): Returns within 30 days. Free return shipping.
+// - Shop B agent (55 s): Returns within 14 days. You pay for return shipping.
+// Time: 55 s in parallel, instead of 95 s one after the other
+// Tokens: 14000 in total, but no single context held more than 6000
+// Shop A: 30 days with free return shipping. Shop B: 14 days, and you pay. Shop A is more generous.
+```
+
+```python tab="Python" tab-group="lang"
+import asyncio
+
+# Pretend web pages. Each one is long in real life; here, one line.
+WEB = {
+    "Shop A": "Returns within 30 days. Free return shipping.",
+    "Shop B": "Returns within 14 days. You pay for return shipping.",
+}
+
+
+# A sub-agent: its own instructions, its own clean context, and one narrow job.
+# It returns a short summary, not everything it read.
+async def research_agent(shop, seconds):
+    context = [
+        {"role": "system", "content": f"Find {shop}'s return policy. Reply in one line."},
+    ]
+    await asyncio.sleep(0.02)  # pretend to search and read
+    context.append({"role": "tool", "content": WEB[shop]})  # only this agent sees the page
+    return {"shop": shop, "summary": WEB[shop], "seconds": seconds, "tokens": 6000}
+
+
+# The lead agent: splits the task, runs the sub-agents at the same time, merges the results.
+async def lead_agent(question):
+    print(f"Question: {question}")
+    jobs = [("Shop A", 40), ("Shop B", 55)]
+    print("Plan: one sub-agent per shop, running in parallel")
+
+    results = await asyncio.gather(*(research_agent(shop, seconds) for shop, seconds in jobs))
+    for r in results:
+        print(f"- {r['shop']} agent ({r['seconds']} s): {r['summary']}")
+
+    parallel = max(r["seconds"] for r in results)
+    one_by_one = sum(r["seconds"] for r in results)
+    tokens = 2000 + sum(r["tokens"] for r in results)  # the lead's own 2,000 + each sub-agent
+    print(f"Time: {parallel} s in parallel, instead of {one_by_one} s one after the other")
+    print(f"Tokens: {tokens} in total, but no single context held more than 6000")
+
+    # A real lead agent would ask the model to write this from the summaries.
+    return "Shop A: 30 days with free return shipping. Shop B: 14 days, and you pay. Shop A is more generous."
+
+
+print(asyncio.run(lead_agent("Which shop has the better return policy, A or B?")))
+# Question: Which shop has the better return policy, A or B?
+# Plan: one sub-agent per shop, running in parallel
+# - Shop A agent (40 s): Returns within 30 days. Free return shipping.
+# - Shop B agent (55 s): Returns within 14 days. You pay for return shipping.
+# Time: 55 s in parallel, instead of 95 s one after the other
+# Tokens: 14000 in total, but no single context held more than 6000
+# Shop A: 30 days with free return shipping. Shop B: 14 days, and you pay. Shop A is more generous.
+```
+
+The run shows the whole trade in four numbers:
+
+- **Time:** the job takes as long as the **slowest** sub-agent, 55 seconds, not the sum of all of them, 95.
+- **Context:** each page was read only by its own sub-agent. The lead saw two one-line summaries.
+- **Tokens:** 14,000 in total. A single agent would read the same two pages, but into **one** context that holds both, and it would take 95 seconds. In real systems, every sub-agent also repeats its own instructions, planning and searching, which is why multi-agent runs use more tokens overall.
+- **The merge:** the final answer is built from the summaries alone. If a summary leaves something out, the lead can't know.
+
+## The patterns
+
+There are three common ways to wire agents together.
+
+| Pattern | How it works | Good for |
+| --- | --- | --- |
+| **Supervisor** (orchestrator and workers) | The lead plans, hands out sub-tasks, and merges the results. It stays in control from start to finish | Research, analysis, anything that splits into independent parts |
+| **Agents as tools** | The usual way to build a supervisor: each sub-agent is exposed to the lead's model as a **tool**. Calling the tool runs the sub-agent and returns its result | The same jobs. It reuses normal [tool calling](./tool-calling.mdx) |
+| **Handoffs** | One agent passes **the whole conversation** to a specialist, which then talks to the user directly. A triage agent hands a billing question to the billing agent | Support desks, with different specialists for different topics |
+
+With **agents as tools**, a sub-agent looks to the lead's model like any other tool:
+
+```json
+{
+  "type": "function",
+  "name": "research_agent",
+  "description": "Research ONE narrow question on the web and return a short summary with source links. Give it a specific question, not a whole project.",
+  "parameters": {
+    "type": "object",
+    "properties": {
+      "question": { "type": "string", "description": "The narrow question to research" },
+      "max_searches": { "type": "integer", "description": "Effort budget, from 1 to 10" }
+    },
+    "required": ["question", "max_searches"]
+  }
+}
+```
+
+A fixed sequence of agents, where one always runs after another, isn't really a multi-agent system. It's a **workflow**, and your code decides the order. See [Workflows vs Agents](./workflows-vs-agents.mdx).
+
+## The costs, and the new ways to fail
+
+### More tokens, more money
+
+Every sub-agent has its own system prompt, its own tool definitions, and its own growing context. Five sub-agents doing 10 steps each is 50 model calls, plus the lead's calls. Expect a multi-agent run to cost **several times** a single-agent run, and many times a chat.
+
+### New ways to fail
+
+| Failure | What happens | Defense |
+| --- | --- | --- |
+| **Duplicated work** | Two sub-agents research the same thing | Give each a clear, separate task, with what **not** to cover |
+| **Gaps** | Nobody covers part of the question | The lead checks the results against the plan, and sends a follow-up task |
+| **Conflicting results** | Two sub-agents report different facts | Ask for sources. The lead compares them, or sends a check task |
+| **Lost detail** | A summary leaves out the one fact that mattered | Ask for a structured result format, with the key facts and sources |
+| **Errors that grow** | One sub-agent's mistake becomes the lead's "fact" | Make sub-agents cite sources, and check important claims |
+| **Runaway spawning** | The lead starts 20 sub-agents for a simple question | Scale effort to the question, and set a hard limit on sub-agents and steps |
+
+### Harder to debug
+
+When the answer is wrong, the cause could be in the lead's plan, in any sub-agent's searches, in a summary, or in the merge. You need **tracing** that follows one request through every agent, every model call and every tool call. See [Logging, Tracing and Monitoring](../production/observability.mdx).
+
+## Making it work
+
+What makes the difference, according to teams that run these systems:
+
+- **Describe each sub-task like a brief for a new colleague:** the goal, the boundaries (what's out of scope), the tools to use, and the exact format of the result. A vague task like "research the market" makes sub-agents overlap and wander.
+- **Scale effort to the question.** A simple fact needs one agent and a few tool calls. A broad comparison might need several sub-agents. Put rules like this in the lead's instructions, and back them with hard limits in code.
+- **Ask for structured results,** with sources, so the lead can merge and check them.
+- **Set limits in code:** maximum sub-agents, maximum steps per sub-agent, and a total budget. See [Safe and Reliable Agents](./agent-safety.mdx).
+- **Evaluate the end result,** not each step. Many different paths can reach a good answer. See [Evaluating RAG and Agents](../evals/rag-agent-evals.mdx).
+- **Start with one agent.** Split only when evals show that one agent can't do the job, or is too slow.
+
+## When it fits, and when it doesn't
+
+| Good fit | Poor fit |
+| --- | --- |
+| Broad research: many independent directions to explore | Tightly connected work, where every part depends on decisions made in other parts, like most coding |
+| More material than one context window can hold | Small tasks that one agent finishes in a few steps |
+| Parts that can clearly run in parallel | Cost-sensitive, high-volume features |
+| Many tools that split naturally by area | Work that needs one consistent voice or one shared plan |
+
+The "poor fit" column matters. When parts depend on each other, sub-agents make **conflicting assumptions**: one designs the API one way, another builds the client a different way. Splitting the work only helps when the pieces really are independent.
+
+## Agents from different systems: A2A
+
+Everything above happens **inside your own app**: your lead agent calls your sub-agents like functions. But what if your agent needs to work with an agent that **another company** runs, like a supplier's ordering agent?
+
+That's what **A2A**, the **Agent2Agent protocol**, is for. It's an open standard for agents built by different teams, on different frameworks, to find each other and work together. Each agent publishes an **Agent Card**, a description of what it can do and how to reach it. Other agents can then send it tasks and get results back, without seeing its internals. Google launched A2A in 2025. It's now run under the Linux Foundation, reached version 1.0 in early 2026, and is backed by over 150 organizations.
+
+| | MCP | A2A |
+| --- | --- | --- |
+| Connects | An agent to **tools and data** | An agent to **other agents** |
+| The other side is | A tool server that does what it's told | An independent agent that plans and acts on its own |
+| Example | Your agent reads your GitHub issues | Your travel agent asks an airline's agent to rebook a flight |
+
+Inside one app, you don't need A2A. Plain function calls are simpler. A2A matters when agents cross team or company boundaries. See [MCP](./mcp.mdx) for the tools side.
+
+## In the interview
+
+The usual question is "What are multi-agent systems, and when would you use one?", often followed by "Workflow or agent: how do you choose?". The crisp answers are in [What are multi-agent systems?](../../ai-interviews/questions/agents.mdx#what-are-multi-agent-systems) and [Workflow or agent: how do you choose?](../../ai-interviews/questions/agents.mdx#workflow-or-agent-how-do-you-choose).
+
+<Callout title="Remember this" type="success">
+  - A multi-agent system = a **lead agent** that plans and merges, plus **sub-agents**, each with its own instructions, tools and **clean context**.
+  - Three reasons to split: **parallel work**, **separate contexts** (sub-agents read a lot and return a little), and **specialization**.
+  - It trades money for speed and breadth: multi-agent runs can use **many times** the tokens of a chat. Worth it only for valuable, broad tasks.
+  - Patterns: **supervisor**, usually built as **agents as tools**, and **handoffs** to specialists. A fixed sequence is a **workflow**.
+  - New failures: duplicated work, gaps, conflicts, lost detail, runaway spawning. Use **clear sub-task briefs**, structured results, hard limits, and tracing.
+  - Good fit: broad, parallel research. Poor fit: tightly connected work like most coding, and small tasks. **Start with one agent.**
+  - **A2A** connects agents across companies. **MCP** connects agents to tools.
+</Callout>

@@ -2,9 +2,432 @@
 title: "Streaming Responses"
 description: "Show the answer word by word instead of making people wait."
 icon: Waves
-planned: true
 ---
 
-- Why streaming feels faster
-- How streaming works (server-sent events)
-- Streaming from your server to the browser
+A model writes its answer one token at a time. Without streaming, your app waits until the very last token is written, then shows everything at once: the user stares at a spinner for several seconds. With **streaming**, the API sends each piece of text the moment it's written, and your app shows it straight away. The total time is the same, but the wait feels much shorter. This lesson shows how streaming works on the wire, how to read a stream in code, and how to pass it all the way to a browser, including the parts that break in production.
+
+## Why streaming feels faster
+
+Think of ordering at a restaurant. One kitchen brings all five dishes together after 20 minutes. Another brings each dish as soon as it's ready. Both finish at minute 20, but at the second one you're eating after 3 minutes, and the meal feels quicker.
+
+Two numbers describe the speed of a model's answer:
+
+- **Time to first token (TTFT):** how long before the first piece of text appears. This is mostly the time to read your prompt, so long prompts make it worse.
+- **Tokens per second:** how fast the rest arrives once it starts.
+
+Streaming improves only what the user **feels**: the first token shows up as soon as it exists. Here is the same 400-token answer both ways (illustrative numbers):
+
+| | Without streaming | With streaming |
+| --- | --- | --- |
+| First words on screen | after about 8 seconds | after about 0.5 seconds |
+| Whole answer done | after about 8 seconds | after about 8 seconds |
+| What the user sees meanwhile | A spinner | The answer, being written |
+
+People read at a few words per second. Models write faster than that. So with streaming, the user is reading from the first second, and rarely waits at all.
+
+When **not** to stream, as the [interview answer](../../ai-interviews/questions/production.mdx#streaming-vs-normal-responses) puts it: background jobs that nobody watches, and any output you need **whole** before you can use it, like JSON you must parse and validate, or an answer that must pass a safety check before anyone sees it.
+
+## How streaming works: server-sent events
+
+Normally, an HTTP response is sent in one go. A streamed response stays open, and the server keeps writing to it. The format is **server-sent events (SSE)**: plain text, where each event is a `data:` line, and a blank line ends the event.
+
+A streamed Responses API answer looks like this on the wire (trimmed):
+
+```text
+data: {"type":"response.created","sequence_number":0,"response":{"id":"resp_123","status":"in_progress",...}}
+
+data: {"type":"response.output_text.delta","sequence_number":3,"delta":"Waves",...}
+
+data: {"type":"response.output_text.delta","sequence_number":4,"delta":" fold",...}
+
+data: {"type":"response.output_text.delta","sequence_number":5,"delta":" into foam",...}
+
+data: {"type":"response.completed","sequence_number":8,"response":{"status":"completed","usage":{...},...}}
+```
+
+Each event's data is a JSON object with a **`type`**. Servers usually also send an `event:` line with the same name, but the `type` field is what your code checks. The events you'll use most:
+
+| Event `type` | When it arrives | What you do with it |
+| --- | --- | --- |
+| `response.created` | First | Note the response ID, start a timer |
+| `response.output_text.delta` | Many times: one per small piece of text | **Add `delta` to the text on screen** |
+| `response.output_text.done` | When a block of text is finished | Optional: it holds the full text of that block |
+| `response.completed` | Last, when all went well | Read `usage` from it. Usage only arrives here |
+| `response.incomplete` | Last, when the answer was cut off | Keep the text, and say it's incomplete |
+| `response.failed`, `error` | When something went wrong | Keep the partial text, and offer a retry |
+
+There are many more event types, for reasoning, tool calls and more. For plain text, you can ignore all of them except these. The stream ends with one of the final events above. (Chat Completions streams look different: each chunk carries `choices[0].delta.content`, and the stream ends with a `data: [DONE]` line.)
+
+The SDK reads this text format for you and hands you the events as objects. If you ever have to parse SSE yourself, the hard part is that the network cuts the text at random places, even in the middle of a line. That's a classic coding question: [Parse a Streaming Response](../../ai-interviews/coding-rounds/streaming-parser.mdx).
+
+## Reading the stream in code
+
+Add `stream: true`, and the call returns a stream of events instead of one response. Loop over it:
+
+```js tab="JavaScript" tab-group="lang" noRun
+import OpenAI from "openai";
+
+const client = new OpenAI();
+
+const stream = await client.responses.create({
+    model: process.env.OPENAI_MODEL,
+    input: "Write a haiku about the sea.",
+    stream: true,
+});
+
+for await (const event of stream) {
+    if (event.type === "response.output_text.delta") {
+        process.stdout.write(event.delta); // print each piece as it arrives
+    } else if (event.type === "response.completed") {
+        console.log(`\n(${event.response.usage.output_tokens} output tokens)`);
+    } else if (event.type === "response.incomplete" || event.type === "response.failed" || event.type === "error") {
+        console.log(`\nStopped early: ${event.type}`);
+    }
+}
+// Example output (yours will differ), appearing a few words at a time:
+// Waves fold into foam,
+// the tide keeps its old promise,
+// salt on the cold rocks.
+// (19 output tokens)
+```
+
+```python tab="Python" tab-group="lang"
+import os
+
+from openai import OpenAI
+
+client = OpenAI()
+
+stream = client.responses.create(
+    model=os.environ["OPENAI_MODEL"],
+    input="Write a haiku about the sea.",
+    stream=True,
+)
+
+for event in stream:
+    if event.type == "response.output_text.delta":
+        print(event.delta, end="", flush=True)  # print each piece as it arrives
+    elif event.type == "response.completed":
+        print(f"\n({event.response.usage.output_tokens} output tokens)")
+    elif event.type in ("response.incomplete", "response.failed", "error"):
+        print(f"\nStopped early: {event.type}")
+# Example output (yours will differ), appearing a few words at a time:
+# Waves fold into foam,
+# the tide keeps its old promise,
+# salt on the cold rocks.
+# (19 output tokens)
+```
+
+The logic inside the loop is the same in every app: add up the deltas, and handle the final event. Here it is on a list of sample events, including a stream that breaks halfway, so you can run it:
+
+```js tab="JavaScript" tab-group="lang"
+// Events in the order a streamed response sends them (trimmed to the fields we use).
+const events = [
+    { type: "response.created" },
+    { type: "response.output_text.delta", delta: "Waves" },
+    { type: "response.output_text.delta", delta: " fold" },
+    { type: "response.output_text.delta", delta: " into foam" },
+    { type: "response.output_text.done", text: "Waves fold into foam" },
+    { type: "response.completed", response: { usage: { output_tokens: 5 } } },
+];
+
+// The same stream, but something breaks after two pieces.
+const broken = [
+    { type: "response.created" },
+    { type: "response.output_text.delta", delta: "Waves" },
+    { type: "response.output_text.delta", delta: " fold" },
+    { type: "error", message: "The server had an error while processing your request." },
+];
+
+function handle(events) {
+    let text = "";
+    for (const event of events) {
+        switch (event.type) {
+            case "response.output_text.delta":
+                text += event.delta;
+                console.log(`  show: ${JSON.stringify(text)}`);
+                break;
+            case "response.completed":
+                console.log(`  done: ${event.response.usage.output_tokens} output tokens`);
+                break;
+            case "response.incomplete":
+                console.log("  cut short: keep the text, and say it's incomplete");
+                break;
+            case "response.failed":
+            case "error":
+                console.log("  failed: keep the partial text, and offer a retry");
+                break;
+            // Other events (response.created, output_text.done, ...) aren't needed for plain text.
+        }
+    }
+    return text;
+}
+
+console.log("Normal stream:");
+handle(events);
+console.log("Broken stream:");
+handle(broken);
+// Normal stream:
+//   show: "Waves"
+//   show: "Waves fold"
+//   show: "Waves fold into foam"
+//   done: 5 output tokens
+// Broken stream:
+//   show: "Waves"
+//   show: "Waves fold"
+//   failed: keep the partial text, and offer a retry
+```
+
+```python tab="Python" tab-group="lang"
+import json
+
+# Events in the order a streamed response sends them (trimmed to the fields we use).
+events = [
+    {"type": "response.created"},
+    {"type": "response.output_text.delta", "delta": "Waves"},
+    {"type": "response.output_text.delta", "delta": " fold"},
+    {"type": "response.output_text.delta", "delta": " into foam"},
+    {"type": "response.output_text.done", "text": "Waves fold into foam"},
+    {"type": "response.completed", "response": {"usage": {"output_tokens": 5}}},
+]
+
+# The same stream, but something breaks after two pieces.
+broken = [
+    {"type": "response.created"},
+    {"type": "response.output_text.delta", "delta": "Waves"},
+    {"type": "response.output_text.delta", "delta": " fold"},
+    {"type": "error", "message": "The server had an error while processing your request."},
+]
+
+
+def handle(events):
+    text = ""
+    for event in events:
+        match event["type"]:
+            case "response.output_text.delta":
+                text += event["delta"]
+                print(f"  show: {json.dumps(text)}")
+            case "response.completed":
+                print(f"  done: {event['response']['usage']['output_tokens']} output tokens")
+            case "response.incomplete":
+                print("  cut short: keep the text, and say it's incomplete")
+            case "response.failed" | "error":
+                print("  failed: keep the partial text, and offer a retry")
+            # Other events (response.created, output_text.done, ...) aren't needed for plain text.
+    return text
+
+
+print("Normal stream:")
+handle(events)
+print("Broken stream:")
+handle(broken)
+# Normal stream:
+#   show: "Waves"
+#   show: "Waves fold"
+#   show: "Waves fold into foam"
+#   done: 5 output tokens
+# Broken stream:
+#   show: "Waves"
+#   show: "Waves fold"
+#   failed: keep the partial text, and offer a retry
+```
+
+## From your server to the browser
+
+A web app adds one hop. The API key must never reach the browser ([Your First API Call](./first-api-call.mdx#an-api-key)), so the browser calls **your server**, and your server calls the model. Your server's job is to pass each piece on as soon as it arrives:
+
+```mermaid
+flowchart LR
+  Browser["Browser"]:::client -->|"POST /api/chat"| Server["Your server<br/>(holds the API key)"]:::service -->|"stream: true"| API["Model API"]:::external
+  API -->|"SSE events"| Server -->|"text pieces, as they arrive"| Browser
+```
+
+There are two common ways to send the stream on to the browser. You can forward **SSE events**, which is handy when you also want to send other kinds of events, like "searching...", "tool finished" or the final usage. Or you can send a **plain text stream**: just the text pieces, one after another. The plain text stream is the simplest, and it's what we'll build. Both are normal HTTP responses that stay open, so a one-way stream needs no WebSockets.
+
+### The server
+
+A minimal server: Node's built-in `http` module in JavaScript, and **FastAPI** in Python. Each takes a message, streams the model's answer, and forwards the text pieces as they arrive:
+
+```js tab="JavaScript" tab-group="lang" noRun
+import http from "node:http";
+import OpenAI from "openai";
+
+const client = new OpenAI();
+
+const server = http.createServer(async (req, res) => {
+    if (req.method !== "POST" || req.url !== "/api/chat") {
+        res.writeHead(404).end();
+        return;
+    }
+
+    // 1. Read the browser's message.
+    let body = "";
+    for await (const chunk of req) body += chunk;
+    const { message } = JSON.parse(body);
+
+    // 2. If the browser goes away (the Stop button, a closed tab), cancel the model call.
+    const controller = new AbortController();
+    res.on("close", () => controller.abort());
+
+    // 3. Start a streamed response to the browser.
+    res.writeHead(200, {
+        "Content-Type": "text/plain; charset=utf-8",
+        "Cache-Control": "no-cache",
+        "X-Accel-Buffering": "no", // ask proxies like nginx not to buffer
+    });
+
+    // 4. Stream from the model, and forward each piece of text as it arrives.
+    try {
+        const stream = await client.responses.create(
+            { model: process.env.OPENAI_MODEL, input: message, stream: true },
+            { signal: controller.signal },
+        );
+        for await (const event of stream) {
+            if (event.type === "response.output_text.delta") {
+                res.write(event.delta);
+            }
+        }
+    } catch (error) {
+        if (!controller.signal.aborted) {
+            console.error(error);
+            res.write("\n\n[Sorry, the answer was interrupted. Please try again.]");
+        }
+    }
+    res.end();
+});
+
+server.listen(3000, () => console.log("Listening on http://localhost:3000"));
+```
+
+```python tab="Python" tab-group="lang"
+# Run with: pip install fastapi uvicorn openai
+#           uvicorn server:app --port 3000
+import os
+
+from fastapi import FastAPI
+from fastapi.responses import StreamingResponse
+from openai import AsyncOpenAI
+from pydantic import BaseModel
+
+app = FastAPI()
+client = AsyncOpenAI()  # the async client, so one slow stream doesn't block the others
+
+
+class ChatRequest(BaseModel):
+    message: str
+
+
+@app.post("/api/chat")
+async def chat(request: ChatRequest):
+    async def generate():
+        stream = await client.responses.create(
+            model=os.environ["OPENAI_MODEL"],
+            input=request.message,
+            stream=True,
+        )
+        try:
+            async for event in stream:
+                if event.type == "response.output_text.delta":
+                    yield event.delta
+        finally:
+            await stream.close()  # also runs when the browser disconnects
+
+    return StreamingResponse(
+        generate(),
+        media_type="text/plain; charset=utf-8",
+        headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
+    )
+```
+
+Things to notice:
+
+- **The key stays on the server.** The browser only ever sees text.
+- **Disconnects cancel the model call.** When the user presses Stop or closes the tab, the connection closes, and the server cancels its request to the provider: the `AbortController` in JavaScript, `stream.close()` in Python. Otherwise the model keeps writing tokens nobody will read, and you pay for them.
+- **Errors after the start can't change the status code.** By the time something fails halfway, the browser already got "200 OK". All you can do is send a message inside the stream, like the "interrupted" note above, or a special error event if you stream SSE.
+- In Python, the **async** client matters. A server handles many streams at once, and a blocking call would make every other user wait.
+
+If you'd rather forward SSE events from Python, FastAPI also has a built-in `EventSourceResponse` for that format. In a real JavaScript app, you'd usually write the same handler as a route in your framework, like an Express route or a Next.js route handler. The streaming part is identical.
+
+### The browser
+
+The browser reads the response body piece by piece with `fetch`, and adds each piece to the page. Browsers only run JavaScript, so this part has no Python version:
+
+```js noRun
+const answer = document.querySelector("#answer");
+const stopButton = document.querySelector("#stop");
+
+async function sendMessage(message) {
+    const controller = new AbortController();
+    stopButton.onclick = () => controller.abort(); // the Stop button cancels the request
+    answer.textContent = "";
+
+    try {
+        const response = await fetch("/api/chat", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ message }),
+            signal: controller.signal,
+        });
+        if (!response.ok) throw new Error(`HTTP ${response.status}`);
+
+        const reader = response.body.pipeThrough(new TextDecoderStream()).getReader();
+        while (true) {
+            const { done, value } = await reader.read();
+            if (done) break;
+            answer.textContent += value; // add each piece as it arrives
+        }
+    } catch (error) {
+        if (error.name === "AbortError") {
+            answer.textContent += " [stopped]";
+        } else {
+            answer.textContent += " [Something went wrong. Please try again.]";
+        }
+    }
+}
+```
+
+`TextDecoderStream` turns the raw bytes into text, and it correctly handles a character whose bytes are split between two pieces, like an emoji or an accented letter. A full chat screen in React, with message history and a typing indicator, is built in [A Streaming Chat UI in React](../build-it/chat-ui.mdx), and the user-experience side is in [Building AI User Interfaces](../production/ai-ui.mdx).
+
+## What goes wrong in production
+
+Streaming works on your laptop and then breaks after deploying. These are the usual reasons:
+
+| Problem | What you see | Fix |
+| --- | --- | --- |
+| **A proxy buffers the response** (nginx, a load balancer, a CDN) | Nothing for 8 seconds, then the whole answer at once | Turn buffering off for this route. The `X-Accel-Buffering: no` header does it for nginx |
+| **Compression buffers it** | The same: it arrives in one lump | Don't compress streamed responses, or make sure the compressor flushes each piece |
+| **A serverless platform buffers or cuts it off** | No streaming, or answers cut off after a time limit | Use the platform's streaming support, and check its time limit |
+| **The connection idles out** | The stream dies during a long pause, like a slow tool call | Send a small keep-alive now and then (an SSE comment line, `: ping`) |
+| **The model call never starts** | A spinner forever | A **first-token timeout**, plus a timeout for long gaps between pieces. See [the interview answer on timeouts](../../ai-interviews/questions/production.mdx#how-do-you-handle-llm-api-timeouts) |
+| **It fails halfway** | Half an answer | Keep the partial text, say it was interrupted, and offer a retry. A retry starts the answer again from the beginning |
+
+Two more things to plan for:
+
+- **Checking the output is harder.** The user sees text before you've seen the whole answer. If an answer must be checked first, check it in pieces as it streams, or don't stream that kind of answer.
+- **Measure TTFT in production.** It's the number users feel. Long prompts, slow tools before the model call, and cold servers all make it worse.
+
+## Other providers
+
+Every major API streams over SSE. The event names differ, so this is where provider-specific code shows up:
+
+| Provider | Request | Text arrives in |
+| --- | --- | --- |
+| **OpenAI Responses** | `stream: true` | `response.output_text.delta` events. Ends with `response.completed` |
+| **OpenAI Chat Completions** | `stream: true` | Chunks with `choices[0].delta.content`. Ends with `data: [DONE]` |
+| **Anthropic** (Claude) | `stream: true` | `content_block_delta` events with a `text_delta`. Ends with `message_stop` |
+| **Google** (Gemini) | The streaming version of the generate call | Chunks of partial responses, each with a piece of text |
+
+The SDKs hide the wire format, but you'll still write a small switch like the one above for each provider. That's one reason teams put an LLM gateway or a library in front of providers.
+
+## In the interview
+
+"How would you implement streaming AI responses in a web application?" is [Common Interview Questions #13](../../ai-interviews/common-questions.mdx#q13). The strong answer names all three hops (model → your server → browser), keeps the key on the server, and covers the Stop button and buffering proxies. "Streaming vs normal responses" is in [Cost, Speed and Scale](../../ai-interviews/questions/production.mdx#streaming-vs-normal-responses).
+
+<Callout title="Remember this" type="success">
+  - Streaming doesn't make the answer faster. It cuts the **time to first token**, which is the wait users feel.
+  - The API streams **server-sent events**: `data:` lines with a JSON `type`. For text, add up the `response.output_text.delta` pieces, and read usage from `response.completed`.
+  - Always handle the endings: **completed**, **incomplete** (cut off) and **failed/error** (keep the partial text, offer a retry).
+  - Web apps: **browser → your server (holds the key) → model**. The server forwards each piece as it arrives.
+  - When the user stops or leaves, **cancel the model call**, or you pay for tokens nobody reads.
+  - In production, look for **buffering** (proxies, compression, serverless), add **first-token and gap timeouts**, and don't stream answers you must check whole first.
+</Callout>

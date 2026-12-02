@@ -2,9 +2,404 @@
 title: "Distillation and Small Models"
 description: "Teaching a small, cheap model to copy a big one."
 icon: Minimize2
-planned: true
 ---
 
-- Teacher and student
-- Why small models win on cost and speed
-- When to try it
+The biggest models are good at almost everything, and you pay for all of it on every request, even when your app only ever asks them to do one small job, like sorting tickets or pulling fields out of invoices. At a few hundred requests a day, nobody cares. At a few million, the bill and the waiting time start to matter. **Distillation** is the standard fix: let the big model do the job well for a while, collect its answers, and train a small model to copy them. This lesson covers the teacher and the student, why small models win on cost and speed, the distillation process step by step, the math that says whether it pays off, and when not to bother. It builds on [Preparing Training Data](./training-data.mdx) and [How Fine-Tuning Works](./how-fine-tuning-works.mdx).
+
+## Teacher and student
+
+**Knowledge distillation** means training a small model, the **student**, on the outputs of a big model, the **teacher**.
+
+Think of a senior engineer who writes worked solutions for one kind of problem, and a junior who studies hundreds of them. The junior won't match the senior in general. But on **that one kind of problem**, after enough worked examples, the junior can get very close, and works faster and costs less.
+
+```mermaid
+flowchart LR
+  Inputs["Real inputs<br/>from your app"]:::client --> Teacher["Teacher:<br/>big model,<br/>careful prompt"]:::service --> Data[("Training data:<br/>inputs + teacher answers")]:::db --> Student["Student:<br/>small model,<br/>fine-tuned"]:::service
+```
+
+The student doesn't learn everything the teacher knows. It learns **the teacher's behavior on your task**: given inputs like these, give answers like those. That's why distillation works best for narrow jobs.
+
+### Two ways a student can learn
+
+| | Learning from the answers | Learning from the probabilities |
+| --- | --- | --- |
+| **What the student sees** | The teacher's final text: "billing" | The teacher's whole probability list for each next token: "billing 85%, refund 12%, account 3%" |
+| **How it trains** | Ordinary [supervised fine-tuning](./how-fine-tuning-works.mdx) on the teacher's answers | It's trained to match the teacher's probabilities, token by token |
+| **What you need** | Just the teacher's answers. Any model you can call through an API works | The teacher's internals, and usually the same tokenizer. Only possible with open-weight models |
+| **Who does it** | You, as an AI engineer | Mostly the labs, to make small models in a family from their big one |
+
+Learning from probabilities gives more information per example. "billing 85%, refund 12%" also tells the student that refund was a reasonable second guess, while a plain "billing" doesn't. These probability lists are often called **soft labels**, and the single right answer a **hard label**. But you only get soft labels from a model you run yourself. In practice, when an AI engineer says "we distilled the model", they almost always mean the first kind: **fine-tuning a small model on a big model's answers**.
+
+The teacher's answers can include its reasoning, too. Training a student on a reasoning model's step-by-step solutions is how DeepSeek made its small "R1-Distill" models. They are small open models, fine-tuned on reasoning written by the big DeepSeek-R1 model, and afterwards they reasoned far better than before.
+
+## Why small models win
+
+Distillation saves money in two ways at once, and the second is easy to miss.
+
+| | Big model, long prompt | Small distilled model |
+| --- | --- | --- |
+| **Price per token** | High | Often ten times lower, or more |
+| **Tokens per request** | Long instructions, rules and examples, sent on **every** request | A short prompt: the rules are now in the weights |
+| **Speed** | Slower: a later first token, fewer tokens per second | Faster on both. See [latency](../llm-apis/tokens-cost-latency.mdx#latency-why-answers-take-time) |
+| **Where it can run** | The provider's API | An API, your own servers, or even a laptop or phone. See [Running Models on Your Own Machine](../llm-apis/open-models-locally.mdx) |
+| **What it's good at** | Almost anything | Your task, and not much else |
+
+The first saving is the **price per token**. The second is **fewer tokens**: a big model often needs 1,500 tokens of instructions and examples to do the task well, while the student, trained on thousands of examples, needs one line. Multiply the two, and the cost per request can drop by **twenty times or more**.
+
+Speed is often the real reason. A student that answers in 200 milliseconds instead of 2 seconds can sit inside a search box, a form, or a pipeline that runs millions of times a night.
+
+## The distillation process, step by step
+
+```mermaid
+flowchart LR
+  Collect["1. Collect<br/>real inputs"]:::client --> Answer["2. Teacher<br/>answers them"]:::service --> Filter["3. Filter:<br/>keep only<br/>good answers"]:::service --> Train["4. Fine-tune<br/>the student"]:::service --> Test["5. Test student<br/>vs teacher"]:::service --> Ship["6. Ship,<br/>with a fallback"]:::client
+  Test -->|"not good enough"| Collect
+```
+
+### 1. Collect real inputs
+
+Take a few thousand **real inputs** from your logs, with personal data removed. Real inputs matter more than anything else in this process: the student will only be good at the kinds of inputs it trains on. If 20% of real tickets are in Spanish, about 20% of the inputs should be too. See [Preparing Training Data](./training-data.mdx#quality-beats-quantity).
+
+### 2. Let the teacher answer
+
+Give the teacher **your best setup**: the strongest model, a long careful prompt, examples, and even extra reasoning effort. It doesn't matter that this is slow and expensive, because it only runs once per training example, not on every user request.
+
+The key trick is in what you **save**. The teacher gets the long prompt, but each training example gets the **short** prompt the student will use in production. The student learns to behave as if it had read all the rules, without anyone sending them:
+
+```js tab="JavaScript" tab-group="lang" noRun
+import OpenAI from "openai";
+
+const client = new OpenAI();
+
+// The teacher gets the long, careful prompt: rules, tricky cases, and the exact output format.
+const TEACHER_PROMPT = `Sort the support ticket into exactly one category: billing, bug, account or refund.
+Rules:
+- A wrong or extra charge is billing. Asking for money back for an order is refund.
+- Login, password, email and account deletion are account.
+- Something in the app not working is bug.
+Answer with the category name only, in lowercase.`;
+
+// The student is trained with a short prompt, and uses the same one in production.
+const STUDENT_PROMPT = "Sort the support ticket into one category.";
+
+// Real inputs from your logs, with personal data removed.
+const tickets = ["I was charged twice this month.", "The export button does nothing."];
+
+for (const ticket of tickets) {
+    const response = await client.responses.create({
+        model: process.env.OPENAI_MODEL, // your strongest model: the teacher
+        instructions: TEACHER_PROMPT,
+        input: ticket,
+    });
+    // One training example, in the format from Preparing Training Data.
+    const example = {
+        messages: [
+            { role: "system", content: STUDENT_PROMPT },
+            { role: "user", content: ticket },
+            { role: "assistant", content: response.output_text.trim() },
+        ],
+    };
+    console.log(JSON.stringify(example)); // save these lines as teacher-answers.jsonl
+}
+// Example output (yours will differ):
+// {"messages":[{"role":"system","content":"Sort the support ticket into one category."},{"role":"user","content":"I was charged twice this month."},{"role":"assistant","content":"billing"}]}
+// {"messages":[{"role":"system","content":"Sort the support ticket into one category."},{"role":"user","content":"The export button does nothing."},{"role":"assistant","content":"bug"}]}
+```
+
+```python tab="Python" tab-group="lang"
+import json
+import os
+
+from openai import OpenAI
+
+client = OpenAI()
+
+# The teacher gets the long, careful prompt: rules, tricky cases, and the exact output format.
+TEACHER_PROMPT = """Sort the support ticket into exactly one category: billing, bug, account or refund.
+Rules:
+- A wrong or extra charge is billing. Asking for money back for an order is refund.
+- Login, password, email and account deletion are account.
+- Something in the app not working is bug.
+Answer with the category name only, in lowercase."""
+
+# The student is trained with a short prompt, and uses the same one in production.
+STUDENT_PROMPT = "Sort the support ticket into one category."
+
+# Real inputs from your logs, with personal data removed.
+tickets = ["I was charged twice this month.", "The export button does nothing."]
+
+for ticket in tickets:
+    response = client.responses.create(
+        model=os.environ["OPENAI_MODEL"],  # your strongest model: the teacher
+        instructions=TEACHER_PROMPT,
+        input=ticket,
+    )
+    # One training example, in the format from Preparing Training Data.
+    example = {
+        "messages": [
+            {"role": "system", "content": STUDENT_PROMPT},
+            {"role": "user", "content": ticket},
+            {"role": "assistant", "content": response.output_text.strip()},
+        ]
+    }
+    print(json.dumps(example))  # save these lines as teacher-answers.jsonl
+# Example output (yours will differ):
+# {"messages": [{"role": "system", "content": "Sort the support ticket into one category."}, {"role": "user", "content": "I was charged twice this month."}, {"role": "assistant", "content": "billing"}]}
+# {"messages": [{"role": "system", "content": "Sort the support ticket into one category."}, {"role": "user", "content": "The export button does nothing."}, {"role": "assistant", "content": "bug"}]}
+```
+
+If your app already runs on the big model, you may be able to skip this step: your logs already hold the teacher's answers to real inputs. You still need step 3.
+
+### 3. Filter: keep only the good answers
+
+The student copies the teacher's mistakes as faithfully as its good answers. So don't train on everything the teacher wrote. Filter it:
+
+- **Checks in code:** is the answer one of the allowed labels? Is it valid JSON that matches the schema?
+- **Agreement:** ask the teacher the same question 3 times. Its answers are [sampled](../how-llms-work/sampling-and-temperature.mdx), so they can differ. When it gives the same answer at least 2 times out of 3, the answer is probably solid. When it doesn't, the input is genuinely hard or unclear, and a person should decide. This is called **self-consistency**.
+- **A judge** for free-text answers: an [LLM judge](../evals/grading.mdx#an-llm-as-the-judge) with a rubric scores each answer, and low scores are dropped.
+- **People** review a random sample, and fix the cases sent to them.
+
+Here are the first two checks, on five tickets the teacher answered three times each:
+
+```js tab="JavaScript" tab-group="lang"
+const LABELS = ["billing", "bug", "account", "refund"];
+
+// The teacher answered each ticket 3 times. Its answers are sampled, so they can differ.
+const teacherRuns = [
+    { ticket: "I was charged twice this month.", answers: ["billing", "billing", "billing"] },
+    { ticket: "You charged me after I cancelled.", answers: ["billing", "refund", "billing"] },
+    { ticket: "The export button does nothing.", answers: ["bug", "bug", "bug"] },
+    { ticket: "My invoice shows the wrong company name.", answers: ["account", "billing", "refund"] },
+    { ticket: "Please delete my account.", answers: ["Account deletion", "account", "account"] },
+];
+
+const kept = [];
+for (const { ticket, answers } of teacherRuns) {
+    // Check 1, in code: ignore answers that aren't one of our labels.
+    const valid = answers.filter((a) => LABELS.includes(a));
+    // Check 2, agreement: keep the label only if at least 2 of the 3 answers agree on it.
+    const votes = {};
+    for (const a of valid) votes[a] = (votes[a] ?? 0) + 1;
+    const [best, count] = Object.entries(votes).sort((x, y) => y[1] - x[1])[0] ?? ["-", 0];
+    if (count >= 2) {
+        kept.push({ ticket, label: best });
+        console.log(`keep    ${best.padEnd(8)} (${count} of 3)  ${ticket}`);
+    } else {
+        console.log(`review  ${"?".padEnd(8)} (${count} of 3)  ${ticket}`);
+    }
+}
+console.log(`Kept ${kept.length} of ${teacherRuns.length}. The rest go to a person.`);
+// keep    billing  (3 of 3)  I was charged twice this month.
+// keep    billing  (2 of 3)  You charged me after I cancelled.
+// keep    bug      (3 of 3)  The export button does nothing.
+// review  ?        (1 of 3)  My invoice shows the wrong company name.
+// keep    account  (2 of 3)  Please delete my account.
+// Kept 4 of 5. The rest go to a person.
+```
+
+```python tab="Python" tab-group="lang"
+LABELS = ["billing", "bug", "account", "refund"]
+
+# The teacher answered each ticket 3 times. Its answers are sampled, so they can differ.
+teacher_runs = [
+    {"ticket": "I was charged twice this month.", "answers": ["billing", "billing", "billing"]},
+    {"ticket": "You charged me after I cancelled.", "answers": ["billing", "refund", "billing"]},
+    {"ticket": "The export button does nothing.", "answers": ["bug", "bug", "bug"]},
+    {"ticket": "My invoice shows the wrong company name.", "answers": ["account", "billing", "refund"]},
+    {"ticket": "Please delete my account.", "answers": ["Account deletion", "account", "account"]},
+]
+
+kept = []
+for run in teacher_runs:
+    ticket = run["ticket"]
+    # Check 1, in code: ignore answers that aren't one of our labels.
+    valid = [a for a in run["answers"] if a in LABELS]
+    # Check 2, agreement: keep the label only if at least 2 of the 3 answers agree on it.
+    votes = {}
+    for a in valid:
+        votes[a] = votes.get(a, 0) + 1
+    best, count = max(votes.items(), key=lambda item: item[1], default=("-", 0))
+    if count >= 2:
+        kept.append({"ticket": ticket, "label": best})
+        print(f"keep    {best:<8} ({count} of 3)  {ticket}")
+    else:
+        print(f"review  {'?':<8} ({count} of 3)  {ticket}")
+print(f"Kept {len(kept)} of {len(teacher_runs)}. The rest go to a person.")
+# keep    billing  (3 of 3)  I was charged twice this month.
+# keep    billing  (2 of 3)  You charged me after I cancelled.
+# keep    bug      (3 of 3)  The export button does nothing.
+# review  ?        (1 of 3)  My invoice shows the wrong company name.
+# keep    account  (2 of 3)  Please delete my account.
+# Kept 4 of 5. The rest go to a person.
+```
+
+Don't just throw the "review" cases away. They're the hardest inputs, and a student that never sees them will be weakest exactly there. Have a person label them, and keep them. Then run the [line checker](./training-data.mdx#check-every-line-before-you-upload) and the [split](./training-data.mdx#split-by-group-the-same-way-every-time) from the previous lesson.
+
+### 4. Fine-tune the student
+
+This is ordinary supervised fine-tuning, usually with **LoRA** on a small open-weight model: see [How Fine-Tuning Works](./how-fine-tuning-works.mdx). Distillation usually needs **more** examples than teaching a format or tone, often thousands, because the student is learning a skill it didn't have, not just a style.
+
+### 5. Test the student against the teacher
+
+On a held-out test set, compare three setups on the **same** cases:
+
+| Setup | Why it's in the test |
+| --- | --- |
+| The **teacher** with its long prompt | The bar to reach |
+| The **small model with a good prompt**, no fine-tuning | If this already passes, you didn't need to distill |
+| The **student** | The candidate |
+
+Decide the bar before you look at the results, for example "within 2 points of the teacher, in every category". And label the test set with **checked, correct answers**, not just the teacher's answers. If the test answers come from the teacher, a high score only proves the student copies the teacher well, including its mistakes.
+
+### 6. Ship, with a fallback
+
+A student is weakest on inputs unlike its training data. A common setup sends most requests to the student and the rest to the teacher. The rest can be inputs that look unusual, cases where the student's answer fails a check, or cases where its confidence is low. This is **routing**, covered in [Choosing a Model](../llm-apis/choosing-a-model.mdx#routing-different-models-for-different-requests) and [Keeping Costs Down](../production/cost.mdx). Then watch quality in production, and repeat the process when the inputs drift or a better teacher comes out.
+
+### Where to do it today
+
+OpenAI used to offer this whole loop on its own platform: saving production answers, running evals on them and fine-tuning a smaller model. That's being shut down. The Evals API closed on November 30, 2026, and no new self-serve fine-tuning jobs can be started from December 15, 2026. So today you assemble the loop yourself:
+
+- **Teacher:** any strong model you can call through an API, from any provider.
+- **Student:** usually a small open-weight model, trained with LoRA using Hugging Face's TRL library on your own GPU, or through a hosted fine-tuning service. Google Vertex AI can also tune smaller Gemini models.
+- **Serving:** run the student with vLLM or Ollama, and call it with the same OpenAI SDK by changing `OPENAI_BASE_URL`, as in [Running Models on Your Own Machine](../llm-apis/open-models-locally.mdx#use-it-from-your-code-with-the-openai-sdk).
+- **Rules:** check the teacher provider's terms, because some limit using their outputs to train other models. Also check the student's licence.
+
+## Is it worth it? The break-even math
+
+Distilling costs real money and time up front, and saves a little on every request. So whether it pays off depends almost entirely on **volume**. Here is the math with made-up but realistic numbers:
+
+```js tab="JavaScript" tab-group="lang"
+// Made-up prices (dollars per million tokens), to show the shape of the math.
+const teacher = { inputPrice: 2.5, outputPrice: 10, inputTokens: 2000, outputTokens: 200 }; // big model, long prompt
+const student = { inputPrice: 0.2, outputPrice: 0.8, inputTokens: 300, outputTokens: 200 }; // small model, short prompt
+
+function costPerRequest(m) {
+    return (m.inputTokens * m.inputPrice + m.outputTokens * m.outputPrice) / 1_000_000;
+}
+
+// One-off costs of distilling.
+const oneOff = {
+    teacherAnswers: 5000 * costPerRequest(teacher), // the teacher answers 5,000 real inputs
+    training: 50, // the fine-tuning job
+    engineering: 5 * 600, // 5 days of an engineer's time: usually the biggest part
+};
+const upkeepPerDay = 10; // evals, retraining now and then, hosting the student
+
+const oneOffTotal = Object.values(oneOff).reduce((sum, x) => sum + x, 0);
+const money = (x) => "$" + Math.round(x).toLocaleString("en-US");
+console.log(`teacher: $${costPerRequest(teacher).toFixed(5)} per request`);
+console.log(`student: $${costPerRequest(student).toFixed(5)} per request`);
+console.log(`one-off cost: ${money(oneOffTotal)}`);
+
+for (const perDay of [500, 5000, 50000]) {
+    const savedPerDay = perDay * (costPerRequest(teacher) - costPerRequest(student)) - upkeepPerDay;
+    const label = `${perDay.toLocaleString("en-US")} requests a day:`.padEnd(25);
+    if (savedPerDay <= 0) {
+        console.log(`${label} never pays back`);
+    } else {
+        const days = Math.ceil(oneOffTotal / savedPerDay);
+        const firstYear = savedPerDay * 365 - oneOffTotal;
+        console.log(`${label} pays back in ${days} days, first year ${money(firstYear)}`);
+    }
+}
+// teacher: $0.00700 per request
+// student: $0.00022 per request
+// one-off cost: $3,085
+// 500 requests a day:       never pays back
+// 5,000 requests a day:     pays back in 130 days, first year $5,639
+// 50,000 requests a day:    pays back in 10 days, first year $117,000
+```
+
+```python tab="Python" tab-group="lang"
+import math
+
+# Made-up prices (dollars per million tokens), to show the shape of the math.
+teacher = {"input_price": 2.5, "output_price": 10, "input_tokens": 2000, "output_tokens": 200}  # big model, long prompt
+student = {"input_price": 0.2, "output_price": 0.8, "input_tokens": 300, "output_tokens": 200}  # small model, short prompt
+
+
+def cost_per_request(m):
+    return (m["input_tokens"] * m["input_price"] + m["output_tokens"] * m["output_price"]) / 1_000_000
+
+
+# One-off costs of distilling.
+one_off = {
+    "teacher_answers": 5000 * cost_per_request(teacher),  # the teacher answers 5,000 real inputs
+    "training": 50,  # the fine-tuning job
+    "engineering": 5 * 600,  # 5 days of an engineer's time: usually the biggest part
+}
+upkeep_per_day = 10  # evals, retraining now and then, hosting the student
+
+one_off_total = sum(one_off.values())
+
+
+def money(x):
+    return f"${round(x):,}"
+
+
+print(f"teacher: ${cost_per_request(teacher):.5f} per request")
+print(f"student: ${cost_per_request(student):.5f} per request")
+print(f"one-off cost: {money(one_off_total)}")
+
+for per_day in [500, 5000, 50000]:
+    saved_per_day = per_day * (cost_per_request(teacher) - cost_per_request(student)) - upkeep_per_day
+    label = f"{per_day:,} requests a day:".ljust(25)
+    if saved_per_day <= 0:
+        print(f"{label} never pays back")
+    else:
+        days = math.ceil(one_off_total / saved_per_day)
+        first_year = saved_per_day * 365 - one_off_total
+        print(f"{label} pays back in {days} days, first year {money(first_year)}")
+# teacher: $0.00700 per request
+# student: $0.00022 per request
+# one-off cost: $3,085
+# 500 requests a day:       never pays back
+# 5,000 requests a day:     pays back in 130 days, first year $5,639
+# 50,000 requests a day:    pays back in 10 days, first year $117,000
+```
+
+Three lessons hide in these numbers:
+
+- **The student is about 30 times cheaper per request.** Lower prices and a shorter prompt multiply together.
+- **People's time is the biggest one-off cost**, not the teacher's answers or the training job. And the upkeep never stops: someone has to re-run evals and retrain when things change.
+- **Volume decides.** At 500 requests a day, the savings never cover the upkeep. At 50,000, it pays back in under two weeks.
+
+Money isn't the only reason, though. If the big model is simply **too slow** for the feature, or the data **can't leave your servers**, a distilled student can be worth it at any volume.
+
+## When to try it, and when not to
+
+| Try distillation when... | Skip it when... |
+| --- | --- |
+| The task is **narrow and stable**: the same kind of input, the same kind of output | The task or its rules **change often**. Every change means distilling again |
+| **Volume is high**, and the cost or speed of the big model hurts | Volume is low. The math above never pays back |
+| A big model with a good prompt **already does it well**, and you can prove it with evals | Even the big model struggles. The student can't beat its teacher |
+| You need it **fast**, **on your own servers**, or **on a device** | The task needs broad knowledge or open-ended reasoning, which small models lack |
+| You have an **eval set** to compare student and teacher | You can't measure quality. Then you can't tell if the student is good enough |
+
+And try the cheaper options **first**, in this order:
+
+1. **A small model with a good prompt.** Often it's already good enough. See [Choosing a Model](../llm-apis/choosing-a-model.mdx#try-it-pick-the-cheapest-model-that-passes).
+2. **Prompt caching** for the long, fixed part of the big model's prompt. It cuts the cost of those tokens without any training. See [Prompt Caching](../llm-apis/prompt-caching.mdx#how-much-it-saves).
+3. **Distillation**, when volume is high and the first two aren't enough.
+
+### How it goes wrong
+
+- **The student copies the teacher's mistakes.** Filtering in step 3 is the defense.
+- **It breaks on unusual inputs.** Inputs unlike the training data get poor answers, so keep the teacher as a fallback.
+- **The world moves.** New products, new questions and new rules make the student's training go stale. Watch production quality, and plan to retrain.
+- **A misleading test.** A test set labeled by the teacher only measures copying. Use checked answers.
+- **A better big model arrives.** Next year's small model with a plain prompt may beat your student. Re-check before you invest in retraining.
+
+## In the interview
+
+Distillation comes up as the last step in cost questions: "how would you cut the cost of a high-volume feature?" and "when should you use a pretrained model as it is?". Explain teacher and student, the two savings (price per token and a shorter prompt), filtering the teacher's answers, testing on checked answers, and that it only pays off at high volume. See [When should you use a pretrained model?](../../ai-interviews/questions/fine-tuning.mdx#when-should-you-use-a-pretrained-model), [How do you reduce token costs?](../../ai-interviews/questions/production.mdx#how-do-you-reduce-token-costs) and [Common Interview Questions #10](../../ai-interviews/common-questions.mdx#q10).
+
+<Callout title="Remember this" type="success">
+  - **Distillation**: a big **teacher** model's answers become training data for a small **student** model, so the student copies the teacher's behavior on **one narrow task**.
+  - Learning from the teacher's **answers** is just fine-tuning, and works with any API model. Learning from its **probabilities** (soft labels) needs the teacher's internals.
+  - Two savings multiply: a **cheaper model** and a **much shorter prompt**, because the rules move into the weights. The student is also much **faster**.
+  - The process: **real inputs, teacher answers (long prompt in, short prompt saved), filter, fine-tune, test against the teacher, ship with a fallback**.
+  - **Filter** the teacher's answers, with checks in code, agreement across runs, judges and people. The student copies mistakes too.
+  - Test on **checked answers**, not the teacher's. Otherwise you only measure copying.
+  - It pays off at **high volume** on a **stable** task. Try a small model with a good prompt and prompt caching first.
+</Callout>

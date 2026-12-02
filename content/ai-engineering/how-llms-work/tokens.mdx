@@ -2,10 +2,319 @@
 title: "Tokens"
 description: "Models read text in small chunks called tokens, and you pay per token."
 icon: Puzzle
-planned: true
 ---
 
-- Splitting text into tokens
-- Why tokens decide cost and limits
-- Why models struggle to count letters
-- Tokens in other languages, numbers and code
+You type words, but the model never sees them. Before your text reaches the model, a **tokenizer** cuts it into small chunks called **tokens** and turns each one into a number. The model reads those numbers, predicts the number of the next token, and the tokenizer turns that number back into text. Almost everything practical about LLMs is counted in tokens: what you pay, how much fits in one request, how fast the answer arrives, and even some of the strange mistakes models make.
+
+## What a token is
+
+A **token** is a chunk of text: usually a common word, a piece of a longer word, a punctuation mark, or a space plus a word. Here is how one widely used OpenAI tokenizer (`cl100k_base`) splits some text:
+
+| Text | Tokens | Count |
+| --- | --- | --- |
+| `Hello world` | `Hello` · ` world` | 2 |
+| `tokenization` | `token` · `ization` | 2 |
+| `unbelievable` | `un` · `belie` · `vable` | 3 |
+| `HELLO` | `HEL` · `LO` | 2 |
+| `2026-11-30` | `202` · `6` · `-` · `11` · `-` · `30` | 6 |
+
+A few things to notice:
+
+- **Spaces belong to tokens.** The second token of "Hello world" is ` world`, with its space in front. `Hello` and ` Hello` are two different tokens.
+- **Common words are one token.** "Hello" is common, so it's a single token. Shouting "HELLO" is rarer, so it takes two.
+- **Rare words are split into pieces.** "unbelievable" becomes three pieces the tokenizer knows.
+
+Each token has an **ID**, its position in a fixed list called the **vocabulary**. In this tokenizer, `Hello` is 9906 and ` world` is 1917. Vocabularies hold from tens of thousands to a few hundred thousand tokens.
+
+### The round trip
+
+The model only ever works with IDs:
+
+```mermaid
+flowchart LR
+  Text["'Hello world'"]:::client --> Tok["Tokenizer"]:::service --> IDs["IDs: 9906, 1917"]:::service --> LLM["LLM"]:::external --> Next["Next ID"]:::service --> Detok["Tokenizer"]:::service --> Out["Text"]:::client
+```
+
+So when people say "the model predicts the next word", it really predicts the next **token ID**.
+
+## Why not letters, or whole words?
+
+Why chunks? Why not feed the model single letters, or whole words? Each choice has a cost:
+
+| Split text into | Vocabulary size | The problem |
+| --- | --- | --- |
+| Single letters | Tiny, about 100 | Texts become very long. A page is thousands of steps, so the model is slow, and it must learn words from scratch |
+| Whole words | Huge, millions | A word it never saw, a typo or a new name can't be written at all |
+| **Pieces of words (tokens)** | Medium, about 100,000 | The middle ground: common words are one token, and rare words are built from pieces |
+
+Tokens give you the best of both. Text stays short, and **any** text can still be written, because the worst case is falling back to smaller pieces.
+
+## How a tokenizer learns its pieces
+
+Who decides that "ization" is a token? Nobody does by hand. The tokenizer **learns** its pieces from a large amount of text, before the model itself is trained. The most common method is **byte-pair encoding (BPE)**:
+
+1. Start with every word split into single characters.
+2. Count every pair of neighboring pieces. Find the most common pair.
+3. **Merge** that pair into one new piece, everywhere it appears. Remember the merge.
+4. Repeat until the vocabulary is big enough.
+
+Here is a tiny BPE trainer. It learns 6 merges from 16 words, then uses them to split words:
+
+```js tab="JavaScript" tab-group="lang"
+// A tiny training text. Real tokenizers learn from billions of words.
+const corpus = "low low low low low lower lower newest newest newest newest newest newest widest widest widest";
+
+// Count each word, and start with every word split into single letters.
+const wordCounts = new Map();
+for (const word of corpus.split(" ")) {
+    wordCounts.set(word, (wordCounts.get(word) ?? 0) + 1);
+}
+let words = [...wordCounts].map(([word, count]) => ({ parts: [...word], count }));
+
+// Count how often each pair of neighboring pieces appears.
+function countPairs() {
+    const pairs = new Map();
+    for (const { parts, count } of words) {
+        for (let i = 0; i < parts.length - 1; i++) {
+            const pair = parts[i] + " " + parts[i + 1];
+            pairs.set(pair, (pairs.get(pair) ?? 0) + count);
+        }
+    }
+    return pairs;
+}
+
+// Join every place where piece a is followed by piece b.
+function mergePair(parts, a, b) {
+    const merged = [];
+    for (let i = 0; i < parts.length; i++) {
+        if (parts[i] === a && parts[i + 1] === b) {
+            merged.push(a + b);
+            i++; // skip b, it's now part of the new piece
+        } else {
+            merged.push(parts[i]);
+        }
+    }
+    return merged;
+}
+
+// Training: merge the most common pair, six times.
+const merges = [];
+for (let step = 1; step <= 6; step++) {
+    const pairs = countPairs();
+    let best = null;
+    for (const [pair, count] of pairs) {
+        if (best === null || count > pairs.get(best)) best = pair;
+    }
+    const [a, b] = best.split(" ");
+    merges.push([a, b]);
+    words = words.map(({ parts, count }) => ({ parts: mergePair(parts, a, b), count }));
+    console.log(`merge ${step}: ${a} + ${b} -> ${a + b}  (seen ${pairs.get(best)} times)`);
+}
+
+// Tokenizing: split a word into letters, then apply the merges in the order they were learned.
+function tokenize(word) {
+    let parts = [...word];
+    for (const [a, b] of merges) {
+        parts = mergePair(parts, a, b);
+    }
+    return parts.join(" | ");
+}
+
+console.log("newest ->", tokenize("newest"));
+console.log("lowest ->", tokenize("lowest"));
+console.log("slow ->", tokenize("slow"));
+// merge 1: e + s -> es  (seen 9 times)
+// merge 2: es + t -> est  (seen 9 times)
+// merge 3: l + o -> lo  (seen 7 times)
+// merge 4: lo + w -> low  (seen 7 times)
+// merge 5: n + e -> ne  (seen 6 times)
+// merge 6: ne + w -> new  (seen 6 times)
+// newest -> new | est
+// lowest -> low | est
+// slow -> s | low
+```
+
+```python tab="Python" tab-group="lang"
+# A tiny training text. Real tokenizers learn from billions of words.
+corpus = "low low low low low lower lower newest newest newest newest newest newest widest widest widest"
+
+# Count each word, and start with every word split into single letters.
+word_counts = {}
+for word in corpus.split(" "):
+    word_counts[word] = word_counts.get(word, 0) + 1
+words = [(list(word), count) for word, count in word_counts.items()]
+
+
+# Count how often each pair of neighboring pieces appears.
+def count_pairs():
+    pairs = {}
+    for parts, count in words:
+        for a, b in zip(parts, parts[1:]):
+            pairs[(a, b)] = pairs.get((a, b), 0) + count
+    return pairs
+
+
+# Join every place where piece a is followed by piece b.
+def merge_pair(parts, a, b):
+    merged = []
+    i = 0
+    while i < len(parts):
+        if i + 1 < len(parts) and parts[i] == a and parts[i + 1] == b:
+            merged.append(a + b)
+            i += 2  # skip b, it's now part of the new piece
+        else:
+            merged.append(parts[i])
+            i += 1
+    return merged
+
+
+# Training: merge the most common pair, six times.
+merges = []
+for step in range(1, 7):
+    pairs = count_pairs()
+    (a, b), seen = max(pairs.items(), key=lambda item: item[1])  # the first one wins a tie
+    merges.append((a, b))
+    words = [(merge_pair(parts, a, b), count) for parts, count in words]
+    print(f"merge {step}: {a} + {b} -> {a + b}  (seen {seen} times)")
+
+
+# Tokenizing: split a word into letters, then apply the merges in the order they were learned.
+def tokenize(word):
+    parts = list(word)
+    for a, b in merges:
+        parts = merge_pair(parts, a, b)
+    return " | ".join(parts)
+
+
+print("newest ->", tokenize("newest"))
+print("lowest ->", tokenize("lowest"))
+print("slow ->", tokenize("slow"))
+# merge 1: e + s -> es  (seen 9 times)
+# merge 2: es + t -> est  (seen 9 times)
+# merge 3: l + o -> lo  (seen 7 times)
+# merge 4: lo + w -> low  (seen 7 times)
+# merge 5: n + e -> ne  (seen 6 times)
+# merge 6: ne + w -> new  (seen 6 times)
+# newest -> new | est
+# lowest -> low | est
+# slow -> s | low
+```
+
+What happened:
+
+- "est" appears in both "newest" and "widest", 9 times in all, so it was merged first. "low" and "new" came next.
+- **"lowest" and "slow" were never in the training text**, but the tokenizer can still split them, into pieces it learned: `low | est` and `s | low`. That's the whole point. Real tokenizers do the same with typos, new product names and made-up words.
+
+Real tokenizers work the same way, with two differences:
+
+- They learn **tens of thousands of merges** from a huge amount of text.
+- They start from **bytes** instead of letters. Every possible character, emoji or symbol is made of bytes, so the tokenizer can always fall back to single bytes. There is never an "unknown word". This is called **byte-level BPE**.
+
+There are other methods, like **WordPiece** and **SentencePiece**, but they share the same idea: learn a fixed vocabulary of frequent pieces, and build everything else from smaller ones.
+
+## Counting tokens
+
+You'll often need a quick estimate. For ordinary English text:
+
+- 1 token ≈ **4 characters**, or about **three-quarters of a word**.
+- So 1,000 tokens ≈ **750 words**.
+
+| Text | Words | Tokens, roughly |
+| --- | --- | --- |
+| A short chat message | 15 | 20 |
+| One page of a book | 500 | 650 |
+| A 100,000-word novel | 100,000 | 130,000 |
+
+For exact counts, use the tokenizer for **your** model. Providers publish tokenizer libraries or offer an API that counts tokens before you send a request. And every API response tells you how many input and output tokens the request actually used, in a **usage** field. Log it.
+
+## Why tokens decide cost, limits and speed
+
+Tokens are the unit of almost everything you'll measure:
+
+| What | Measured in | What it means for you |
+| --- | --- | --- |
+| **Price** | Dollars per million tokens | You pay for input **and** output tokens. Output tokens usually cost several times more |
+| **Context window** | Tokens | The prompt and, for most models, the answer must fit inside it |
+| **Rate limits** | Tokens per minute (and requests per minute) | Big prompts use up your limit faster |
+| **Speed** | Tokens per second | A long answer takes longer to write, token by token |
+
+A quick example. A support bot handles 10,000 chats a day. Each request sends about 1,500 tokens (instructions, history and help articles) and gets back about 300. That's **15 million input tokens** and **3 million output tokens** a day. Trimming the prompt by a third saves 5 million tokens a day, every day. That's why AI engineers count tokens all the time. The [Tokens, Cost and Latency](../llm-apis/tokens-cost-latency.mdx) lesson goes further.
+
+## Why models struggle to count letters
+
+Ask a model "How many r's are in 'strawberry'?" and older models often said 2. Why would a model that writes code fail at counting letters?
+
+Because it **never sees the letters**. It sees token IDs:
+
+| Tokenizer | What the model gets for "strawberry" |
+| --- | --- |
+| An older OpenAI tokenizer (`cl100k_base`) | `str` · `aw` · `berry` |
+| A newer one (`o200k_base`) | `st` · `raw` · `berry` |
+
+To the model, "strawberry" is 3 numbers. How many r's each piece holds is something it has to have **learned** about each token, not something it can read. The same thing makes these tasks error-prone:
+
+- counting letters or characters
+- spelling a word backwards
+- "write a word that ends in -ing" style puzzles
+- exact character limits, like "at most 280 characters"
+
+Newer models get the famous examples right much more often, partly because the questions became famous. But the cause is still there for less common words. Two fixes work well:
+
+- Ask the model to **spell the word out first**, letter by letter. Then each letter becomes its own token, and the counting is easy.
+- For anything exact, give the model a **tool that runs code**, and let the code count.
+
+## Other languages, numbers and code
+
+### Other languages
+
+Tokenizers learn from their training text, and that text is mostly English. So English words are usually one token, while other languages need more pieces for the same meaning. Here is the same sentence in four languages:
+
+| Language | Text | Older tokenizer (about 100,000 tokens) | Newer tokenizer (about 200,000 tokens) |
+| --- | --- | --- | --- |
+| English | I love learning about AI. | 6 | 6 |
+| French | J'adore apprendre l'IA. | 11 | 7 |
+| Japanese | 私はAIについて学ぶのが好きです。 | 16 | 10 |
+| Hindi | मुझे AI के बारे में सीखना पसंद है। | 32 | 11 |
+
+With the older tokenizer, the Hindi sentence costs more than **5 times** as much as the English one, takes longer to generate, and uses more of the context window. Newer tokenizers with bigger vocabularies close much of the gap, but not all of it. If your users write in other languages, **measure** token counts in those languages before you estimate costs.
+
+### Numbers
+
+Numbers are split into chunks, and the chunks don't line up with what the digits mean. In `cl100k_base`, `1234567` becomes `123 | 456 | 7`, and the date `2026-11-30` becomes six tokens: `202 | 6 | - | 11 | - | 30`. The model has to do arithmetic on these odd chunks, which is one reason LLMs make arithmetic mistakes. For exact maths, use a calculator or code tool.
+
+### Code
+
+Code has lots of spaces, brackets and symbols. Tokenizers built for code merge common patterns: in `cl100k_base`, a run of indentation spaces becomes a single token (with the last space joined to ` return`), whether the indent is 4 spaces or 8. Code is still "token-dense", though. A short function can be more tokens than a paragraph of English, and JSON with long, repeated key names wastes tokens on every record.
+
+## Special tokens
+
+Besides pieces of text, every vocabulary has a few **special tokens** that are never typed: they mark structure. For example:
+
+- **end of text:** the model writes it when it has finished, and the app stops reading
+- **start and end of a message**, and **role markers** for system, user and assistant, which form the [chat template](./what-is-an-llm.mdx)
+- markers for tool calls in some models
+
+The API adds these for you when it builds the prompt from your messages. They matter for safety too: a well-built API encodes what users type as ordinary characters, so typing the text "`<|system|>`" doesn't produce the real special token, and users can't fake a system message that way.
+
+## Every model has its own tokenizer
+
+There's no single standard. Each model family trains its own tokenizer, with its own vocabulary and its own IDs. That has practical effects:
+
+- **The same text is a different number of tokens on different models.** You saw it above: "strawberry" splits differently, and the Hindi sentence went from 32 tokens to 11.
+- **Switching models changes your costs and limits**, even at the same price per token.
+- **Count with the right tokenizer.** A count from one model's tokenizer is only an estimate for another.
+- **Token IDs mean nothing across models.** ID 9906 is "Hello" in one tokenizer and something else in another.
+
+## In the interview
+
+"What is tokenization?" is a common warm-up, often followed by "why can't LLMs count the r's in strawberry?". The crisp answers are in [LLM Fundamentals](../../ai-interviews/questions/llm-fundamentals.mdx#what-is-tokenization) and the next question there, [What are tokens and context windows?](../../ai-interviews/questions/llm-fundamentals.mdx#what-are-tokens-and-context-windows).
+
+<Callout title="Remember this" type="success">
+  - A **tokenizer** turns text into **token IDs**, and back. The model only ever sees and predicts IDs.
+  - Tokens are **pieces of words**: common words are one token, rare words are built from pieces, and spaces are part of tokens.
+  - **BPE** learns the pieces by merging the most common pairs, again and again. Starting from bytes means any text can be encoded.
+  - Rule of thumb for English: 1 token ≈ **4 characters** ≈ **0.75 words**. 1,000 tokens ≈ 750 words.
+  - **Price, context window, rate limits and speed** are all counted in tokens. Output tokens cost more than input tokens.
+  - Models don't see letters, so they're bad at **counting letters**, spelling backwards and exact character limits. Spell it out first, or use a code tool.
+  - Other languages, numbers and code often need **more tokens**. Each model has **its own tokenizer**, so always count with the right one.
+</Callout>

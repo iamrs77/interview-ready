@@ -2,10 +2,229 @@
 title: "When to Fine-Tune"
 description: "Prompting first, then RAG, then fine-tuning: what each one fixes."
 icon: Signpost
-planned: true
 ---
 
-- The ladder: prompt, RAG, fine-tune
-- Good for style and format, bad for facts
-- Costs you do not see at first
-- When a pretrained model is enough
+Sooner or later, a model won't do quite what you want, and someone will say "let's fine-tune it". Sometimes that's the right call. More often, it's an expensive way to fix a problem that a better prompt or RAG would fix in an afternoon. This lesson gives you a way to decide. It covers what fine-tuning really changes, the order in which to try fixes (the **ladder**), why fine-tuning is good at behavior and bad at facts, the costs that only show up later, and when a pretrained model as it is will do. It builds on [How Models Are Trained](../how-llms-work/how-models-are-trained.mdx#transfer-learning-reusing-what-the-model-already-knows) and [What Is RAG?](../rag/what-is-rag.mdx#rag-vs-fine-tuning-vs-a-long-context). The next lesson, [How Fine-Tuning Works](./how-fine-tuning-works.mdx), shows the mechanics.
+
+## What fine-tuning changes
+
+**Fine-tuning** means taking a model that's already trained and **training it a bit more** on your own examples. Each example is an input and the ideal output. The training nudges the model's weights so that your outputs become the most likely ones.
+
+Think of a new hire. They already speak the language and know how the world works: that came from years of school, the model's **pre-training**. Fine-tuning is the job training: how **your company** writes emails, which form goes where, what tone to use with customers. You don't teach the new hire to read again. You build on what they know.
+
+That reuse has a name: **transfer learning**. The model learned grammar, facts and reasoning from a huge amount of text, and all of that **transfers** to your task. That's why fine-tuning needs hundreds or a few thousand examples instead of trillions of tokens.
+
+What changes is the **weights**, which means the model's habits. Ask yourself what a few hundred examples can teach:
+
+- **A pattern** that repeats in every example: "always answer in this JSON shape", "always sound like this", "tickets like this are `billing`". Yes, very well.
+- **A fact** that appears in one or two examples: "the Pro plan costs $49". Only weakly. The model may learn it, half-learn it, or mix it up with similar facts.
+
+Keep that difference in mind. The rest of this lesson follows from it.
+
+## The ladder: prompt, RAG, fine-tune
+
+When quality isn't good enough, try fixes in this order. Each rung is slower and more expensive to try than the one before, so only climb when the rung below has failed **on your evals**, not on a hunch.
+
+```mermaid
+flowchart LR
+  Gap["Evals show<br/>a quality gap"]:::client --> P["1. Better prompt<br/>instructions, examples,<br/>structured output"]:::service
+  P -->|"still failing:<br/>missing facts"| R["2. RAG<br/>give it the documents"]:::service
+  P -->|"still failing:<br/>wrong behavior"| F["3. Fine-tune<br/>train on examples"]:::service
+  R -->|"facts arrive, but<br/>behavior is still off"| F
+```
+
+| Rung | What it fixes | Time to try | Changing it later |
+| --- | --- | --- | --- |
+| **1. Better prompt** | Unclear instructions, missing context, wrong format, inconsistent tone | Minutes to hours | Edit a file |
+| **2. RAG** | **Knowledge**: private, recent or changing facts, and answers that must cite sources | Days | Re-index the documents, in minutes |
+| **3. Fine-tuning** | **Behavior** that prompts can't pin down: a strict style, a narrow task done the same way every time, a small model doing a big model's job | Weeks: data, training, evals | Train again |
+
+Rung 1 is wider than it looks. It includes clear instructions ([What Makes a Good Prompt](../prompting/good-prompts.mdx)), [few-shot examples](../prompting/few-shot.mdx), [structured output](../llm-apis/structured-output.mdx) for formats, and simply trying a stronger model. Many "we need to fine-tune" problems disappear here.
+
+The rungs also **combine**. A fine-tuned model can still use RAG: the fine-tune gives it your support team's tone, and RAG gives it today's refund policy.
+
+### Knowledge problem or behavior problem?
+
+Before choosing a rung, name the problem. Look at the failures in your eval set and sort them:
+
+| What you see | Kind of problem | Reach for |
+| --- | --- | --- |
+| It doesn't know your product, your docs or last week's changes | Knowledge | RAG |
+| It makes up details when the answer isn't in the prompt | Knowledge, plus no "I don't know" path | RAG, and tell it to say when it doesn't know |
+| It ignores part of the instructions | Behavior | A clearer prompt first, then few-shot examples |
+| Output format is sometimes broken | Behavior | Structured output with a schema |
+| The tone drifts, even with good instructions and examples | Behavior | Fine-tuning |
+| A narrow task, like sorting tickets into 40 categories, is right only 85% of the time with the best prompt | Behavior | Fine-tuning |
+| The big model is good, but too slow or too expensive at your volume | Cost and speed | Fine-tune a small model, or [distill](./distillation.mdx) the big one |
+
+### A worked example
+
+A team sorts incoming support tickets into 40 categories, about 2 million tickets a month. They have an eval set of 400 real tickets, labeled by the support leads, and they need 95% correct. Here's how they climb (illustrative numbers):
+
+| Step | Eval score | What they learned |
+| --- | --- | --- |
+| A short prompt listing the 40 category names | 71% | Too vague: the model guesses what "account" or "access" means |
+| A description of each category, with what does **not** belong in it | 84% | Most failures now come from 6 categories that look alike |
+| Plus 3 [few-shot examples](../prompting/few-shot.mdx) for each of those 6 | 89% | Better, but the prompt is now 4,000 tokens, sent 2 million times a month |
+| The same prompt on the biggest model | 95% | It passes, but it's slow, and it costs about 10 times more per ticket |
+| A small model fine-tuned on 3,000 past tickets that people had already sorted | 96% | Passes, with a 200-token prompt, at a fraction of the cost |
+
+Notice what they did **not** do: RAG. Every failure was about behavior, sorting tickets the way the team does, and none was about missing facts. They also didn't start with fine-tuning. Steps 1 to 4 took two days, built the eval set and showed that 95% was reachable. If the volume had been 20,000 tickets a month, step 4 would have been the end of the story.
+
+## Good for style and format, bad for facts
+
+### What fine-tuning is good at
+
+Fine-tuning shines when the thing you want is a **pattern** that shows up in every example:
+
+- **A consistent format.** Every answer in the same structure, without long instructions in every prompt.
+- **A tone or voice.** Your brand's way of writing, which is hard to describe but easy to show 500 times.
+- **A narrow task.** Classification, extraction or routing, done the same way every time.
+- **Shorter prompts.** Instructions and examples that you used to send on every request move into the weights. That saves tokens on every call, which matters at high volume.
+- **A small model doing a big model's job.** A small fine-tuned model can match a big general one on **one** narrow task, at a fraction of the cost and latency. The big model can even write the training examples: that's [distillation](./distillation.mdx#teacher-and-student).
+
+### Why facts don't stick
+
+Now try to teach facts. Say you fine-tune a support bot on 2,000 past conversations, and many of them say "refunds are possible within 30 days". Three things go wrong:
+
+1. **It still makes things up.** The model learns "refund answers mention a number of days", not a record it can look up. Asked about a product that wasn't in the data, it will confidently invent a plausible policy.
+2. **It can't cite anything.** There's no document to point to, so nobody can check the answer.
+3. **The facts go stale.** Next month the policy changes to 14 days. With RAG, you update one document, and the next answer is right. With fine-tuning, the model keeps saying 30 days until you collect new data and train again. Even then, the old answer may still leak out.
+
+There's a privacy side too. If personal data ends up in training examples, it's baked into the weights. You can't delete one customer's data from a model the way you delete a row from a database.
+
+So the rule is: **RAG for knowledge, fine-tuning for behavior.** It's also the answer to the classic interview question.
+
+### What fine-tuning can break
+
+Training on a narrow task pulls the model towards it, and away from everything else:
+
+- **Forgetting.** Train too long on a small dataset, and the model gets worse at things it used to do well. This is called **catastrophic forgetting**. See [Overfitting and Test Sets](../ml-basics/overfitting.mdx#2-fine-tuning-for-too-many-epochs).
+- **Weaker safety.** Research has shown that fine-tuning can weaken a model's safety training, even when the training data is harmless. Re-run your safety evals after every fine-tune.
+- **Copying mistakes.** The model copies your examples, mistakes included. Messy data makes a messy model. See [Preparing Training Data](./training-data.mdx).
+
+## Costs you do not see at first
+
+The training run is the part everyone thinks about, and it's usually the cheapest part. Here is a first-year bill for one fine-tuned model, with made-up but realistic proportions:
+
+```js tab="JavaScript" tab-group="lang"
+// MADE-UP numbers for one fine-tuned model, over its first year.
+const costs = [
+    ["Collect and label 1,000 good examples", 4500],
+    ["Build an eval set that proves it helps", 1500],
+    ["Training runs (about 5 tries)", 250],
+    ["Retrain twice, when the base model changes", 2400],
+    ["Host the fine-tuned model for 12 months", 4800],
+    ["Watch it and re-run evals for 12 months", 1200],
+];
+
+const money = (n) => "$" + n.toLocaleString("en-US");
+const total = costs.reduce((sum, [, cost]) => sum + cost, 0);
+
+for (const [item, cost] of costs) {
+    const share = ((cost / total) * 100).toFixed(1);
+    console.log(`${item.padEnd(44)} ${money(cost).padStart(7)}  ${share.padStart(4)}%`);
+}
+console.log(`${"Total for the first year".padEnd(44)} ${money(total).padStart(7)}`);
+// Collect and label 1,000 good examples         $4,500  30.7%
+// Build an eval set that proves it helps        $1,500  10.2%
+// Training runs (about 5 tries)                   $250   1.7%
+// Retrain twice, when the base model changes    $2,400  16.4%
+// Host the fine-tuned model for 12 months       $4,800  32.8%
+// Watch it and re-run evals for 12 months       $1,200   8.2%
+// Total for the first year                     $14,650
+```
+
+```python tab="Python" tab-group="lang"
+# MADE-UP numbers for one fine-tuned model, over its first year.
+costs = [
+    ("Collect and label 1,000 good examples", 4500),
+    ("Build an eval set that proves it helps", 1500),
+    ("Training runs (about 5 tries)", 250),
+    ("Retrain twice, when the base model changes", 2400),
+    ("Host the fine-tuned model for 12 months", 4800),
+    ("Watch it and re-run evals for 12 months", 1200),
+]
+
+
+def money(n):
+    return f"${n:,}"
+
+
+total = sum(cost for _, cost in costs)
+
+for item, cost in costs:
+    share = f"{cost / total * 100:.1f}"
+    print(f"{item:<44} {money(cost):>7}  {share:>4}%")
+print(f"{'Total for the first year':<44} {money(total):>7}")
+# Collect and label 1,000 good examples         $4,500  30.7%
+# Build an eval set that proves it helps        $1,500  10.2%
+# Training runs (about 5 tries)                   $250   1.7%
+# Retrain twice, when the base model changes    $2,400  16.4%
+# Host the fine-tuned model for 12 months       $4,800  32.8%
+# Watch it and re-run evals for 12 months       $1,200   8.2%
+# Total for the first year                     $14,650
+```
+
+Your numbers will differ, but the shape is typical: **the training itself is under 2% of the bill.** The costs that hide are:
+
+| Hidden cost | Why it's there |
+| --- | --- |
+| **Data** | Hundreds to thousands of clean, consistent examples, usually written or checked by people who know the task. This is the biggest job. See [Preparing Training Data](./training-data.mdx) |
+| **Evals** | Without an eval set, you can't show the fine-tune beats a good prompt. You need one anyway, so build it first. See [Building an Eval Set](../evals/eval-sets.mdx) |
+| **Retraining** | A fine-tune is tied to one base model. When that model is retired, or a better one comes out, you train again, and check again |
+| **Hosting** | An open model needs GPUs that you pay for even when idle. Hosted fine-tuned models often cost more per token than the base model |
+| **Slower changes** | Changing a prompt takes minutes. Changing a fine-tuned behavior means new data, a new run and new evals: days |
+| **Lock-in** | The weights from a closed provider's fine-tuning can't be downloaded. If the provider changes its plans, your model goes with them |
+
+That last risk is not theoretical. In 2026, OpenAI began closing its self-serve fine-tuning: no new fine-tuning jobs from 15 December 2026, and existing fine-tuned models keep running only until their base model is retired. Teams that depended on it had to rebuild on another provider or on open-weight models. A prompt or a RAG pipeline moves to a new model in a day. A fine-tune has to be redone. Plan for that from the start: keep your training data and eval set in good shape, so retraining somewhere else is a routine job.
+
+## When a pretrained model is enough
+
+Almost always. A **pretrained model** here means a ready-made model, like any chat model you call through an API, used as it is. Start there, and only change the model once you've proved you need to. Training a model **from scratch** is for the few companies with huge budgets and data. You'll never need to.
+
+| Use the pretrained model as it is | Consider fine-tuning |
+| --- | --- |
+| Good prompts already get the quality you need | You've tried prompts and RAG, and the evals still fail |
+| The task or data changes often | The task is narrow and stable |
+| Low or medium volume | Very high volume, where a small fine-tuned model saves real money |
+| You need it working this week | You have clean labeled data, and time to keep it up to date |
+
+One more reason to wait: **base models keep getting better.** A gap that took you a month of fine-tuning to close may simply disappear with the next model release. And your fine-tune, built on the old model, doesn't get that upgrade for free. Before starting a fine-tune, re-run your evals on the newest models. The [Choosing a Model](../llm-apis/choosing-a-model.mdx#try-it-pick-the-cheapest-model-that-passes) lesson shows how.
+
+## Making the call
+
+Fine-tune only when you can say **yes to all** of these:
+
+1. **Evals show a real gap.** You have an eval set, and it fails on the thing you care about.
+2. **Prompting was tried properly.** Clear instructions, good examples, structured output, and the strongest suitable model.
+3. **It's a behavior problem**, not a knowledge problem. Knowledge goes to RAG.
+4. **You have the data**: hundreds or more clean, consistent examples, or a way to create them.
+5. **The task is stable** enough that the fine-tune won't be out of date in a month.
+6. **The gain pays for the upkeep**: in quality that matters, or in cost and speed at your volume.
+7. **You can retrain**: someone owns the data, the evals and the next training run.
+
+Here's how that plays out on some common situations:
+
+| Situation | Decision | Why |
+| --- | --- | --- |
+| A support bot must answer from 300 policy pages that change monthly | **RAG** | A knowledge problem, with changing facts and a need for citations |
+| An extractor must always return valid JSON for invoices | **Structured output** | A schema fixes the format. No training needed |
+| Sorting 5 million tickets a month into 40 categories. The best prompt on a big model gets 93%, and costs too much | **Fine-tune a small model** | Narrow, stable, high volume, with lots of labeled past tickets |
+| Marketing copy must sound like the brand. Instructions and 5 examples get close, but not quite | **Try more examples, then fine-tune** | Tone is a behavior, and hard to describe in words |
+| A legal assistant must know the newest court rulings | **RAG**, maybe plus search | New facts, which fine-tuning can't keep current |
+| A big model is great, but answers take 6 seconds and users leave | **Smaller model, then distillation** | Speed. See [Distillation and Small Models](./distillation.mdx) |
+
+## In the interview
+
+"Fine-tuning vs RAG?" is one of the most common AI interview questions. Answer with **knowledge vs behavior** and the ladder: prompt, then RAG, then fine-tune, combined when needed. Expect "When would you fine-tune?" and "When is a pretrained model enough?" as follow-ups. The crisp answers are in [Fine-tuning vs RAG](../../ai-interviews/questions/fine-tuning.mdx#fine-tuning-vs-rag), [When should you use a pretrained model?](../../ai-interviews/questions/fine-tuning.mdx#when-should-you-use-a-pretrained-model) and [Common Interview Questions #6](../../ai-interviews/common-questions.mdx#q6).
+
+<Callout title="Remember this" type="success">
+  - Fine-tuning = **more training on your examples**, so it changes the model's **habits** (the weights). **Transfer learning** is why hundreds of examples are enough.
+  - Climb the **ladder**: better prompt, then **RAG**, then **fine-tuning**, and only when your **evals** show the rung below failed. The rungs combine.
+  - **RAG for knowledge, fine-tuning for behavior.** Fine-tuned facts can still be made up, can't be cited, and go stale.
+  - Good fits: a **format, a tone, a narrow task**, shorter prompts, and a **small model doing a big model's job** at high volume.
+  - The training run is the cheap part. **Data, evals, retraining, hosting and lock-in** are the real costs.
+  - A fine-tune is tied to **one base model**: when it's retired, or a better one comes out, you train again.
+  - Start with a **pretrained model as it is**. Re-check the newest models before you fine-tune: the gap may already be gone.
+</Callout>

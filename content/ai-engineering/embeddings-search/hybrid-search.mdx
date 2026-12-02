@@ -2,9 +2,361 @@
 title: "Keyword, Semantic and Hybrid Search"
 description: "When matching words beats matching meaning, and how to use both."
 icon: Combine
-planned: true
 ---
 
-- Keyword search and BM25
-- When semantic search misses
-- Hybrid search and reciprocal rank fusion
+There are two ways to search text. **Keyword search** matches the words in the question. **Semantic search** turns the question into an [embedding](../how-llms-work/embeddings-intro.mdx) and matches meaning. Each one is good exactly where the other is weak. Keyword search nails "error E1042" but misses "I can't sign in" when the docs say "login fails". Semantic search is the other way round. That's why most real search and RAG systems run **both** and merge the results. That's **hybrid search**. In this lesson you'll build keyword search's standard scoring method, **BM25**, see where each search fails, and merge two result lists with **reciprocal rank fusion**.
+
+## Keyword search: matching words
+
+Keyword search works like the index at the back of a book. For every word, the search engine keeps a list of the documents that contain it. This is called an **inverted index**. A query looks up its words, collects the documents, and then has to **rank** them. Which match is best?
+
+The standard answer is **BM25** ("Best Match 25"). It's the default ranking in most search engines, and it rests on three plain ideas:
+
+| Idea | In plain words | Example |
+| --- | --- | --- |
+| **Term frequency (tf)** | A document that mentions the word more is more likely to be about it, but each extra mention adds less | The 1st "password" matters a lot; the 10th adds almost nothing |
+| **Inverse document frequency (idf)** | Rare words tell you more than common ones | "password" is in most help articles; "E1042" is in one. A match on "E1042" is worth much more |
+| **Length normalization** | A match in a short document counts more than in a long one, because long documents contain lots of words by chance | "password" in a 7-word title beats "password" somewhere in a 3,000-word manual |
+
+Two settings control the first and third ideas: **k1** (how fast extra mentions stop adding, usually 1.2 to 2.0) and **b** (how much length matters, usually 0.75). The defaults are fine almost everywhere.
+
+### Try it: BM25 from scratch
+
+Six help-center documents, and three searches. The `idf` line shows how much each word is worth.
+
+```js tab="JavaScript" tab-group="lang"
+// A tiny help center: six documents.
+const docs = [
+    "How to reset your password from the login page",
+    "Error E1042 means your password has expired",
+    "Change your email address in account settings",
+    "Forgot your password? Use the reset link we email you",
+    "Login fails with error E2001 when cookies are blocked",
+    "Security settings: two-factor login and password rules",
+];
+
+// Lowercase, and split on anything that isn't a letter or a digit.
+const tokenize = (text) => text.toLowerCase().split(/[^a-z0-9]+/).filter(Boolean);
+const docTokens = docs.map(tokenize);
+const avgLength = docTokens.reduce((sum, tokens) => sum + tokens.length, 0) / docs.length;
+
+// Inverse document frequency: rare words count more than common ones.
+function idf(term) {
+    const n = docTokens.filter((tokens) => tokens.includes(term)).length; // documents with the word
+    return Math.log((docs.length - n + 0.5) / (n + 0.5) + 1);
+}
+
+// BM25 score of one document for a query.
+function bm25(query, tokens, k1 = 1.2, b = 0.75) {
+    let score = 0;
+    for (const term of tokenize(query)) {
+        const tf = tokens.filter((t) => t === term).length; // term frequency: times it appears here
+        if (tf === 0) continue;
+        const lengthFactor = 1 - b + b * (tokens.length / avgLength); // > 1 for long documents
+        score += idf(term) * (tf * (k1 + 1)) / (tf + k1 * lengthFactor);
+    }
+    return score;
+}
+
+function search(query) {
+    return docs
+        .map((text, i) => ({ doc: i + 1, score: bm25(query, docTokens[i]) }))
+        .filter((r) => r.score > 0)
+        .sort((a, b) => b.score - a.score || a.doc - b.doc);
+}
+
+console.log("idf: password", idf("password").toFixed(2), "| reset", idf("reset").toFixed(2), "| e1042", idf("e1042").toFixed(2));
+for (const query of ["reset password", "error E1042", "I can't sign in"]) {
+    console.log(`\n"${query}"`);
+    for (const r of search(query)) {
+        console.log(`  doc ${r.doc}  ${r.score.toFixed(2)}  ${docs[r.doc - 1]}`);
+    }
+}
+// idf: password 0.44 | reset 1.03 | e1042 1.54
+//
+// "reset password"
+//   doc 1  1.42  How to reset your password from the login page
+//   doc 4  1.36  Forgot your password? Use the reset link we email you
+//   doc 2  0.47  Error E1042 means your password has expired
+//   doc 6  0.45  Security settings: two-factor login and password rules
+//
+// "error E1042"
+//   doc 2  2.75  Error E1042 means your password has expired
+//   doc 5  1.00  Login fails with error E2001 when cookies are blocked
+//
+// "I can't sign in"
+//   doc 3  1.65  Change your email address in account settings
+```
+
+```python tab="Python" tab-group="lang"
+import math
+import re
+
+# A tiny help center: six documents.
+docs = [
+    "How to reset your password from the login page",
+    "Error E1042 means your password has expired",
+    "Change your email address in account settings",
+    "Forgot your password? Use the reset link we email you",
+    "Login fails with error E2001 when cookies are blocked",
+    "Security settings: two-factor login and password rules",
+]
+
+
+# Lowercase, and split on anything that isn't a letter or a digit.
+def tokenize(text):
+    return [t for t in re.split(r"[^a-z0-9]+", text.lower()) if t]
+
+
+doc_tokens = [tokenize(d) for d in docs]
+avg_length = sum(len(tokens) for tokens in doc_tokens) / len(docs)
+
+
+# Inverse document frequency: rare words count more than common ones.
+def idf(term):
+    n = sum(1 for tokens in doc_tokens if term in tokens)  # documents with the word
+    return math.log((len(docs) - n + 0.5) / (n + 0.5) + 1)
+
+
+# BM25 score of one document for a query.
+def bm25(query, tokens, k1=1.2, b=0.75):
+    score = 0
+    for term in tokenize(query):
+        tf = tokens.count(term)  # term frequency: times it appears here
+        if tf == 0:
+            continue
+        length_factor = 1 - b + b * (len(tokens) / avg_length)  # > 1 for long documents
+        score += idf(term) * (tf * (k1 + 1)) / (tf + k1 * length_factor)
+    return score
+
+
+def search(query):
+    results = [(i + 1, bm25(query, doc_tokens[i])) for i in range(len(docs))]
+    results = [r for r in results if r[1] > 0]
+    return sorted(results, key=lambda r: (-r[1], r[0]))
+
+
+print(f"idf: password {idf('password'):.2f} | reset {idf('reset'):.2f} | e1042 {idf('e1042'):.2f}")
+for query in ["reset password", "error E1042", "I can't sign in"]:
+    print(f'\n"{query}"')
+    for doc, score in search(query):
+        print(f"  doc {doc}  {score:.2f}  {docs[doc - 1]}")
+# idf: password 0.44 | reset 1.03 | e1042 1.54
+#
+# "reset password"
+#   doc 1  1.42  How to reset your password from the login page
+#   doc 4  1.36  Forgot your password? Use the reset link we email you
+#   doc 2  0.47  Error E1042 means your password has expired
+#   doc 6  0.45  Security settings: two-factor login and password rules
+#
+# "error E1042"
+#   doc 2  2.75  Error E1042 means your password has expired
+#   doc 5  1.00  Login fails with error E2001 when cookies are blocked
+#
+# "I can't sign in"
+#   doc 3  1.65  Change your email address in account settings
+```
+
+Read the output closely. It shows all three ideas, and one big failure:
+
+- **idf at work.** "password" appears in 4 of the 6 documents, so it's worth only 0.44. "E1042" appears in one, so it's worth 1.54.
+- **Length normalization at work.** Docs 1 and 4 both contain "reset" and "password", but doc 1 is shorter, so it wins by a little. The same happens between docs 2 and 6.
+- **"error E1042" is a clean win.** Doc 2 has the exact code, and nothing else comes close. Exact codes are where keyword search shines.
+- **"I can't sign in" fails.** None of the documents says "sign in". They say "login". The only match is the little word "in", inside a document about changing your email. That's the wrong answer, and it ranks first.
+
+Real search engines soften that last failure with **stop words**: very common words like "in" and "the" are ignored, or are worth almost nothing because they appear everywhere. They also use **stemming**, so "passwords" matches "password". But no amount of word matching connects "sign in" to "login". That needs meaning.
+
+This is the classic BM25 formula. Search engines use small variations of it, but the three ideas are the same.
+
+## Where semantic search misses
+
+[Semantic search](./similarity.mdx) embeds the question and finds the closest chunks. It understands meaning, so it handles the "sign in" question easily. But it has its own blind spots:
+
+| Query | Why embeddings struggle |
+| --- | --- |
+| "error E1042" | Codes and IDs carry no meaning the model learned. To an embedding model, "E1042" and "E2001" look almost the same |
+| "SKU 88-4410-B", "invoice 300781" | Exact strings: being close isn't good enough, it has to be **that** one |
+| A new product name, a person's name, internal jargon | The embedding model may never have seen the word in training |
+| "laptops **without** a touchscreen" | Negation: "with" and "without" often embed close together, so laptops **with** touchscreens can rank high |
+
+## Where keyword search misses
+
+| Query | What the document says | Why keyword search misses |
+| --- | --- | --- |
+| "I can't sign in" | "Login fails..." | Different words for the same thing |
+| "How do I get my money back?" | "Refund policy" | A paraphrase that shares no words |
+| "pasword reset" | "password" | A typo, unless the engine does fuzzy matching |
+| A question in Spanish | English documents | Different language; many embedding models match across languages |
+
+The two lists are mirror images:
+
+| | Keyword search (BM25) | Semantic search (embeddings) |
+| --- | --- | --- |
+| Matches | Exact words | Meaning |
+| Great at | IDs, codes, names, rare terms | Synonyms, paraphrases, vague questions |
+| Weak at | Synonyms, paraphrases, typos | Exact strings, unseen words, negation |
+| Explainable? | Yes: you can see which words matched | Hard to say why something is "close" |
+
+So the practical answer is: **use both.**
+
+## Hybrid search: run both, merge the lists
+
+Hybrid search sends the question to both searches, takes the top results from each (say 50), and merges them into one list.
+
+```mermaid
+flowchart LR
+  Q["Question"]:::client --> K["Keyword search<br/>BM25, top 50"]:::service
+  Q --> V["Vector search<br/>embeddings, top 50"]:::service
+  K --> M["Merge<br/>reciprocal rank fusion"]:::service
+  V --> M
+  M --> R["Rerank<br/>optional"]:::service --> T["Top 5 chunks"]:::db
+```
+
+The hard part is the merge. BM25 scores like 2.75 or 14.2 and cosine similarities like 0.83 are on completely different scales. You can't just add them up.
+
+### Reciprocal rank fusion
+
+**Reciprocal rank fusion** (RRF) sidesteps the problem by ignoring the scores and using only the **positions**. Each list gives each document a score of **1 ÷ (k + its rank)**, where rank 1 is the top. A document's final score is the sum over the lists it appears in. The usual value of k is **60**, from the paper that introduced RRF.
+
+Here's the question "password reset not working, error E1042", with a keyword list and a vector list:
+
+```js tab="JavaScript" tab-group="lang"
+// The query: "password reset not working, error E1042". Two ranked lists, best first.
+const keywordResults = ["doc2", "doc1", "doc4", "doc6"]; // from BM25: exact words like "E1042" win
+const vectorResults = ["doc4", "doc1", "doc5", "doc2"];  // from embeddings: meaning wins
+
+// Reciprocal rank fusion: each list gives a document 1 / (k + its rank). Add them up.
+function rrf(lists, k = 60) {
+    const scores = new Map();
+    for (const list of lists) {
+        list.forEach((doc, index) => {
+            const rank = index + 1;
+            scores.set(doc, (scores.get(doc) ?? 0) + 1 / (k + rank));
+        });
+    }
+    return [...scores].sort((a, b) => b[1] - a[1]);
+}
+
+for (const [doc, score] of rrf([keywordResults, vectorResults])) {
+    console.log(doc, score.toFixed(6));
+}
+// doc4 0.032266
+// doc1 0.032258
+// doc2 0.032018
+// doc5 0.015873
+// doc6 0.015625
+```
+
+```python tab="Python" tab-group="lang"
+# The query: "password reset not working, error E1042". Two ranked lists, best first.
+keyword_results = ["doc2", "doc1", "doc4", "doc6"]  # from BM25: exact words like "E1042" win
+vector_results = ["doc4", "doc1", "doc5", "doc2"]   # from embeddings: meaning wins
+
+
+# Reciprocal rank fusion: each list gives a document 1 / (k + its rank). Add them up.
+def rrf(lists, k=60):
+    scores = {}
+    for ranked in lists:
+        for index, doc in enumerate(ranked):
+            rank = index + 1
+            scores[doc] = scores.get(doc, 0) + 1 / (k + rank)
+    return sorted(scores.items(), key=lambda item: -item[1])
+
+
+for doc, score in rrf([keyword_results, vector_results]):
+    print(doc, f"{score:.6f}")
+# doc4 0.032266
+# doc1 0.032258
+# doc2 0.032018
+# doc5 0.015873
+# doc6 0.015625
+```
+
+What happened:
+
+- **Docs 4, 1 and 2 are in both lists**, so they get two shares and end up on top. Doc 4, the "forgot your password? use the reset link" article, wins because both searches rank it high.
+- **Doc 2** is first for keywords, because it has "E1042", but only fourth for meaning. Together, it's third, still well inside the top results.
+- **Docs 5 and 6** appear in only one list each, so they get one share and drop to the bottom.
+
+The rule RRF encodes: **a document both searches agree on beats a document only one search loves.** And because it uses only ranks, it needs no tuning and no score normalization.
+
+**Why k = 60?** It decides how much the top spots dominate:
+
+| | Rank 1 | Rank 10 | Rank 1 is worth |
+| --- | --- | --- | --- |
+| k = 60 | 1/61 ≈ 0.0164 | 1/70 ≈ 0.0143 | about 1.15 × rank 10 |
+| k = 1 | 1/2 = 0.5 | 1/11 ≈ 0.091 | about 5.5 × rank 10 |
+
+With a large k, being near the top of **several** lists matters more than being first in **one**. That's usually what you want, because no single search is trusted too much. Some systems also let you weight one list more than the other.
+
+### Weighted score fusion, and its normalization problem
+
+The other way to merge is to add the scores with weights: **final = w × keyword score + (1 − w) × vector score**. The trouble is the scales. BM25 scores have no upper limit and change from query to query. Cosine similarities often sit in a narrow band, like 0.78 to 0.86. Add them raw, and BM25 decides everything.
+
+The fix is to **normalize** each list to 0–1 first, usually by min-max scaling: the best score in the list becomes 1, the worst becomes 0. That brings new problems. Made-up numbers for three documents:
+
+| Doc | BM25 | Cosine | Raw sum | BM25 scaled | Cosine scaled | Scaled sum (w = 0.5) |
+| --- | --- | --- | --- | --- | --- | --- |
+| A | 2.75 | 0.78 | **3.53** | 1.00 | 0.00 | 0.50 |
+| B | 1.00 | 0.86 | 1.86 | 0.00 | 1.00 | 0.50 |
+| C | 1.80 | 0.83 | 2.63 | 0.46 | 0.63 | **0.54** |
+
+- **Raw sum:** A wins on its keyword score alone. Its weak cosine barely counts.
+- **Scaled sum:** C wins, but look at A and B. The worst result in each list always gets 0, even if it's a perfectly good match, and the best always gets 1, even if it's a weak one. One unusual score shifts all the others.
+
+Weighted fusion can beat RRF, but only when you tune `w` on an [eval set](../evals/eval-sets.mdx) and the score ranges are stable. **RRF is the safer default.**
+
+## Then rerank
+
+Hybrid search is good at getting the right chunk **somewhere** into the top 50. It's less good at putting it **first**. The usual final step is a **reranker**: a model that reads the question and each candidate **together** and scores how well they match. It's too slow to run on millions of chunks, but fine on 50. Keep the top 5 it picks. See [Better Retrieval](../rag/better-retrieval.mdx).
+
+## Where hybrid search lives
+
+You rarely build BM25 yourself. The common setups:
+
+- **Postgres:** its built-in **full-text search** (a `tsvector` column with a GIN index) for keywords, plus **pgvector** for embeddings, merged with RRF in one SQL query. One caveat: Postgres's built-in ranking isn't true BM25. It scores each document on its own, with no corpus-wide idf. Extensions add real BM25 if you need it.
+- **Search engines** with BM25 at their core, which also store vectors and can merge both lists, often with RRF built in.
+- **Vector databases** with built-in keyword or "sparse" search and a hybrid query option.
+
+A sketch of hybrid search in Postgres. `$1` is the question's embedding, sent from your code:
+
+```sql
+-- chunks has a tsvector column (search_text, with a GIN index)
+-- and a vector column (embedding, with an HNSW index).
+WITH keyword AS (
+    SELECT id, ROW_NUMBER() OVER (ORDER BY ts_rank_cd(search_text, query) DESC) AS rank
+    FROM chunks, websearch_to_tsquery('english', 'password reset error E1042') AS query
+    WHERE search_text @@ query
+    ORDER BY rank
+    LIMIT 50
+),
+semantic AS (
+    SELECT id, ROW_NUMBER() OVER (ORDER BY distance) AS rank
+    FROM (
+        SELECT id, embedding <=> $1 AS distance  -- <=> is pgvector's cosine distance
+        FROM chunks
+        ORDER BY embedding <=> $1
+        LIMIT 50
+    ) AS nearest
+)
+SELECT id, SUM(1.0 / (60 + rank)) AS score   -- reciprocal rank fusion, k = 60
+FROM (SELECT * FROM keyword UNION ALL SELECT * FROM semantic) AS both_lists
+GROUP BY id
+ORDER BY score DESC
+LIMIT 10;
+```
+
+The vector search sits in its own inner query with `ORDER BY ... LIMIT`, so Postgres can use the HNSW index from [How Vector Search Stays Fast](./ann-indexes.mdx). [Vector Databases](./vector-databases.mdx) covers when Postgres is enough and when to pick something else.
+
+## In the interview
+
+"What is semantic search?" usually leads to "so why not use only embeddings?", and then "how do you merge the two lists?". The answers are in [RAG: What is semantic search?](../../ai-interviews/questions/rag.mdx#what-is-semantic-search). Hybrid search is also the first item in [How do you improve retrieval accuracy?](../../ai-interviews/questions/rag.mdx#how-do-you-improve-retrieval-accuracy).
+
+<Callout title="Remember this" type="success">
+  - **Keyword search** matches words with an inverted index. **BM25** ranks by **term frequency** (with diminishing returns), **idf** (rare words count more) and **length** (short documents win ties).
+  - Keyword search wins on **exact things**: IDs, codes, names, rare terms. It misses **synonyms, paraphrases and typos**.
+  - Semantic search wins on **meaning**. It misses **exact strings, unseen words and negation**.
+  - **Hybrid search** runs both and merges them. Use **reciprocal rank fusion**: each list gives 1 ÷ (60 + rank), and you add them up. Documents both searches agree on rise to the top.
+  - **Don't add raw scores.** BM25 and cosine live on different scales. Weighted fusion needs normalizing and tuning; RRF needs neither.
+  - Then **rerank** the top ~50 and keep the best few.
+</Callout>

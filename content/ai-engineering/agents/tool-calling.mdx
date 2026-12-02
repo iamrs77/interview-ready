@@ -2,11 +2,518 @@
 title: "Tool Calling"
 description: "How a model asks your code to do things: search, calculate, call APIs."
 icon: Wrench
-planned: true
 ---
 
-- What a tool is
-- The model asks, your code runs it
-- Describing tools well
-- Several tool calls at once
-- When a tool call fails
+A model on its own can only write text. It can't check today's weather, look up an order, run a calculation it can trust, or send an email. **Tool calling**, also called **function calling**, is how it gets past that limit. You describe some functions to the model, the model **asks** for one when it needs it, and **your code** runs it and hands back the result. Almost everything in this section is built on this one idea: agents are tool calling in a loop, and MCP is a standard way to share tools.
+
+## What a tool is
+
+A **tool** is two things:
+
+1. A **function in your code**, like `getWeather(city)`, `searchOrders(query)` or `sendEmail(to, body)`.
+2. A **description** the model can read: the tool's name, what it does, when to use it, and a **JSON Schema** for its arguments. (A JSON Schema is a standard way to describe the shape of some JSON: which fields, of which types, which are required.)
+
+The model never sees your code. It only sees the description, and it only ever writes text: a request saying "please call `get_weather` with `{"city": "Paris"}`".
+
+Think of a manager who isn't allowed to touch anything in the office. They know which team members exist and what each one does. When they need something, they write a request slip: "Finance team: total sales for March." Someone else does the work and brings back the answer. The manager decides **what** to ask for; the team decides **how** to do it, and whether it's allowed.
+
+Tools usually fall into four groups:
+
+| Kind | Examples | Risk |
+| --- | --- | --- |
+| **Read data** | `get_order`, `search_docs`, `get_weather` | Low, if access is limited to the user's own data |
+| **Compute** | `calculate`, `convert_currency`, `run_sql_readonly` | Low: models are bad at exact arithmetic, so a tool helps |
+| **Fetch outside info** | `web_search`, `fetch_page` | Medium: the results can contain [prompt injection](../prompting/prompt-injection.mdx) |
+| **Take actions** | `send_email`, `refund_order`, `delete_file` | High: a mistake is a real action, not a wrong sentence |
+
+## The round trip: the model asks, your code runs it
+
+Every tool call follows the same five steps:
+
+```mermaid
+sequenceDiagram
+  participant User
+  participant App as Your code
+  participant Model
+  participant API as Weather API
+  User->>App: "What's the weather in Paris?"
+  App->>Model: the question + the tool descriptions
+  Model-->>App: function_call get_weather {"city":"Paris"}
+  App->>API: getWeather("Paris")
+  API-->>App: "18°C and sunny"
+  App->>Model: function_call_output "18°C and sunny"
+  Model-->>App: "It's 18°C and sunny in Paris right now."
+  App-->>User: the answer
+```
+
+1. You send the user's message **and** the list of tool descriptions.
+2. Instead of answering, the model returns a **function call**: the tool's `name`, its `arguments` as a **JSON string**, and a `call_id`, a unique ID for this one request.
+3. Your code parses the arguments, checks them, and runs the real function.
+4. You call the model again with the conversation so far, plus a **function call output** that carries the same `call_id` and the result.
+5. The model reads the result and writes the answer, or asks for another tool.
+
+Two facts surprise beginners. First, the model **never runs anything**. Step 3 is entirely your code. Second, the API **remembers nothing** between the two calls, so the second request must contain the model's own function call as well as your result. The `call_id` is how the model matches each result to the request it made.
+
+## A complete example with the Responses API
+
+Here is the whole round trip with the OpenAI SDK and the [Responses API](../llm-apis/first-api-call.mdx). It needs a key, so it runs on your computer, not in the page:
+
+```js tab="JavaScript" tab-group="lang" noRun
+import OpenAI from "openai";
+
+const client = new OpenAI(); // reads OPENAI_API_KEY (and OPENAI_BASE_URL, if set)
+
+// 1. The tool's description: this is all the model ever sees.
+const tools = [
+    {
+        type: "function",
+        name: "get_weather",
+        description: "Get the current weather for a city. Use it when the user asks about the weather.",
+        parameters: {
+            type: "object",
+            properties: {
+                city: { type: "string", description: "City name, like 'Paris'" },
+            },
+            required: ["city"],
+            additionalProperties: false,
+        },
+        strict: true,
+    },
+];
+
+// 2. The real function. A pretend lookup here; in a real app it calls a weather API.
+function getWeather({ city }) {
+    const weather = { Paris: "18°C and sunny", London: "12°C and rainy" };
+    return weather[city] ?? `No weather data for ${city}`;
+}
+
+const input = [{ role: "user", content: "What's the weather in Paris?" }];
+
+// 3. First call: the model sees the tool and asks for it.
+const first = await client.responses.create({ model: process.env.OPENAI_MODEL, input, tools });
+
+// 4. Keep everything the model returned, then add a result for each function call.
+input.push(...first.output);
+for (const item of first.output) {
+    if (item.type === "function_call") {
+        console.log(`The model asked for: ${item.name}(${item.arguments})`);
+        const args = JSON.parse(item.arguments); // arguments arrive as a JSON string
+        input.push({ type: "function_call_output", call_id: item.call_id, output: getWeather(args) });
+    }
+}
+
+// 5. Second call: the model reads the result and writes the answer.
+const second = await client.responses.create({ model: process.env.OPENAI_MODEL, input, tools });
+console.log(second.output_text);
+// Example output (yours will differ):
+// The model asked for: get_weather({"city":"Paris"})
+// It's 18°C and sunny in Paris right now.
+```
+
+```python tab="Python" tab-group="lang"
+import json
+import os
+
+from openai import OpenAI
+
+client = OpenAI()  # reads OPENAI_API_KEY (and OPENAI_BASE_URL, if set)
+
+# 1. The tool's description: this is all the model ever sees.
+tools = [
+    {
+        "type": "function",
+        "name": "get_weather",
+        "description": "Get the current weather for a city. Use it when the user asks about the weather.",
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "city": {"type": "string", "description": "City name, like 'Paris'"},
+            },
+            "required": ["city"],
+            "additionalProperties": False,
+        },
+        "strict": True,
+    },
+]
+
+
+# 2. The real function. A pretend lookup here; in a real app it calls a weather API.
+def get_weather(city):
+    weather = {"Paris": "18°C and sunny", "London": "12°C and rainy"}
+    return weather.get(city, f"No weather data for {city}")
+
+
+input_items = [{"role": "user", "content": "What's the weather in Paris?"}]
+
+# 3. First call: the model sees the tool and asks for it.
+first = client.responses.create(model=os.environ["OPENAI_MODEL"], input=input_items, tools=tools)
+
+# 4. Keep everything the model returned, then add a result for each function call.
+input_items += first.output
+for item in first.output:
+    if item.type == "function_call":
+        print(f"The model asked for: {item.name}({item.arguments})")
+        args = json.loads(item.arguments)  # arguments arrive as a JSON string
+        input_items.append({"type": "function_call_output", "call_id": item.call_id, "output": get_weather(**args)})
+
+# 5. Second call: the model reads the result and writes the answer.
+second = client.responses.create(model=os.environ["OPENAI_MODEL"], input=input_items, tools=tools)
+print(second.output_text)
+# Example output (yours will differ):
+# The model asked for: get_weather({"city":"Paris"})
+# It's 18°C and sunny in Paris right now.
+```
+
+Things to notice:
+
+- **The tool goes in `tools`**, as `{ type: "function", name, description, parameters, strict }`.
+- **The model's request is an item in `output`** with `type: "function_call"`. Its `arguments` field is a **string** of JSON, so you `JSON.parse` it. It can be malformed in theory, which is one reason for `strict` (below).
+- **Push the whole `output`** back into the input, not just the function call. Reasoning models also return reasoning items, and the API expects them to come back alongside the call.
+- **The result is a `function_call_output` item** with the same `call_id`. Its `output` is a string. To return structured data, send a JSON string.
+
+This example handles exactly one round trip. A model that needs several tools in a row needs a loop, and that's the next lesson: [The Agent Loop](./agent-loop.mdx).
+
+## Describing tools well
+
+The model chooses a tool, and fills in its arguments, using **only** the name, the description and the schema. A vague description gets a tool misused or ignored. Write it like documentation for a new teammate who can't ask you questions.
+
+Before:
+
+```json
+{
+  "type": "function",
+  "name": "getData",
+  "description": "Gets data",
+  "parameters": {
+    "type": "object",
+    "properties": { "q": { "type": "string" } }
+  }
+}
+```
+
+After:
+
+```json
+{
+  "type": "function",
+  "name": "search_orders",
+  "description": "Search the signed-in customer's orders. Use it when the customer asks about an order but doesn't give its ID. Returns at most 5 orders, newest first. Don't use it for other customers' orders.",
+  "parameters": {
+    "type": "object",
+    "properties": {
+      "query": { "type": "string", "description": "Words from the product name, like 'blue running shoes'" },
+      "status": { "type": "string", "enum": ["any", "processing", "shipped", "delivered"], "description": "Filter by order status. Use 'any' if the customer didn't say." }
+    },
+    "required": ["query", "status"],
+    "additionalProperties": false
+  },
+  "strict": true
+}
+```
+
+What changed, and why:
+
+| Rule | In the example |
+| --- | --- |
+| **A clear `verb_noun` name** | `search_orders`, not `getData` |
+| **Say what it does, when to use it, and when not to** | "Use it when... Don't use it for..." |
+| **Say what comes back** | "At most 5 orders, newest first" |
+| **Describe every argument, with an example** | "like 'blue running shoes'" |
+| **Use `enum` for fixed choices** | The model can only pick a real status |
+| **Don't ask for what your code already knows** | No `customer_id`: your code takes it from the login session, so the model can't ask about someone else's orders |
+
+Two more habits help. Keep the list of tools **short**: every description costs tokens on every call, and the more tools there are, the more often the model picks the wrong one. If you have dozens, give each task only the tools it needs. And keep tool **results** small: return the five fields the model needs, not a 300-line JSON response.
+
+### Strict mode
+
+With `strict: true`, the API guarantees the arguments **match your schema**. The model's output is constrained token by token, the same technique as [structured outputs](../llm-apis/structured-output.mdx#the-rules-of-strict-mode). Strict mode has two rules:
+
+- Every property must be listed in `required`.
+- `additionalProperties` must be `false`.
+
+For an optional field, keep it in `required` and allow `null`: `"type": ["string", "null"]`.
+
+Strict mode guarantees the **shape**, not the **sense**. The model can still pass a city that doesn't exist, an order ID it made up, or a refund amount that's too big. Your code still checks the values that matter.
+
+## Several tool calls at once
+
+Ask "What's the weather in Paris and London?", and the model can return **two** function calls in one reply. This is called **parallel tool calling**, and it's on by default. Your code should:
+
+1. Run all the calls, **at the same time** if they don't depend on each other.
+2. Send back **one `function_call_output` for every `call_id`**, all of them, before the next model call.
+
+Here's step 1 with a pretend weather API that takes 50 ms per lookup. Running both at once takes about 50 ms in total, not 100:
+
+```js tab="JavaScript" tab-group="lang"
+// One model reply with TWO function calls, in the shape the Responses API returns.
+const reply = [
+    { type: "function_call", call_id: "call_1", name: "get_weather", arguments: '{"city":"Paris"}' },
+    { type: "function_call", call_id: "call_2", name: "get_weather", arguments: '{"city":"London"}' },
+];
+
+// A pretend weather API. Each lookup waits 50 ms, like a real network call.
+async function getWeather({ city }) {
+    await new Promise((resolve) => setTimeout(resolve, 50));
+    const weather = { Paris: "18°C and sunny", London: "12°C and rainy" };
+    return weather[city] ?? `No weather data for ${city}`;
+}
+
+// Run both calls at the same time, then build one result per call_id.
+const outputs = await Promise.all(
+    reply.map(async (call) => ({
+        type: "function_call_output",
+        call_id: call.call_id,
+        output: await getWeather(JSON.parse(call.arguments)),
+    })),
+);
+
+for (const item of outputs) {
+    console.log(item.call_id, "->", item.output);
+}
+// call_1 -> 18°C and sunny
+// call_2 -> 12°C and rainy
+```
+
+```python tab="Python" tab-group="lang"
+import asyncio
+import json
+
+# One model reply with TWO function calls, in the shape the Responses API returns.
+reply = [
+    {"type": "function_call", "call_id": "call_1", "name": "get_weather", "arguments": '{"city":"Paris"}'},
+    {"type": "function_call", "call_id": "call_2", "name": "get_weather", "arguments": '{"city":"London"}'},
+]
+
+
+# A pretend weather API. Each lookup waits 50 ms, like a real network call.
+async def get_weather(city):
+    await asyncio.sleep(0.05)
+    weather = {"Paris": "18°C and sunny", "London": "12°C and rainy"}
+    return weather.get(city, f"No weather data for {city}")
+
+
+async def run_call(call):
+    output = await get_weather(**json.loads(call["arguments"]))
+    return {"type": "function_call_output", "call_id": call["call_id"], "output": output}
+
+
+async def main():
+    # Run both calls at the same time, then build one result per call_id.
+    outputs = await asyncio.gather(*(run_call(call) for call in reply))
+    for item in outputs:
+        print(item["call_id"], "->", item["output"])
+
+
+asyncio.run(main())
+# call_1 -> 18°C and sunny
+# call_2 -> 12°C and rainy
+```
+
+To turn it off, send `parallel_tool_calls: false`. That's useful when the calls depend on each other, or when a tool changes things and you want one action at a time.
+
+### Controlling tool use: `tool_choice`
+
+By default, the model decides whether to call a tool. The `tool_choice` setting overrides that:
+
+| `tool_choice` | What the model does | Use it when |
+| --- | --- | --- |
+| `"auto"` (the default) | Calls a tool or answers, as it sees fit | Almost always |
+| `"required"` | Must call at least one tool | A step that must look something up first |
+| `"none"` | Must not call any tool, even though tools are listed | A final "now summarize" step |
+| `{ type: "function", name: "get_weather" }` | Must call this exact tool | Extraction: you always want the arguments, as structured data |
+| `{ type: "allowed_tools", mode: "auto", tools: [...] }` | May only use a subset of the listed tools | Narrowing tools per step while the full list stays fixed, which keeps [prompt caching](../llm-apis/prompt-caching.mdx) working |
+
+## When a tool call fails
+
+Tools fail all the time: the arguments are wrong, the record doesn't exist, the API is down. The rule from the [interview answer](../../ai-interviews/questions/agents.mdx#how-do-you-handle-failed-tool-calls) holds here too: **never crash, and never hide the failure**. Turn every problem into a short, clear result that the model can act on:
+
+| Problem | What to send back |
+| --- | --- |
+| The model named a tool that doesn't exist | The error, and the list of real tools |
+| The arguments aren't valid JSON, or a field is missing | Which field is wrong, and what it should be |
+| The tool ran but failed (not found, no access) | What failed, and what the model could try instead |
+| A temporary failure (timeout, rate limit) | Nothing yet: **retry in code** first, with [backoff](../llm-apis/errors-and-retries.mdx), and only report it if it keeps failing |
+
+This function wraps every call that way. It never throws:
+
+```js tab="JavaScript" tab-group="lang"
+// The tools your code offers, with the arguments each one needs.
+const tools = {
+    get_weather: {
+        required: { city: "string" },
+        run: ({ city }) => {
+            const weather = { Paris: "18°C and sunny" };
+            if (!(city in weather)) {
+                throw new Error(`no weather data for ${city}`);
+            }
+            return weather[city];
+        },
+    },
+};
+
+// Turn one function call into a function_call_output. It never throws:
+// every problem becomes a short message the model can read and act on.
+function runToolCall(call) {
+    const result = (output) => ({ type: "function_call_output", call_id: call.call_id, output });
+
+    const tool = tools[call.name];
+    if (!tool) {
+        return result(`Error: unknown tool "${call.name}". Available tools: ${Object.keys(tools).join(", ")}.`);
+    }
+
+    let args;
+    try {
+        args = JSON.parse(call.arguments);
+    } catch {
+        return result("Error: the arguments were not valid JSON.");
+    }
+
+    for (const [name, type] of Object.entries(tool.required)) {
+        if (typeof args[name] !== type) {
+            return result(`Error: argument "${name}" must be a ${type}.`);
+        }
+    }
+
+    try {
+        return result(String(tool.run(args)));
+    } catch (error) {
+        return result(`Error: ${error.message}. Try a different city, or tell the user.`);
+    }
+}
+
+const calls = [
+    { call_id: "call_1", name: "get_weather", arguments: '{"city":"Paris"}' },
+    { call_id: "call_2", name: "get_forecast", arguments: '{"city":"Paris"}' },
+    { call_id: "call_3", name: "get_weather", arguments: '{"city": Paris}' },
+    { call_id: "call_4", name: "get_weather", arguments: '{"town":"Paris"}' },
+    { call_id: "call_5", name: "get_weather", arguments: '{"city":"Tokyo"}' },
+];
+
+for (const call of calls) {
+    console.log(`${call.call_id}: ${runToolCall(call).output}`);
+}
+// call_1: 18°C and sunny
+// call_2: Error: unknown tool "get_forecast". Available tools: get_weather.
+// call_3: Error: the arguments were not valid JSON.
+// call_4: Error: argument "city" must be a string.
+// call_5: Error: no weather data for Tokyo. Try a different city, or tell the user.
+```
+
+```python tab="Python" tab-group="lang"
+import json
+
+
+def get_weather(city):
+    weather = {"Paris": "18°C and sunny"}
+    if city not in weather:
+        raise ValueError(f"no weather data for {city}")
+    return weather[city]
+
+
+# The tools your code offers, with the arguments each one needs.
+tools = {
+    "get_weather": {"required": {"city": str}, "run": get_weather},
+}
+TYPE_NAMES = {str: "string", int: "number", bool: "boolean"}
+
+
+# Turn one function call into a function_call_output. It never raises:
+# every problem becomes a short message the model can read and act on.
+def run_tool_call(call):
+    def result(output):
+        return {"type": "function_call_output", "call_id": call["call_id"], "output": output}
+
+    tool = tools.get(call["name"])
+    if tool is None:
+        return result(f'Error: unknown tool "{call["name"]}". Available tools: {", ".join(tools)}.')
+
+    try:
+        args = json.loads(call["arguments"])
+    except json.JSONDecodeError:
+        return result("Error: the arguments were not valid JSON.")
+
+    for name, kind in tool["required"].items():
+        if not isinstance(args.get(name), kind):
+            return result(f'Error: argument "{name}" must be a {TYPE_NAMES[kind]}.')
+
+    try:
+        return result(str(tool["run"](**args)))
+    except Exception as error:
+        return result(f"Error: {error}. Try a different city, or tell the user.")
+
+
+calls = [
+    {"call_id": "call_1", "name": "get_weather", "arguments": '{"city":"Paris"}'},
+    {"call_id": "call_2", "name": "get_forecast", "arguments": '{"city":"Paris"}'},
+    {"call_id": "call_3", "name": "get_weather", "arguments": '{"city": Paris}'},
+    {"call_id": "call_4", "name": "get_weather", "arguments": '{"town":"Paris"}'},
+    {"call_id": "call_5", "name": "get_weather", "arguments": '{"city":"Tokyo"}'},
+]
+
+for call in calls:
+    print(f"{call['call_id']}: {run_tool_call(call)['output']}")
+# call_1: 18°C and sunny
+# call_2: Error: unknown tool "get_forecast". Available tools: get_weather.
+# call_3: Error: the arguments were not valid JSON.
+# call_4: Error: argument "city" must be a string.
+# call_5: Error: no weather data for Tokyo. Try a different city, or tell the user.
+```
+
+With `strict: true`, cases 3 and 4 shouldn't happen with a real model. Check anyway: the code costs a few lines, and not every provider or model offers strict mode. One more trap: the model may **claim** success ("Done, refunded!") after a tool failed. Show the user what your code knows happened, not only what the model says.
+
+## Security: the model only asks, your code decides
+
+A tool call is a **request**, written by a model that can be confused or manipulated, for example by [prompt injection](../prompting/prompt-injection.mdx) hidden in a web page it just read. So treat every argument like input from a stranger on the internet:
+
+| The model controls | Your code controls |
+| --- | --- |
+| Which tool to ask for | Which tools exist at all, for this user and this task |
+| The arguments | Checking them: types, limits ("refunds up to $50"), allow-lists |
+| Nothing else | Whose data it can reach (the **logged-in user's**, taken from the session) |
+| | The API keys, which never appear in the prompt |
+| | Asking a person to **approve** risky actions before they run |
+| | Logging every call |
+
+Put limits in code, not in the prompt. "Never refund more than $50" in the system prompt is a request; `if (amount > 50) reject()` is a rule. See [Safe and Reliable Agents](./agent-safety.mdx) and [Common Interview Questions #9](../../ai-interviews/common-questions.mdx#q9).
+
+## Built-in tools
+
+Some providers can also run tools **for you**, on their own servers. With the Responses API, you list them next to your functions, like `{ type: "web_search" }`, and the model uses them without your code doing anything. They include:
+
+- **Web search**: looks things up on the web, and cites the pages.
+- **File search**: searches documents you uploaded to the provider: a ready-made RAG.
+- **Code interpreter**: runs Python in a sandbox, good for maths and data files.
+- **Computer use**: operates a computer screen, clicking and typing.
+- **Image generation**.
+- **Remote MCP servers**: tools other people host, through [MCP](./mcp.mdx).
+
+Built-in tools save a lot of work. The trade-offs: you get less control over what happens, they're specific to one provider, and they cost extra. Your own function tools work the same way with every provider.
+
+## Other providers
+
+The idea is the same everywhere. The names differ:
+
+| | OpenAI (Responses API) | Anthropic (Messages API) | Google Gemini |
+| --- | --- | --- | --- |
+| Tool definition | `{ type: "function", name, description, parameters }` | `{ name, description, input_schema }` | `functionDeclarations: [{ name, description, parameters }]` |
+| How the model asks | A `function_call` item. `arguments` is a JSON **string** | A `tool_use` content block, with `stop_reason: "tool_use"`. `input` is a JSON **object** | A `functionCall` part. `args` is a JSON **object** |
+| Matching ID | `call_id` | The block's `id` | Matched by `name`; newer versions add an `id` |
+| Sending the result | A `function_call_output` item with `call_id` | A `tool_result` block, inside a **user** message, with `tool_use_id` | A `functionResponse` part with `name` and a `response` object |
+| Marking an error | Write it in the output text | `is_error: true` on the `tool_result` | Put it in the `response` object |
+
+Open-weight models served by Ollama or vLLM support tool calling too, through the same OpenAI-style requests, if the model itself was trained for it.
+
+## In the interview
+
+"How does function calling work?" is one of the most asked questions: [Common Interview Questions #7](../../ai-interviews/common-questions.mdx#q7). The crisp answers to the follow-ups are in [What is function calling?](../../ai-interviews/questions/agents.mdx#what-is-function-calling), [How can an LLM call external APIs?](../../ai-interviews/questions/agents.mdx#how-can-an-llm-call-external-apis) and [How do you handle failed tool calls?](../../ai-interviews/questions/agents.mdx#how-do-you-handle-failed-tool-calls).
+
+<Callout title="Remember this" type="success">
+  - A tool = **your function** + a **description** (name, what it does, when to use it, a JSON Schema). The model only ever sees the description.
+  - The round trip: send tools → the model returns a **`function_call`** (`name`, `arguments` as a JSON string, `call_id`) → **your code** runs it → send a **`function_call_output`** with the same `call_id` → the model answers.
+  - The API is stateless: send back the model's **whole output**, plus every result.
+  - Describe tools like docs for a new teammate: what, when, when not, what comes back. Use `enum`s. Don't ask for what your code already knows.
+  - **`strict: true`** guarantees the shape, not the sense. Still check the values.
+  - Several calls at once: run them in parallel, and return **one result per `call_id`**. `tool_choice` forces or blocks tool use.
+  - Failures become **short, clear results**, never crashes. Retry temporary errors in code first.
+  - **The model asks, your code decides**: permissions, limits and approvals live in code.
+</Callout>

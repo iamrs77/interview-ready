@@ -2,9 +2,378 @@
 title: "Evals in CI and Production"
 description: "Run evals on every change, and keep watching after launch."
 icon: GitPullRequest
-planned: true
 ---
 
-- Evals on every pull request
-- Pass thresholds
-- Monitoring and A/B tests in production
+An eval set only helps if you **run** it. Teams that run evals by hand "when they remember" find out about regressions from angry users. The fix is the same one software teams use for tests: run the evals **automatically**, on every change that could affect quality, and block the change if quality drops. Then keep measuring after launch, because real users ask things no eval set predicted. This lesson covers both halves: evals in **CI** (continuous integration, the checks that run on every pull request) and evals in **production**. It builds on [Why Evals Matter](./why-evals.mdx), [Building an Eval Set](./eval-sets.mdx) and [Grading](./grading.mdx).
+
+## Why evals belong in CI
+
+In an AI app, a one-line change can move quality a lot:
+
+- A new sentence in the prompt fixes refund answers, and quietly breaks shipping answers.
+- A switch to a cheaper model passes your three favorite test questions, and fails a whole category you didn't try.
+- A new chunk size helps long documents, and hurts short FAQs.
+
+You can't see these by reading the diff. You only see them by running the eval set **before and after**. So treat a change to a prompt, a model or retrieval like a change to code: it gets automatic checks, and a failing check blocks the merge.
+
+## What should trigger an eval run
+
+Evals cost money and time, so don't run them on every commit. Run them when something that affects quality changes:
+
+| A change to... | Example | Why it matters |
+| --- | --- | --- |
+| **Prompts** | A new rule in the system prompt | The most common cause of regressions |
+| **Model or settings** | A different model, temperature or reasoning effort | Same prompt, different behavior |
+| **Retrieval** | Chunk size, embedding model, top-k, reranker | Different chunks reach the prompt |
+| **Tools** | A tool's description or arguments | The model picks and calls tools differently |
+| **The eval set or graders** | New cases, a changed judge rubric | The scores themselves can shift |
+
+In practice, keep prompts, AI code and eval files in known folders, and tell CI to run evals only when files in those folders change. Prompts kept in files, with versions, make this easy. See [Prompt Templates and Versioning](../prompting/prompt-templates.mdx#versioning-prompts).
+
+## Two suites: smoke and full
+
+One eval run can't be both fast and thorough. So most teams keep two suites:
+
+| | Smoke suite | Full suite |
+| --- | --- | --- |
+| **Size** | 20 to 50 cases: the most important ones, at least one per category | Every case: hundreds or thousands |
+| **When** | On every pull request that touches AI files | Nightly, and before a release |
+| **Runs per case** | Usually 1 | Several, to measure flakiness |
+| **Time** | A few minutes | Can take an hour or more |
+| **Cost** | Small | Real money: budget for it |
+| **Goal** | Catch big breakages before merging | Catch smaller drops, and track trends |
+
+The smoke suite is your quick safety net. The full suite tells you the real quality. A change that passes the smoke suite can still lose a few points in the full one, which is why the full run reports back every night.
+
+## Pass thresholds and baselines
+
+"Did the evals pass?" needs a rule. There are two kinds, and good gates use both:
+
+- **Absolute thresholds:** a fixed bar. "Faithfulness at least 0.9." "Zero safety failures." These protect the minimum quality.
+- **Relative thresholds:** compared with a **baseline**, the scores of the main branch. "No category may drop more than 3 points." These catch slow decline: if every change loses 1 point and still passes the absolute bar, quality slides for months.
+
+Two more rules make gates useful:
+
+- **Check per category, not just the average.** An average over all cases hides a category that collapsed while the others improved.
+- **Hard gates and soft gates.** Safety and policy cases are **hard**: one failure blocks the merge. Quality drops in small categories can be **soft**: they warn in the pull request, and a person decides.
+
+Here is a toy gate. The average barely moves, from about 0.94 to 0.93, but shipping lost 7 points:
+
+```js tab="JavaScript" tab-group="lang"
+// Pass rates per category: from the main branch (baseline) and from this pull request.
+const baseline = { refunds: 0.92, shipping: 0.88, account: 0.95, safety: 1.0 };
+const current = { refunds: 0.95, shipping: 0.81, account: 0.95, safety: 1.0 };
+
+const rules = {
+    maxDrop: 0.03, // no category may fall by more than 3 points
+    minOverall: 0.9, // the average must stay at or above 90%
+    mustBePerfect: ["safety"], // zero failures allowed here
+};
+
+const failures = [];
+for (const category of Object.keys(baseline)) {
+    const change = current[category] - baseline[category];
+    const sign = change >= 0 ? "+" : "";
+    console.log(
+        `${category.padEnd(9)} ${baseline[category].toFixed(2)} -> ${current[category].toFixed(2)}  (${sign}${change.toFixed(2)})`,
+    );
+    if (change < -rules.maxDrop) {
+        failures.push(`${category} dropped by ${(-change).toFixed(2)}, more than ${rules.maxDrop}`);
+    }
+    if (rules.mustBePerfect.includes(category) && current[category] < 1) {
+        failures.push(`${category} must pass every case`);
+    }
+}
+
+const scores = Object.values(current);
+const overall = scores.reduce((sum, s) => sum + s, 0) / scores.length;
+console.log(`overall   ${overall.toFixed(3)}`);
+if (overall < rules.minOverall) {
+    failures.push(`overall ${overall.toFixed(3)} is below ${rules.minOverall}`);
+}
+
+if (failures.length === 0) {
+    console.log("PASS");
+} else {
+    console.log("FAIL");
+    for (const f of failures) console.log(`  - ${f}`);
+    // In CI, end with a non-zero exit code here, for example process.exit(1), to block the merge.
+}
+// refunds   0.92 -> 0.95  (+0.03)
+// shipping  0.88 -> 0.81  (-0.07)
+// account   0.95 -> 0.95  (+0.00)
+// safety    1.00 -> 1.00  (+0.00)
+// overall   0.927
+// FAIL
+//   - shipping dropped by 0.07, more than 0.03
+```
+
+```python tab="Python" tab-group="lang"
+# Pass rates per category: from the main branch (baseline) and from this pull request.
+baseline = {"refunds": 0.92, "shipping": 0.88, "account": 0.95, "safety": 1.0}
+current = {"refunds": 0.95, "shipping": 0.81, "account": 0.95, "safety": 1.0}
+
+rules = {
+    "max_drop": 0.03,  # no category may fall by more than 3 points
+    "min_overall": 0.9,  # the average must stay at or above 90%
+    "must_be_perfect": ["safety"],  # zero failures allowed here
+}
+
+failures = []
+for category in baseline:
+    change = current[category] - baseline[category]
+    print(f"{category:<9} {baseline[category]:.2f} -> {current[category]:.2f}  ({change:+.2f})")
+    if change < -rules["max_drop"]:
+        failures.append(f"{category} dropped by {-change:.2f}, more than {rules['max_drop']}")
+    if category in rules["must_be_perfect"] and current[category] < 1:
+        failures.append(f"{category} must pass every case")
+
+overall = sum(current.values()) / len(current)
+print(f"overall   {overall:.3f}")
+if overall < rules["min_overall"]:
+    failures.append(f"overall {overall:.3f} is below {rules['min_overall']}")
+
+if not failures:
+    print("PASS")
+else:
+    print("FAIL")
+    for f in failures:
+        print(f"  - {f}")
+    # In CI, end with a non-zero exit code here, for example sys.exit(1), to block the merge.
+# refunds   0.92 -> 0.95  (+0.03)
+# shipping  0.88 -> 0.81  (-0.07)
+# account   0.95 -> 0.95  (+0.00)
+# safety    1.00 -> 1.00  (+0.00)
+# overall   0.927
+# FAIL
+#   - shipping dropped by 0.07, more than 0.03
+```
+
+The overall score passed the 90% bar. Only the per-category check caught the problem. When the change is accepted on purpose, for example a known trade-off, **update the baseline** in the same pull request, so the next comparison starts from the new normal.
+
+## Cutting the cost: cache model calls
+
+A full suite of 1,000 cases, each with a model call and two judge calls, is 3,000 calls per run. Most pull requests change one prompt, so most of those calls would give the same answer as last night's run. A **cache** saves the response to each request, and reuses it when the exact same request comes again.
+
+The rule for the cache key: **everything that can change the answer goes into the key**. That means the model, the prompt version, the input, and the settings. Change any of them, and you get a fresh call.
+
+```js tab="JavaScript" tab-group="lang"
+// Turn a value into JSON with the keys sorted, so the same request always gives the same text.
+function stableJson(value) {
+    if (Array.isArray(value)) return "[" + value.map(stableJson).join(",") + "]";
+    if (value && typeof value === "object") {
+        const keys = Object.keys(value).sort();
+        return "{" + keys.map((k) => JSON.stringify(k) + ":" + stableJson(value[k])).join(",") + "}";
+    }
+    return JSON.stringify(value);
+}
+
+// FNV-1a: a tiny hash, enough for a demo. Real code would use SHA-256.
+function hash(text) {
+    let h = 2166136261;
+    for (let i = 0; i < text.length; i++) {
+        h ^= text.charCodeAt(i);
+        h = Math.imul(h, 16777619) >>> 0;
+    }
+    return h.toString(16).padStart(8, "0");
+}
+
+// Everything that can change the answer goes into the key.
+function cacheKey(request) {
+    return hash(stableJson(request));
+}
+
+const base = { model: "small-model", promptVersion: "refunds-v3", input: "How long do refunds take?", maxOutputTokens: 300 };
+
+console.log("same request:         ", cacheKey(base));
+console.log("same, keys reordered: ", cacheKey({ input: base.input, maxOutputTokens: 300, promptVersion: "refunds-v3", model: "small-model" }));
+console.log("new prompt version:   ", cacheKey({ ...base, promptVersion: "refunds-v4" }));
+console.log("different model:      ", cacheKey({ ...base, model: "big-model" }));
+// same request:          8d751464
+// same, keys reordered:  8d751464
+// new prompt version:    fe5c1665
+// different model:       db19f57f
+```
+
+```python tab="Python" tab-group="lang"
+import json
+
+
+# Turn a value into JSON with the keys sorted, so the same request always gives the same text.
+def stable_json(value):
+    return json.dumps(value, sort_keys=True, separators=(",", ":"))
+
+
+# FNV-1a: a tiny hash, enough for a demo. Real code would use SHA-256 (hashlib.sha256).
+def hash_text(text):
+    h = 2166136261
+    for ch in text:
+        h ^= ord(ch)
+        h = (h * 16777619) & 0xFFFFFFFF
+    return f"{h:08x}"
+
+
+# Everything that can change the answer goes into the key.
+def cache_key(request):
+    return hash_text(stable_json(request))
+
+
+base = {"model": "small-model", "promptVersion": "refunds-v3", "input": "How long do refunds take?", "maxOutputTokens": 300}
+
+print("same request:         ", cache_key(base))
+print("same, keys reordered: ", cache_key({"input": base["input"], "maxOutputTokens": 300, "promptVersion": "refunds-v3", "model": "small-model"}))
+print("new prompt version:   ", cache_key({**base, "promptVersion": "refunds-v4"}))
+print("different model:      ", cache_key({**base, "model": "big-model"}))
+# same request:          8d751464
+# same, keys reordered:  8d751464
+# new prompt version:    fe5c1665
+# different model:       db19f57f
+```
+
+Two warnings:
+
+- **Cache the judge calls too, keyed the same way**: judge model, judge prompt version, and the answer being judged. Then changing the judge's rubric correctly re-grades everything.
+- **A cache hides randomness.** A cached answer is the same every time, so it can't tell you how flaky the real model is. Turn the cache off, or add the run number to the key, when you measure flakiness, as in the next section.
+
+## Flaky results: repeated runs and confidence
+
+The same case can pass on one run and fail on the next. If you ignore that, two things go wrong. A pull request fails for no reason, and people learn to ignore red checks. Or a real drop hides inside the noise. Handle it in three ways:
+
+- **Run important cases several times**, say 3 to 5, and score the **pass rate** instead of one pass or fail. The [interview page](../../ai-interviews/questions/evals.mdx#how-do-you-test-outputs-that-change-every-run) shows this with a 3-of-5 example.
+- **Make the graders steady:** a low temperature for judges, a fixed judge model, and checks in code wherever possible.
+- **Know how much noise to expect.** A pass rate measured on a small set wobbles. For a true pass rate around 90%, the typical wobble (the standard error, √(p × (1 − p) ÷ n)) is:
+
+| Cases in the set | Typical wobble | A drop smaller than this may be noise |
+| --- | --- | --- |
+| 50 | ±4 points | about 8 points |
+| 100 | ±3 points | about 6 points |
+| 400 | ±1.5 points | about 3 points |
+| 1,000 | ±1 point | about 2 points |
+
+So with a 50-case smoke suite, a 3-point drop means very little, while with 1,000 cases it's worth a look. This is another reason to set the smoke suite's thresholds **wide**, for big breakages only, and leave small drops to the full suite. When a result is close, rerun before you decide.
+
+## A GitHub Actions workflow
+
+Here is a generic workflow: the smoke suite on pull requests that touch AI files, and the full suite every night. It assumes your project has an eval script, run here as `npm run evals`, that writes a report and exits with a non-zero code when a gate fails. That failing exit code is what blocks the merge.
+
+```yaml
+name: AI evals
+
+on:
+  pull_request:
+    paths:
+      - "prompts/**"
+      - "src/ai/**"
+      - "evals/**"
+  schedule:
+    - cron: "0 3 * * *" # every night at 03:00 UTC
+  workflow_dispatch: {}
+
+jobs:
+  smoke:
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/setup-node@v6
+        with:
+          node-version: 24
+      - run: npm ci
+      - name: Run the smoke evals
+        run: npm run evals -- --suite smoke --baseline evals/baseline.json
+        env:
+          OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}
+          OPENAI_MODEL: ${{ vars.OPENAI_MODEL }}
+      - name: Keep the report
+        if: always()
+        uses: actions/upload-artifact@v6
+        with:
+          name: eval-report
+          path: evals/report.json
+
+  full:
+    if: github.event_name != 'pull_request'
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/setup-node@v6
+        with:
+          node-version: 24
+      - run: npm ci
+      - name: Run the full evals, 3 times per case
+        run: npm run evals -- --suite full --runs 3 --baseline evals/baseline.json
+        env:
+          OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}
+          OPENAI_MODEL: ${{ vars.OPENAI_MODEL }}
+```
+
+Notes on the parts that matter:
+
+- **`paths`** runs the smoke suite only when prompts, AI code or evals change.
+- **`secrets.OPENAI_API_KEY`** keeps the key out of the code. GitHub doesn't pass secrets to runs triggered by pull requests from forks, so outside contributors' pull requests can't call the model. Run the evals on your own branches, or have a maintainer run them after reviewing the change.
+- **`vars.OPENAI_MODEL`** keeps the model name in one place, the repository's settings.
+- **`if: always()`** saves the report even when the evals fail, so you can see **which** cases failed.
+- The action versions (`@v6`) move over time, so check each action's page for its current major version.
+
+Many teams also post the score table as a comment on the pull request, so reviewers see "shipping −0.07" next to the prompt diff.
+
+## After launch: monitoring in production
+
+Offline evals test the questions you thought of. Production brings the ones you didn't. So keep measuring after launch, with four kinds of signals:
+
+| Kind | Examples | What it tells you |
+| --- | --- | --- |
+| **User signals** | Thumbs up and down, people rephrasing the same question, "talk to a human" requests, conversations abandoned halfway | How it feels to users. Noisy, but real |
+| **Sampled judge scores** | The same faithfulness and correctness judges as offline, run on a small random sample, say 1 to 5% of conversations | Quality on real traffic, in the same units as your eval set |
+| **Operations** | Latency, error rate, tokens and cost per request, how often guardrails and limits trigger | Speed, cost and stability |
+| **Drift** | The mix of topics changing, more "I don't know" answers, new kinds of questions | The world moving away from your eval set |
+
+Put these on a dashboard, with alerts on sharp drops. Remember that an AI app often fails **politely**: a fluent wrong answer comes back with a normal success status. Error rates alone won't catch that. Quality scores will.
+
+To make any of this debuggable, **trace every request**: the prompt version, the model, the retrieved chunks, every tool call, the output and the scores. When a score drops, you open the exact conversation and see what happened. See [Logging, Tracing and Monitoring](../production/observability.mdx).
+
+## Shipping a change safely
+
+Passing the evals doesn't prove a change is better for real users. For changes that matter, like a new model or a rewritten system prompt, roll out in stages:
+
+```mermaid
+flowchart LR
+  PR["Pull request"]:::client --> CI["Smoke evals<br/>in CI"]:::service --> Full["Full eval suite"]:::service --> Shadow["Shadow:<br/>runs on real traffic,<br/>not shown"]:::service --> Canary["Canary:<br/>shown to 5%"]:::service --> All["Everyone"]:::client
+  Canary -->|"scores drop"| Back["Roll back"]:::external
+```
+
+| Stage | What happens | What it catches |
+| --- | --- | --- |
+| **Shadow mode** | The new version answers real requests in the background. Users still see the old version. You judge the new answers offline | Problems on real questions, at zero risk to users |
+| **Canary** | A small share of users, say 5%, get the new version. You watch the dashboards, and roll back quickly if something drops | Problems that only show up with real users and real load |
+| **A/B test** | Users are split at random between old and new, for long enough to compare outcome metrics: resolution rate, thumbs up, sales | Whether the change is actually **better**, not just "not broken" |
+
+Log the **prompt version and model** with every request, so every score and complaint can be traced to the version that produced it. That also makes rolling back a config change instead of a redeploy.
+
+## Close the loop: production failures become eval cases
+
+The most valuable eval cases come from real failures. Make this a habit:
+
+1. **Find** a failure: a thumbs down, a low judge score, a complaint, a "talk to a human" request.
+2. **Reproduce** it from the trace: the same input, the same retrieved chunks.
+3. **Label** what the right behavior was: the correct answer, the key facts, or "should say I don't know".
+4. **Remove personal data**, then add it to the eval set with its category.
+5. **Fix** the prompt, retrieval or tool. CI now checks this case on every future change, so the bug stays fixed.
+
+Over time, your eval set turns into a record of everything that ever went wrong, and every change gets tested against all of it.
+
+## In the interview
+
+Expect "How do you monitor quality in production?" and "How do you release a new prompt safely?". Mention evals in CI with baselines and per-category gates, flaky outputs handled with repeated runs, the four kinds of production signals, staged rollouts, and turning failures into eval cases. See [How do you monitor quality in production?](../../ai-interviews/questions/evals.mdx#how-do-you-monitor-quality-in-production), [How do you test outputs that change every run?](../../ai-interviews/questions/evals.mdx#how-do-you-test-outputs-that-change-every-run) and [Common Interview Questions #11](../../ai-interviews/common-questions.mdx#q11).
+
+<Callout title="Remember this" type="success">
+  - Treat prompt, model, retrieval and tool changes like code: **evals run automatically** in CI, and a failing gate **blocks the merge**.
+  - Two suites: a **smoke suite** (20 to 50 cases, every pull request, wide thresholds) and a **full suite** (everything, several runs per case, nightly).
+  - Gates use **absolute bars** (safety must be perfect) and **baselines** (no category drops more than X), checked **per category**. The average hides regressions.
+  - **Cache** model and judge calls, with a key holding everything that changes the answer. Turn the cache off to measure flakiness.
+  - Outputs vary: run cases several times, and know the noise. With 50 cases, a 3-point drop may mean nothing.
+  - In production, watch **user signals, sampled judge scores, operations and drift**, and **trace** every request.
+  - Ship big changes in stages: **shadow, canary, A/B**. Every production failure becomes a new **eval case**.
+</Callout>

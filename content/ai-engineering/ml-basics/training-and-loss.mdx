@@ -2,9 +2,310 @@
 title: "Training, Loss and Gradient Descent"
 description: "How a model gets better: measure how wrong it is, then nudge it."
 icon: TrendingDown
-planned: true
 ---
 
-- Loss: a score for how wrong the model is
-- Gradient descent: walking downhill
-- Learning rate, epochs and batches
+Every model, from a two-line spam filter to the biggest LLM, learns the same way: make a guess, measure how wrong it was, and nudge its numbers so the next guess is a little less wrong. Do that millions of times. This lesson explains the three words behind that loop, **loss**, **gradient** and **learning rate**, and the settings you'll meet when you fine-tune a model.
+
+## The training loop
+
+A model is a function with adjustable numbers inside, called **weights** or **parameters**. At the start, the weights are random, so the model's guesses are bad. Training repeats four steps:
+
+```mermaid
+flowchart LR
+  P["1. Predict<br/>run the examples<br/>through the model"]:::service --> L["2. Measure<br/>how wrong? (the loss)"]:::service --> G["3. Find the direction<br/>which way should each<br/>weight move? (the gradient)"]:::service --> U["4. Nudge<br/>move each weight<br/>a small step"]:::service --> P
+```
+
+The rest of this lesson takes those steps one at a time.
+
+## Loss: a score for how wrong the model is
+
+To improve, the model needs **one number** that says how wrong it is. That number is the **loss**. Lower is better, and 0 means perfect.
+
+Different tasks use different loss functions. You only need to know two.
+
+### Mean squared error: for numbers
+
+When the model predicts a **number** (regression), the usual loss is **mean squared error (MSE)**: for each example, take the error (prediction minus truth), square it, then average.
+
+Say a model predicts delivery times:
+
+| Order | Predicted | Real | Error | Error squared |
+| --- | --- | --- | --- | --- |
+| A | 30 min | 32 min | -2 | 4 |
+| B | 45 min | 40 min | 5 | 25 |
+| C | 20 min | 21 min | -1 | 1 |
+
+MSE = (4 + 25 + 1) ÷ 3 = **10**.
+
+Why square the error? Two reasons. Squares are never negative, so errors in opposite directions can't cancel out. And squaring punishes **big** mistakes much more than small ones: being 5 minutes off counts 25 times as much as being 1 minute off.
+
+### Cross-entropy: how surprised the model was
+
+When the model picks a **category** (classification), it outputs a probability for each option. The loss then asks one question: **how much probability did the model give the right answer?**
+
+This loss is called **cross-entropy**. For one example, it's the negative logarithm of the probability the model gave to the right answer. In plain words: **how surprised the model was by the right answer.**
+
+- The model gave the right answer 92%: barely surprised. Low loss.
+- It gave the right answer 1%: very surprised. High loss.
+
+This is the loss LLMs are trained on. Every token of training text is a test: the model predicts the next token, and the loss measures how much probability it gave to the token that really came next.
+
+```js tab="JavaScript" tab-group="lang"
+// The model's probability for the RIGHT next token, " Paris",
+// at three points during training.
+const checkpoints = [
+    { when: "start of training", pParis: 0.01 },
+    { when: "halfway", pParis: 0.5 },
+    { when: "end of training", pParis: 0.92 },
+];
+
+for (const { when, pParis } of checkpoints) {
+    const loss = -Math.log(pParis); // cross-entropy: how surprised the model was
+    console.log(`${when.padEnd(18)} p = ${pParis.toFixed(2)}  loss = ${loss.toFixed(2)}`);
+}
+// start of training  p = 0.01  loss = 4.61
+// halfway            p = 0.50  loss = 0.69
+// end of training    p = 0.92  loss = 0.08
+```
+
+```python tab="Python" tab-group="lang"
+import math
+
+# The model's probability for the RIGHT next token, " Paris",
+# at three points during training.
+checkpoints = [
+    ("start of training", 0.01),
+    ("halfway", 0.5),
+    ("end of training", 0.92),
+]
+
+for when, p_paris in checkpoints:
+    loss = -math.log(p_paris)  # cross-entropy: how surprised the model was
+    print(f"{when:<18} p = {p_paris:.2f}  loss = {loss:.2f}")
+# start of training  p = 0.01  loss = 4.61
+# halfway            p = 0.50  loss = 0.69
+# end of training    p = 0.92  loss = 0.08
+```
+
+The logarithm makes the loss explode as the probability of the right answer gets close to 0. Being confidently wrong is punished hardest.
+
+You'll sometimes see **perplexity** in papers and model reports. It's the same loss, turned back into a more readable number. A perplexity of 10 roughly means "on average, the model was as unsure as if it were choosing between 10 equally likely tokens". Lower is better.
+
+| Task | Typical loss | Asks |
+| --- | --- | --- |
+| Predict a number | Mean squared error | How far off was the number, with big misses punished more? |
+| Pick a category, including the next token | Cross-entropy | How much probability went to the right answer? |
+
+## Gradient descent: walking downhill in fog
+
+Now we have a number for "how wrong". How do we make it smaller?
+
+Picture the loss as a landscape. Every possible setting of the weights is a spot on the map, and the height at that spot is the loss. Training means finding a low spot.
+
+The catch: the model can't see the landscape. It's like standing on a hillside in thick fog. You can't see the valley, but you **can** feel which way the ground slopes under your feet. So you take a small step downhill, feel the slope again, and repeat. Eventually you reach the bottom.
+
+That's **gradient descent**:
+
+- The **gradient** is the slope: for every weight, it says which direction makes the loss go **up**, and how steeply.
+- So you move every weight a small step in the **opposite** direction, downhill.
+- The size of the step is set by the **learning rate**.
+
+As one line: **new weight = old weight − learning rate × gradient**.
+
+For a model with one weight, the gradient is one number. For an LLM with billions of weights, it's billions of numbers, one per weight, worked out together by **backpropagation**. The [Neural Networks in One Page](./neural-networks.mdx) lesson shows how.
+
+## Watch a model learn
+
+Here a model with one weight, `w`, predicts `y = w × x`. It learns from four examples that follow the rule `y = 2x`, but it isn't told the rule. It starts at `w = 0` and walks downhill using mean squared error.
+
+```js tab="JavaScript" tab-group="lang"
+const xs = [1, 2, 3, 4];
+const ys = [2, 4, 6, 8]; // the rule is y = 2x, but the model doesn't know that
+
+let w = 0; // start with a bad guess
+const learningRate = 0.01;
+
+for (let step = 1; step <= 50; step++) {
+    // How wrong is the current w (loss), and which way is downhill (gradient)?
+    let loss = 0;
+    let gradient = 0;
+    for (let i = 0; i < xs.length; i++) {
+        const error = w * xs[i] - ys[i];
+        loss += error * error;
+        gradient += 2 * error * xs[i];
+    }
+    loss /= xs.length;
+    gradient /= xs.length;
+
+    w -= learningRate * gradient; // take a small step downhill
+
+    if (step === 1 || step % 10 === 0) {
+        console.log(`step ${step}: loss = ${loss.toFixed(3)}, w is now ${w.toFixed(3)}`);
+    }
+}
+// step 1: loss = 30.000, w is now 0.300
+// step 10: loss = 1.609, w is now 1.606
+// step 20: loss = 0.062, w is now 1.922
+// step 30: loss = 0.002, w is now 1.985
+// step 40: loss = 0.000, w is now 1.997
+// step 50: loss = 0.000, w is now 1.999
+```
+
+```python tab="Python" tab-group="lang"
+xs = [1, 2, 3, 4]
+ys = [2, 4, 6, 8]  # the rule is y = 2x, but the model doesn't know that
+
+w = 0.0  # start with a bad guess
+learning_rate = 0.01
+
+for step in range(1, 51):
+    # How wrong is the current w (loss), and which way is downhill (gradient)?
+    loss = 0.0
+    gradient = 0.0
+    for x, y in zip(xs, ys):
+        error = w * x - y
+        loss += error * error
+        gradient += 2 * error * x
+    loss /= len(xs)
+    gradient /= len(xs)
+
+    w -= learning_rate * gradient  # take a small step downhill
+
+    if step == 1 or step % 10 == 0:
+        print(f"step {step}: loss = {loss:.3f}, w is now {w:.3f}")
+# step 1: loss = 30.000, w is now 0.300
+# step 10: loss = 1.609, w is now 1.606
+# step 20: loss = 0.062, w is now 1.922
+# step 30: loss = 0.002, w is now 1.985
+# step 40: loss = 0.000, w is now 1.997
+# step 50: loss = 0.000, w is now 1.999
+```
+
+Where does the gradient line come from? For each example, the loss is `error²`. If you nudge `w` up a little, the error changes by `x` times that nudge, so the loss changes by about `2 × error × x` times the nudge. That's the slope. When `w` is too small, the errors are negative, so the gradient is negative, and subtracting it **raises** `w`. The formula always points downhill.
+
+The loss falls fast at first, then slowly, as the slope flattens near the bottom.
+
+## The learning rate: not too big, not too small
+
+The learning rate is the most important setting in training. Here is the same model trained for 20 steps with four different learning rates:
+
+```js tab="JavaScript" tab-group="lang"
+const xs = [1, 2, 3, 4];
+const ys = [2, 4, 6, 8]; // the rule is y = 2x
+
+// Train for 20 steps with one learning rate. Keep w after every step.
+function train(learningRate) {
+    let w = 0;
+    const history = [];
+    for (let step = 1; step <= 20; step++) {
+        let gradient = 0;
+        for (let i = 0; i < xs.length; i++) {
+            gradient += 2 * (w * xs[i] - ys[i]) * xs[i];
+        }
+        w -= learningRate * (gradient / xs.length);
+        history.push(w);
+    }
+    return history;
+}
+
+for (const learningRate of [0.001, 0.01, 0.1, 0.15]) {
+    const w = train(learningRate);
+    const firstSteps = w.slice(0, 3).map((value) => value.toFixed(3)).join(", ");
+    console.log(`rate ${String(learningRate).padEnd(5)}: w = ${firstSteps} ... after 20 steps: ${w[19].toFixed(3)}`);
+}
+// rate 0.001: w = 0.030, 0.060, 0.089 ... after 20 steps: 0.522
+// rate 0.01 : w = 0.300, 0.555, 0.772 ... after 20 steps: 1.922
+// rate 0.1  : w = 3.000, 1.500, 2.250 ... after 20 steps: 2.000
+// rate 0.15 : w = 4.500, -1.125, 5.906 ... after 20 steps: -171.472
+```
+
+```python tab="Python" tab-group="lang"
+xs = [1, 2, 3, 4]
+ys = [2, 4, 6, 8]  # the rule is y = 2x
+
+
+# Train for 20 steps with one learning rate. Keep w after every step.
+def train(learning_rate):
+    w = 0.0
+    history = []
+    for step in range(20):
+        gradient = sum(2 * (w * x - y) * x for x, y in zip(xs, ys))
+        w -= learning_rate * (gradient / len(xs))
+        history.append(w)
+    return history
+
+
+for learning_rate in [0.001, 0.01, 0.1, 0.15]:
+    w = train(learning_rate)
+    first_steps = ", ".join(f"{value:.3f}" for value in w[:3])
+    print(f"rate {str(learning_rate):<5}: w = {first_steps} ... after 20 steps: {w[19]:.3f}")
+# rate 0.001: w = 0.030, 0.060, 0.089 ... after 20 steps: 0.522
+# rate 0.01 : w = 0.300, 0.555, 0.772 ... after 20 steps: 1.922
+# rate 0.1  : w = 3.000, 1.500, 2.250 ... after 20 steps: 2.000
+# rate 0.15 : w = 4.500, -1.125, 5.906 ... after 20 steps: -171.472
+```
+
+| Learning rate | What happened | In the fog |
+| --- | --- | --- |
+| 0.001 | Crawled from 0 to 0.52. Correct direction, far too slow | Tiny shuffling steps |
+| 0.01 | Smooth progress to 1.92 | Sensible steps |
+| 0.1 | Jumped past 2 to 3.0, back to 1.5, then settled on 2 | Big steps that overshoot, but by less each time |
+| 0.15 | Jumped to 4.5, then -1.1, then 5.9, then off to -171 | Leaping so far you land higher on the other side, every time |
+
+The last row is called **diverging**: the loss gets bigger instead of smaller, and training "blows up". In a real training run, you'd see the loss shoot up, or turn into `NaN`, meaning "not a number".
+
+There's no perfect learning rate for every model. Too small wastes time and money. Too big makes training unstable. Real training runs often start with a **warm-up** of small steps, then lower the rate gradually as training goes on, so the model takes big steps early and careful ones near the bottom.
+
+## Valleys that aren't the lowest
+
+Our one-weight model has one valley, so gradient descent always finds the best answer. Real models have landscapes with countless hills and valleys in billions of dimensions. Gradient descent finds **a** low point, not always **the** lowest one.
+
+In practice, for large neural networks, this matters less than you'd expect: most low points they find work about equally well. But it's why the honest phrase is "gradient descent finds a good solution", not "the best solution". Interviewers like hearing that difference.
+
+## Epochs, batches and stochastic gradient descent
+
+Our example computed the gradient over **all** the training examples before each step. With 4 examples, that's fine. With billions, it's far too slow. Three words describe how real training handles this:
+
+- A **batch** is a small group of examples, say 32 or 1,000, used for **one** step. The gradient is computed on just that batch.
+- One **epoch** is one full pass through the whole training set.
+- **Stochastic gradient descent (SGD)**, or **mini-batch gradient descent**, means taking steps based on batches instead of the whole dataset. "Stochastic" means random: each batch is a random sample, so each step's direction is a little noisy, but you take many more steps for the same work.
+
+An example: 10,000 training examples, a batch size of 100.
+
+| | Number |
+| --- | --- |
+| Steps per epoch | 10,000 ÷ 100 = **100** |
+| Steps for 3 epochs | **300** |
+| Examples used per step | **100** |
+
+Why batches and not single examples? One example gives a very noisy direction. A batch averages out the noise, and GPUs are built to process a whole batch at once.
+
+Why not the whole dataset per step? It's too big to fit in memory, and you'd wait a long time between steps. Many slightly noisy steps beat a few perfect ones.
+
+LLM pre-training is so big that the model often sees most of its data only about once. Fine-tuning works on small datasets, so it typically runs for a few epochs.
+
+## The settings you'll actually touch
+
+As an AI engineer, you probably won't train a model from scratch. But fine-tuning APIs and libraries ask you for exactly these settings. They're called **hyperparameters**: settings **you** choose, as opposed to **parameters**, the weights the model learns.
+
+| Setting | What it controls | Too low | Too high |
+| --- | --- | --- | --- |
+| **Learning rate** | The size of each step | Training is slow, and the model barely changes | Training is unstable, or the model forgets what it knew |
+| **Epochs** | How many passes over your data | The model hasn't learned your task yet | The model memorizes your examples ([overfitting](./overfitting.mdx)) |
+| **Batch size** | Examples per step | Noisy, slow training | Needs more memory, and fewer steps per epoch |
+
+Most fine-tuning services pick sensible defaults for these. The skill is reading the **loss curves** they show you, and knowing what each setting does when something looks wrong. The [Fine-Tuning](../fine-tuning/how-fine-tuning-works.mdx) section builds on this.
+
+## In the interview
+
+"What is gradient descent?" is a classic, often followed by "How does a neural network learn?". The crisp answers are in [ML Basics](../../ai-interviews/questions/ml-basics.mdx#what-is-gradient-descent).
+
+<Callout title="Remember this" type="success">
+  - Training is a loop: **predict, measure the loss, find the gradient, nudge the weights**, repeat.
+  - **Loss** = one number for how wrong the model is. **MSE** for numbers. **Cross-entropy** for categories: how surprised the model was by the right answer. LLMs train on cross-entropy over the next token.
+  - **Gradient descent** = walking downhill in fog: step against the slope. New weight = old weight − learning rate × gradient.
+  - **Learning rate**: too small is slow, too big overshoots and can **diverge**.
+  - It finds **a** good low point, not always **the** lowest.
+  - **Batch** = examples per step. **Epoch** = one pass over all the data. **SGD** = many small, noisy steps on batches.
+  - **Hyperparameters** (learning rate, epochs, batch size) are your settings. **Parameters** are what the model learns.
+</Callout>

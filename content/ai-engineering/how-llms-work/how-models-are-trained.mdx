@@ -2,11 +2,296 @@
 title: "How Models Are Trained"
 description: "From reading the internet to following instructions and being helpful."
 icon: GraduationCap
-planned: true
 ---
 
-- Pre-training: reading lots of text
-- Transfer learning: reusing what the model already knows
-- Supervised fine-tuning (SFT): learning to answer
-- Preference tuning (RLHF): learning what people like
-- Why a model knows nothing after its cutoff date
+A chat model isn't trained in one go. It goes through stages, a bit like a person: years of school where it reads everything, job training where it learns to do the job, feedback from customers about what they like, and practice problems with an answer key. Each stage explains something you'll see every day as an AI engineer: why models know so much, why they follow instructions, why they sometimes refuse, and why they know nothing about last month.
+
+You'll almost never train a model like this yourself. But knowing the stages tells you what a model can and can't do, and which tool to reach for when it falls short.
+
+## The big picture
+
+```mermaid
+flowchart LR
+  Data["Huge amount of text<br/>web, books, code"]:::storage --> Pre["1. Pre-training"]:::service --> Base["Base model"]:::service
+  Base --> SFT["2. Supervised fine-tuning"]:::service --> Pref["3. Preference tuning"]:::service --> Chat["Chat model"]:::client
+  Pref --> RL["4. RL with verifiable rewards"]:::service --> Reason["Reasoning model"]:::client
+```
+
+| Stage | Learns from | Teaches the model | Rough size |
+| --- | --- | --- | --- |
+| 1. **Pre-training** | Raw text from the web, books, papers and code | Language, facts, coding, patterns of reasoning | Trillions of tokens. Weeks to months on thousands of GPUs |
+| 2. **Supervised fine-tuning** (SFT) | Example conversations: an instruction and an ideal answer | How to answer as an assistant | Tens of thousands to millions of examples |
+| 3. **Preference tuning** | Pairs of answers, with the better one marked | What people find helpful, clear and safe | Hundreds of thousands of comparisons |
+| 4. **RL with verifiable rewards** | Problems whose answers a program can check | To think step by step and check its work | Many problems, each tried many times |
+
+Stage 1 is where almost all the cost goes. Stages 2 to 4 are called **post-training**: they're much cheaper, and they turn a raw text predictor into a useful assistant.
+
+## Stage 1: Pre-training: reading lots of text
+
+Pre-training is the [next-token prediction](./what-is-an-llm.mdx) idea, run at enormous scale. The model starts with random weights, so it predicts nonsense. Then, over and over:
+
+1. Take a piece of text from the training data.
+2. At every position, let the model predict the next token.
+3. Compare each prediction with the token that's really there, and measure how wrong it was. That measure is called the **loss**.
+4. Nudge every weight slightly, so the right token would have been a bit more likely.
+
+Step 4 is called **gradient descent**, and the [Training, Loss and Gradient Descent](../ml-basics/training-and-loss.mdx) lesson shows how it works.
+
+### Free labels
+
+Here is the clever part. Most machine learning needs people to label examples: "this email is spam", "this photo is a cat". Pre-training needs no labels at all, because **the text is its own answer key**. Every position in every document is a ready-made example: the text so far is the question, and the next token is the answer.
+
+```js tab="JavaScript" tab-group="lang"
+// One sentence, already split into tokens.
+const tokens = ["The", " cat", " sat", " on", " the", " mat", "."];
+
+// Every position in the text is a training example:
+// the tokens so far are the input, and the next token is the right answer.
+for (let i = 1; i < tokens.length; i++) {
+    const input = tokens.slice(0, i).join("");
+    const answer = tokens[i];
+    console.log(`${JSON.stringify(input)} -> ${JSON.stringify(answer)}`);
+}
+// "The" -> " cat"
+// "The cat" -> " sat"
+// "The cat sat" -> " on"
+// "The cat sat on" -> " the"
+// "The cat sat on the" -> " mat"
+// "The cat sat on the mat" -> "."
+```
+
+```python tab="Python" tab-group="lang"
+import json
+
+# One sentence, already split into tokens.
+tokens = ["The", " cat", " sat", " on", " the", " mat", "."]
+
+# Every position in the text is a training example:
+# the tokens so far are the input, and the next token is the right answer.
+for i in range(1, len(tokens)):
+    input_text = "".join(tokens[:i])
+    answer = tokens[i]
+    print(f"{json.dumps(input_text)} -> {json.dumps(answer)}")
+# "The" -> " cat"
+# "The cat" -> " sat"
+# "The cat sat" -> " on"
+# "The cat sat on" -> " the"
+# "The cat sat on the" -> " mat"
+# "The cat sat on the mat" -> "."
+```
+
+One short sentence gives six examples, with nobody labeling anything. That's called **self-supervised** learning, and it's why models can learn from trillions of tokens: the internet is one giant pile of free examples.
+
+### What goes in, and what it costs
+
+The training data is mostly web pages, plus books, scientific papers, code and other sources. Before training, it's cleaned: duplicates removed, spam and low-quality pages filtered out, and some kinds of text, like code and maths, given extra weight. Data quality matters as much as size: a model copies the patterns it sees, good and bad.
+
+Pre-training a large model takes thousands of GPUs running for weeks or months, and costs many millions of dollars. That's why only a handful of companies do it, and why everyone else builds on their models.
+
+The result is a **base model**: it knows a huge amount, but it only continues text. Ask it a question, and it may answer with more questions, as the [What Is an LLM?](./what-is-an-llm.mdx#base-models-and-chat-models) lesson showed.
+
+## Transfer learning: reusing what the model already knows
+
+Every stage after pre-training is cheap compared with it. That only works because of **transfer learning**: knowledge learned on one big task is reused as the starting point for another, instead of starting from zero.
+
+Think of a doctor. Medical school takes years and teaches anatomy, chemistry and how the body works. Training to become a heart specialist builds on all of that. Nobody teaches anatomy again from the start. Pre-training is medical school. Everything after it is specialist training.
+
+| What you're doing | Examples needed | Why so few? |
+| --- | --- | --- |
+| Pre-training from zero | Trillions of tokens | It starts knowing nothing |
+| A lab teaching a base model to chat (SFT) | Tens of thousands to millions | Language and knowledge are already there |
+| You fine-tuning a model for your task | Often hundreds to a few thousand | Only your format, tone or narrow task is new |
+
+That last row is why transfer learning matters to you. When a prompt isn't enough, you can [fine-tune](../fine-tuning/when-to-fine-tune.mdx) an existing model on a few hundred good examples. You never have to pre-train.
+
+## Stage 2: Supervised fine-tuning (SFT): learning to answer
+
+**Supervised fine-tuning**, or **SFT**, teaches a base model to act as an assistant. "Supervised" means every example comes with the right answer, like a teacher's answer key. It's also called **instruction tuning**.
+
+Each training example is a conversation: an instruction, and the ideal answer to it. The answers are written or reviewed by people, and more and more often generated by other strong models and then checked.
+
+```json
+{"messages": [
+  {"role": "system", "content": "You are a helpful assistant."},
+  {"role": "user", "content": "Explain what a database index is, in two sentences."},
+  {"role": "assistant", "content": "An index is a separate, sorted structure that lets the database find rows without reading the whole table, like the index at the back of a book. It makes reads much faster, but takes extra storage and slows down writes a little."}
+]}
+```
+
+The training itself is the same next-token prediction as before, with one change: the model is only graded on the **assistant's part**. It isn't asked to predict the user's question, only the answer. After tens of thousands of examples like this, the most likely continuation of a question becomes a helpful answer.
+
+SFT teaches:
+
+- the **shape of a conversation**: who speaks when, and when to stop,
+- **following instructions**: "in two sentences", "as a table", "in French",
+- the assistant's **style and tone**,
+- **when to say no**, from examples of politely declined requests.
+
+### Where SFT falls short
+
+SFT can only copy its examples. It struggles with two things:
+
+- **It can't be better than its examples.** If the example answers are average, the model learns to write average answers.
+- **Many prompts have no single right answer.** "Write a friendly welcome email" has thousands of good answers. It's hard to write the perfect one, but easy for a person to say which of two drafts is better.
+
+That second point leads to the next stage.
+
+## Stage 3: Preference tuning (RLHF): learning what people like
+
+**Preference tuning** teaches the model which answers people prefer. Its best-known form is **RLHF**, **reinforcement learning from human feedback**.
+
+RLHF works in three steps:
+
+1. **Collect comparisons.** The model writes two or more answers to the same prompt. People pick the better one, using written guidelines: more helpful, more accurate, clearer, safer.
+2. **Train a reward model.** A separate model learns to predict which answer people would pick. Given any prompt and answer, it outputs a score. It's like an automatic judge trained on thousands of human judgments.
+3. **Reinforcement learning.** The chat model writes answers, the reward model scores them, and the chat model's weights are nudged toward answers that score higher. A "leash" stops it drifting too far from the SFT model, because without it the model learns to write odd text that fools the reward model.
+
+```mermaid
+flowchart LR
+  Prompt["A prompt"]:::client --> M["Chat model<br/>writes answers"]:::service --> RM["Reward model<br/>scores each answer"]:::service
+  RM -->|"higher score: more likely<br/>lower score: less likely"| M
+  People["People compare<br/>pairs of answers"]:::client -.->|"trains"| RM
+```
+
+### DPO: the simpler shortcut
+
+RLHF needs a separate reward model and a fiddly reinforcement learning loop. **DPO**, **direct preference optimization**, gets a similar result more simply. It skips the reward model and trains directly on the pairs: make the preferred answer more likely and the rejected answer less likely, while staying close to the starting model.
+
+| | RLHF | DPO |
+| --- | --- | --- |
+| Needs a reward model | Yes | No |
+| Training loop | Reinforcement learning: generate, score, update | Ordinary training on a fixed set of pairs |
+| Difficulty | Harder to get stable | Simpler and cheaper |
+| Strength | Can keep improving on new answers the model writes | Easy to run, often good enough |
+
+Many models now use DPO or something like it, sometimes alongside RLHF. Some labs also let a model make the comparisons, following a written set of principles, to save human time.
+
+### Side effects you'll notice
+
+Preference tuning is powerful, but the model learns whatever earns high scores, including some habits that aren't really better:
+
+- **Long answers**, because people often rate longer answers higher.
+- **Flattery and agreeing too easily**, called **sycophancy**: "Great question!", or giving in when you push back on a correct answer.
+- **Over-caution**, if refusing was rewarded too often.
+
+When a model is wordy, agreeable or over-careful, that's usually preference tuning showing through. Clear instructions in your [system prompt](../prompting/system-prompts.mdx) push back against it: "Be concise", "Say so if the user is wrong".
+
+## Stage 4: Reinforcement learning with verifiable rewards
+
+The newest stage is what makes [reasoning models](./reasoning-models.mdx). It works on problems where a program can **check** the answer: a maths problem with a known result, or code with unit tests. That's why it's called **reinforcement learning with verifiable rewards**, or **RLVR**. No human or reward model has to judge.
+
+For each problem, the model tries many times, thinking step by step in its own words. A **verifier** checks each final answer. Attempts that are correct get a reward, and the model is nudged toward whatever it did in those attempts. A common trick is to compare each attempt with the **average of its group**: better-than-average attempts are pushed up, worse ones pushed down.
+
+```js tab="JavaScript" tab-group="lang"
+// One maths problem with an answer we can check.
+const correctAnswer = 408; // 17 × 24
+
+// Four attempts the model wrote. A real model would write these itself.
+const attempts = [
+    { work: "17 × 20 + 17 × 4 = 340 + 68", final: 408 },
+    { work: "17 × 24 is about 17 × 25", final: 425 },
+    { work: "24 × 10 + 24 × 7 = 240 + 168", final: 408 },
+    { work: "17 × 20 + 4 = 344", final: 344 },
+];
+
+// The verifier: 1 point for the right final answer, 0 otherwise.
+const rewards = attempts.map((attempt) => (attempt.final === correctAnswer ? 1 : 0));
+const average = rewards.reduce((sum, r) => sum + r, 0) / rewards.length;
+
+// Attempts that beat the group's average get pushed up, the rest get pushed down.
+attempts.forEach((attempt, i) => {
+    const advantage = rewards[i] - average;
+    const sign = advantage >= 0 ? "+" : "";
+    const action = advantage > 0 ? "make more likely" : "make less likely";
+    console.log(`Attempt ${i + 1}: answer ${attempt.final}, reward ${rewards[i]}, advantage ${sign}${advantage.toFixed(2)} -> ${action}`);
+});
+// Attempt 1: answer 408, reward 1, advantage +0.50 -> make more likely
+// Attempt 2: answer 425, reward 0, advantage -0.50 -> make less likely
+// Attempt 3: answer 408, reward 1, advantage +0.50 -> make more likely
+// Attempt 4: answer 344, reward 0, advantage -0.50 -> make less likely
+```
+
+```python tab="Python" tab-group="lang"
+# One maths problem with an answer we can check.
+correct_answer = 408  # 17 × 24
+
+# Four attempts the model wrote. A real model would write these itself.
+attempts = [
+    {"work": "17 × 20 + 17 × 4 = 340 + 68", "final": 408},
+    {"work": "17 × 24 is about 17 × 25", "final": 425},
+    {"work": "24 × 10 + 24 × 7 = 240 + 168", "final": 408},
+    {"work": "17 × 20 + 4 = 344", "final": 344},
+]
+
+# The verifier: 1 point for the right final answer, 0 otherwise.
+rewards = [1 if attempt["final"] == correct_answer else 0 for attempt in attempts]
+average = sum(rewards) / len(rewards)
+
+# Attempts that beat the group's average get pushed up, the rest get pushed down.
+for i, (attempt, reward) in enumerate(zip(attempts, rewards), start=1):
+    advantage = reward - average
+    action = "make more likely" if advantage > 0 else "make less likely"
+    print(f"Attempt {i}: answer {attempt['final']}, reward {reward}, advantage {advantage:+.2f} -> {action}")
+# Attempt 1: answer 408, reward 1, advantage +0.50 -> make more likely
+# Attempt 2: answer 425, reward 0, advantage -0.50 -> make less likely
+# Attempt 3: answer 408, reward 1, advantage +0.50 -> make more likely
+# Attempt 4: answer 344, reward 0, advantage -0.50 -> make less likely
+```
+
+Notice that the verifier only checks the **final answer**, not the working. Nobody tells the model how to think. Over many rounds, it discovers on its own that careful habits pay off: breaking the problem into steps, checking a result, trying another approach when stuck. Those habits then carry over, partly, to problems no program can check.
+
+Its limits:
+
+- It works best where answers can be **checked automatically**: maths, code, logic puzzles. Writing a good essay has no unit test.
+- Running the verifier, like a big test suite, can become a large part of the training cost.
+- Reasoning models think longer, so they're slower and use more tokens. See [Reasoning Models](./reasoning-models.mdx).
+
+## Why the same model can be helpful or refuse
+
+You may see a model happily answer one request and refuse a very similar one. Both behaviors come from stages 2 and 3. The model saw examples, and earned rewards, for being helpful **and** for declining harmful requests. So for each request, it's predicting which response fits best, and borderline requests can tip either way.
+
+Labs tune a trade-off here:
+
+- **Too little safety training**, and the model helps with harmful things.
+- **Too much**, and it **over-refuses**: it won't explain "how to kill a Python process", or won't discuss medicine in a medical app.
+
+The wording and the context change the prediction. As an engineer, you can:
+
+- **Give context in the system prompt.** "This assistant helps nurses check medication doses" makes a dosage question clearly legitimate.
+- **Measure the refusal rate** on your own [eval set](../evals/why-evals.mdx), including real questions that should be answered, not only ones that should be refused.
+- **Never rely on refusals for security.** A model can be talked out of refusing. Real limits belong in your code.
+
+## Why a model knows nothing after its cutoff date
+
+Pre-training data is collected up to a certain date, the **knowledge cutoff**. The model has seen nothing after it. Post-training and testing then take months more, so on the day a model is released, its knowledge may already be many months old, and it stays frozen for as long as people use it.
+
+That causes problems you'll meet often:
+
+- **Recent events**: it doesn't know about them, or guesses.
+- **New library versions**: it confidently writes code for an older version of an API.
+- **Today's date**: it doesn't know it. It may assume it's still around its cutoff. Put the date in your prompt when it matters.
+- **Its own cutoff**: it may not even know exactly when that was.
+
+The fixes all give the model fresh information **at answer time**:
+
+| Fix | How |
+| --- | --- |
+| [RAG](../rag/what-is-rag.mdx) | Look up the relevant documents and put them in the prompt |
+| A web search tool | Let the model search, through [tool calling](../agents/tool-calling.mdx) |
+| Paste it in | Put the new API docs or the facts right in the prompt |
+
+Fine-tuning is a poor fix for new facts. The model may still make up details, it can't cite where a fact came from, and the facts go stale again. See [When to Fine-Tune](../fine-tuning/when-to-fine-tune.mdx).
+
+## In the interview
+
+Training questions usually come as "What is transfer learning?" and "What is SFT?", often inside a fine-tuning discussion. The crisp answers are in [What is transfer learning?](../../ai-interviews/questions/fine-tuning.mdx#what-is-transfer-learning) and [What is supervised fine-tuning (SFT)?](../../ai-interviews/questions/fine-tuning.mdx#what-is-supervised-fine-tuning-sft). For "what is an LLM, and how does it learn?", see [LLM Fundamentals](../../ai-interviews/questions/llm-fundamentals.mdx#what-is-an-llm).
+
+<Callout title="Remember this" type="success">
+  - **Pre-training:** next-token prediction on trillions of tokens. The text is its own answer key (**self-supervised**). It's the expensive stage, and it gives a **base model**.
+  - **Transfer learning:** later stages reuse what pre-training learned. That's why fine-tuning needs hundreds of examples, not trillions.
+  - **SFT:** train on instruction → ideal answer pairs, graded only on the answer. It teaches the model to act as an assistant.
+  - **Preference tuning:** learn from "answer A is better than B". **RLHF** uses a reward model and reinforcement learning. **DPO** trains on the pairs directly, more simply. Side effects: long answers, flattery, over-caution.
+  - **RL with verifiable rewards:** many attempts at checkable problems, rewarding correct ones. It's how reasoning models learn to think step by step.
+  - Helpful vs refusing is a **learned trade-off**. Give context in the system prompt, and never rely on refusals for security.
+  - Knowledge stops at the **cutoff date**. Give fresh facts at answer time with RAG, search or the prompt, not with fine-tuning.
+</Callout>

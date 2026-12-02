@@ -2,10 +2,535 @@
 title: "Making It Fast"
 description: "Streaming, smaller models, caching and parallel calls."
 icon: Timer
-planned: true
 ---
 
-- Where the time goes
-- Streaming and smaller models
-- Exact and semantic caching
-- Making calls in parallel
+A model call is probably the slowest thing your app has ever waited on: seconds for a normal answer, sometimes minutes for a reasoning model or an agent. Users feel two waits: how long until the **first words** appear, and how long until the answer is **done**. This lesson finds where the time goes, then works through the fixes, biggest first: writing less, smaller models, streaming, caching whole answers, and running work in parallel. It ends with the slow tail: timeouts for streams and hedged requests. It builds on the latency part of [Tokens, Cost and Latency](../llm-apis/tokens-cost-latency.mdx#latency-why-answers-take-time) and on [How an LLM App Fits Together](./llm-app-architecture.mdx).
+
+## Where the time goes
+
+Remember the rule from [Tokens, Cost and Latency](../llm-apis/tokens-cost-latency.mdx#latency-why-answers-take-time):
+
+**total time ≈ time to first token + output tokens ÷ tokens per second**
+
+The model reads your prompt fast, in parallel, and writes its answer slowly, one token at a time. Around that one call, a real request does more. Here's a typical RAG chat request, with illustrative numbers:
+
+| Step | Typical time | Notes |
+| --- | --- | --- |
+| Network, sign-in, load the chat history | 20 to 100 ms | Normal web work |
+| Input check (guardrail) | 50 to 300 ms | Often a small model or a classifier |
+| Embed the question | 50 to 200 ms | One API call |
+| Vector search, then rerank | 20 to 300 ms | The reranker is usually the slow part |
+| **Time to first token** | 0.3 to 2 s | The provider's queue, plus reading the prompt. Longer prompts and busy hours make it worse |
+| Hidden thinking (reasoning models) | 0 to 60 s | Written before the first visible word |
+| **Writing the answer** | 400 tokens at 50 a second = **8 s** | Usually the biggest part |
+| Each tool call | Another full model call, plus the tool | An agent with 5 steps pays this 5 times |
+| A retry | A whole extra attempt | Rare, but it doubles that request's time |
+
+Three lessons hide in that table:
+
+- **Output length is usually the biggest cost in time.** Halve the answer, and you nearly halve the wait.
+- **Every extra model call in a chain adds a full round**: time to first token plus writing time. Two calls in a row are twice as slow as one.
+- **Everything before the model call delays the first word.** Retrieval and checks that run one after another add up.
+
+Don't guess which one is your problem. **Log a timestamp at each step**, and look at the slow requests, the 95th and 99th percentiles, not the average. See [Latency Percentiles](../../system-design/production/latency-percentiles.mdx) and [Logging, Tracing and Monitoring](./observability.mdx).
+
+## The levers, biggest first
+
+| Lever | What it speeds up | The catch |
+| --- | --- | --- |
+| **Write less** | Total time, a lot | Answers must still be complete. Check with evals |
+| **Fewer calls in a row** | Total time | Combining steps can make each one less reliable |
+| **Smaller model, less reasoning** | Both waits | Quality can drop. Check with evals |
+| **Streaming** | The first-word wait the user **feels** | Doesn't change the total. Harder error handling |
+| **Caching whole answers** | Everything, on a hit | Wrong or outdated answers, if done carelessly |
+| **Prompt caching** | Time to first token, on long prompts | Only the start of the prompt, and only if it repeats |
+| **Parallel calls** | Total time of independent steps | Same cost, and bursts hit rate limits |
+| **A faster lane** | Both waits | Costs more per token |
+
+## Write less, and make fewer calls
+
+The cheapest speed-up is fewer output tokens:
+
+- **Ask for short answers**, and say how short: "at most three sentences", "a bullet list of up to five items". A 400-token answer at 50 tokens a second takes 8 seconds. A 150-token answer takes 3.
+- **Put the answer first.** "Answer in the first sentence, then explain." The user gets what they need while the rest is still streaming.
+- **Keep structured output small.** For a label, ask for the label only: one to three tokens instead of a sentence. In JSON, skip "explanation" fields you don't use. Every key and every value is output tokens.
+- **Set `max_output_tokens` as a safety cap**, not as a way to get short answers. It cuts the answer off mid-sentence, and the response comes back marked `incomplete`.
+
+Then cut round trips. Each model call in a chain costs a full time to first token plus writing time:
+
+- **Do in code what code can do.** Routing by keyword, date parsing and simple checks don't need a model.
+- **Combine steps** when one call can do both, like "classify this ticket and draft a reply" in one structured output, instead of two calls in a row.
+- **In agents, give tools that do more per call** (`get_order_with_tracking` instead of `get_order` then `get_tracking`), and cap the number of steps. See [The Agent Loop](../agents/agent-loop.mdx).
+
+## Smaller and faster models
+
+- **Use the smallest model that passes your evals.** Small models usually start sooner and write more tokens per second. Send only the hard requests to a big one. See [Choosing a Model](../llm-apis/choosing-a-model.mdx).
+- **Turn reasoning down for simple tasks.** A reasoning model writes hidden thinking tokens **before** the first visible word, so a high reasoning effort can add many seconds of silence. Use a low effort, or a non-reasoning model, for extraction, classification and short answers. See [Reasoning Models](../how-llms-work/reasoning-models.mdx).
+- **Pay for a faster lane** when speed is worth more than money. Some providers sell faster processing at a higher price per token. OpenAI calls it **Fast mode** (it used to be called priority processing), chosen per request with the `service_tier` setting. Some other providers run open-weight models on special chips that write many times more tokens per second. Check what's on offer for your model, and measure it on your own prompts.
+- **Keep the model close.** Pick a provider region near your servers. The network is a small part of a model call, but it's paid on every call, and agents make many.
+
+## Streaming: faster where it counts
+
+Streaming doesn't make the answer finish sooner. It makes the **first words** appear as soon as they exist, so the user starts reading after half a second instead of staring at a spinner for eight. For anything a person reads while it's written, stream. How it works is in [Streaming Responses](../llm-apis/streaming.mdx), and how to show it well, with progress and a Stop button, is in [Building AI User Interfaces](./ai-ui.mdx).
+
+Two tricks make waits feel shorter still:
+
+- **Show progress during tool calls**: "Searching your orders..." beats a frozen screen.
+- **Start streaming as early as possible.** Everything before the model call, like checks and retrieval, delays the first word. That's the next two sections: caching and parallel work.
+
+## Caching whole answers
+
+There are three caches in an AI app. **Prompt caching** is done by the provider: it reuses its work on a repeated start of the prompt, so the first token comes sooner. It's covered in [Prompt Caching](../llm-apis/prompt-caching.mdx). The other two are **answer caches** that you build. On a hit, they skip the model completely, so a 5-second answer comes back in a few milliseconds.
+
+### The exact cache
+
+An **exact cache** stores each answer under a key made from the whole request, and returns it when exactly the same request comes again. The rules:
+
+- **The key holds everything that can change the answer**: the model, the prompt version, the input and the settings. [Evals in CI](../evals/evals-in-ci.mdx#cutting-the-cost-cache-model-calls) builds such a key in code. A new prompt version then gets new keys automatically.
+- **Normalize the input first**: lowercase it, and drop punctuation and extra spaces, so "Reset password?" and "reset password" share an entry.
+- **Give every entry an expiry time**, so old answers eventually disappear.
+- **Store, with each answer, which documents it came from.** When a document changes, delete the answers built from it.
+- **Never share personal answers.** If the answer depends on the user's data, put the user ID in the key, or don't cache it. Never share entries across customers.
+
+It hits when the same requests really repeat: FAQ-style questions, suggested prompts, labeling the same text twice, and tool results like a web search, cached for a few minutes. In a chat, it rarely hits after the first message, because every prompt contains a different history.
+
+### The semantic cache
+
+A **semantic cache** also catches questions that are worded differently but mean the same: "How do I reset my password?" and "I forgot my password". It works like a tiny RAG system over past questions:
+
+1. [Embed](../embeddings-search/embeddings.mdx) the new question.
+2. Find the most [similar](../embeddings-search/similarity.mdx) cached question.
+3. If the similarity is above a **threshold**, return that question's answer. If not, call the model, then save the new question, its embedding and the answer.
+
+The danger is the threshold. Questions can be close in meaning and still need different answers. This toy has two cached answers, and tries two thresholds:
+
+```js tab="JavaScript" tab-group="lang"
+// Hand-made "embeddings" with 4 numbers: [password, account, cancel, order].
+// A real embedding model returns hundreds of numbers, but the idea is the same.
+const embeddings = {
+    "how do i reset my password": [0.9, 0.4, 0.0, 0.0],
+    "i forgot my password": [0.75, 0.55, 0.05, 0.15],
+    "how do i cancel my order": [0.0, 0.1, 0.8, 0.6],
+    "how do i cancel my subscription": [0.0, 0.35, 0.85, 0.3],
+    "where is my order": [0.0, 0.15, 0.1, 0.95],
+};
+
+// Answers already in the cache, stored under the normalized question.
+const cache = new Map([
+    ["how do i reset my password", "Use the 'Forgot password' link on the sign-in page."],
+    ["how do i cancel my order", "Open Orders, pick the order, and press Cancel."],
+]);
+
+// Lowercase, drop punctuation and extra spaces, so small differences still hit the exact cache.
+const normalize = (q) => q.toLowerCase().replace(/[^a-z0-9 ]/g, "").replace(/\s+/g, " ").trim();
+
+function cosine(a, b) {
+    let dot = 0, lenA = 0, lenB = 0;
+    for (let i = 0; i < a.length; i++) {
+        dot += a[i] * b[i];
+        lenA += a[i] * a[i];
+        lenB += b[i] * b[i];
+    }
+    return dot / Math.sqrt(lenA * lenB);
+}
+
+function lookup(question, threshold) {
+    const key = normalize(question);
+    if (cache.has(key)) return `exact hit -> ${cache.get(key)}`;
+
+    // No exact match: find the cached question closest in meaning.
+    let best = null, bestScore = -1;
+    for (const cached of cache.keys()) {
+        const score = cosine(embeddings[key], embeddings[cached]);
+        if (score > bestScore) [best, bestScore] = [cached, score];
+    }
+    if (bestScore >= threshold) return `similar (${bestScore.toFixed(2)}) -> ${cache.get(best)}`;
+    return `miss (best ${bestScore.toFixed(2)}) -> call the model`;
+}
+
+const questions = ["How do I reset my password?", "I forgot my password", "How do I cancel my subscription?", "Where is my order?"];
+for (const threshold of [0.85, 0.95]) {
+    console.log(`Threshold ${threshold}:`);
+    for (const q of questions) console.log(`  ${q.padEnd(33)} ${lookup(q, threshold)}`);
+}
+// Threshold 0.85:
+//   How do I reset my password?       exact hit -> Use the 'Forgot password' link on the sign-in page.
+//   I forgot my password              similar (0.96) -> Use the 'Forgot password' link on the sign-in page.
+//   How do I cancel my subscription?  similar (0.92) -> Open Orders, pick the order, and press Cancel.
+//   Where is my order?                miss (best 0.68) -> call the model
+// Threshold 0.95:
+//   How do I reset my password?       exact hit -> Use the 'Forgot password' link on the sign-in page.
+//   I forgot my password              similar (0.96) -> Use the 'Forgot password' link on the sign-in page.
+//   How do I cancel my subscription?  miss (best 0.92) -> call the model
+//   Where is my order?                miss (best 0.68) -> call the model
+```
+
+```python tab="Python" tab-group="lang"
+import math
+import re
+
+# Hand-made "embeddings" with 4 numbers: [password, account, cancel, order].
+# A real embedding model returns hundreds of numbers, but the idea is the same.
+embeddings = {
+    "how do i reset my password": [0.9, 0.4, 0.0, 0.0],
+    "i forgot my password": [0.75, 0.55, 0.05, 0.15],
+    "how do i cancel my order": [0.0, 0.1, 0.8, 0.6],
+    "how do i cancel my subscription": [0.0, 0.35, 0.85, 0.3],
+    "where is my order": [0.0, 0.15, 0.1, 0.95],
+}
+
+# Answers already in the cache, stored under the normalized question.
+cache = {
+    "how do i reset my password": "Use the 'Forgot password' link on the sign-in page.",
+    "how do i cancel my order": "Open Orders, pick the order, and press Cancel.",
+}
+
+
+# Lowercase, drop punctuation and extra spaces, so small differences still hit the exact cache.
+def normalize(q):
+    q = re.sub(r"[^a-z0-9 ]", "", q.lower())
+    return re.sub(r"\s+", " ", q).strip()
+
+
+def cosine(a, b):
+    dot = sum(x * y for x, y in zip(a, b))
+    return dot / math.sqrt(sum(x * x for x in a) * sum(y * y for y in b))
+
+
+def lookup(question, threshold):
+    key = normalize(question)
+    if key in cache:
+        return f"exact hit -> {cache[key]}"
+
+    # No exact match: find the cached question closest in meaning.
+    best = max(cache, key=lambda cached: cosine(embeddings[key], embeddings[cached]))
+    best_score = cosine(embeddings[key], embeddings[best])
+    if best_score >= threshold:
+        return f"similar ({best_score:.2f}) -> {cache[best]}"
+    return f"miss (best {best_score:.2f}) -> call the model"
+
+
+questions = ["How do I reset my password?", "I forgot my password", "How do I cancel my subscription?", "Where is my order?"]
+for threshold in [0.85, 0.95]:
+    print(f"Threshold {threshold}:")
+    for q in questions:
+        print(f"  {q:<33} {lookup(q, threshold)}")
+# Threshold 0.85:
+#   How do I reset my password?       exact hit -> Use the 'Forgot password' link on the sign-in page.
+#   I forgot my password              similar (0.96) -> Use the 'Forgot password' link on the sign-in page.
+#   How do I cancel my subscription?  similar (0.92) -> Open Orders, pick the order, and press Cancel.
+#   Where is my order?                miss (best 0.68) -> call the model
+# Threshold 0.95:
+#   How do I reset my password?       exact hit -> Use the 'Forgot password' link on the sign-in page.
+#   I forgot my password              similar (0.96) -> Use the 'Forgot password' link on the sign-in page.
+#   How do I cancel my subscription?  miss (best 0.92) -> call the model
+#   Where is my order?                miss (best 0.68) -> call the model
+```
+
+At 0.85, the person cancelling a **subscription** is told how to cancel an **order**: a confident, fast, wrong answer. At 0.95, that question goes to the model, and the password question still hits. That's the whole trade-off: a looser threshold means more hits, and more wrong answers.
+
+How to run a semantic cache safely:
+
+- **Pick the threshold from data.** Collect pairs of real questions, labeled "same answer" or "different answer", and choose the threshold where wrong hits are close to zero. Real embedding models give different similarity ranges, so 0.95 here means nothing for your model.
+- **Cache only answers that don't depend on who's asking.** "What's your refund policy?" is safe. "Where is my order?" isn't. Keep a separate cache per customer for multi-company apps.
+- **Give entries an expiry time**, and delete them when their source documents change, as with the exact cache.
+- **Know that a miss is slower.** Every lookup costs an embedding call and a search, tens of milliseconds, even when it misses. It pays off only when many questions repeat, like a help center's top questions.
+- **Watch it.** Log every hit with both questions and their similarity, and have people review a sample. Some teams also add a quick check with a small model: "Does this cached answer answer this new question?"
+
+## Making calls in parallel
+
+When two steps don't depend on each other, run them at the same time. Then the request waits only for the **slowest** one, not for all of them added up:
+
+```mermaid
+flowchart LR
+  Msg["New message"]:::client --> H["Load history"]:::db
+  Msg --> C["Input check"]:::service
+  Msg --> R["Embed + search<br/>+ rerank"]:::service
+  H --> P["Build the prompt"]:::service
+  C --> P
+  R --> P
+  P --> M["Model call<br/>(streamed)"]:::external
+```
+
+Common places for parallel work in AI apps:
+
+- **Before the model call**: loading history, the input check and retrieval, as in the diagram.
+- **Several tool calls in one turn.** When the model asks for three tools at once, run them together. See [Several tool calls at once](../agents/tool-calling.mdx#several-tool-calls-at-once).
+- **Fan-out jobs**: summarizing 20 documents, labeling 500 reviews, or grading an eval set.
+
+Here are three independent steps, run one after another, all at once, and at most two at a time:
+
+```js tab="JavaScript" tab-group="lang"
+// Three independent steps, with made-up durations in milliseconds.
+const steps = [
+    ["search the help center", 300],
+    ["check the message is safe", 500],
+    ["load the customer's orders", 400],
+];
+
+const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+const runStep = async ([name, ms]) => {
+    await sleep(ms); // stands in for a network call
+    return name;
+};
+const roundTo100 = (ms) => Math.round(ms / 100) * 100;
+
+// 1. One after another: each step waits for the one before it.
+let start = performance.now();
+for (const step of steps) await runStep(step);
+console.log(`one after another: about ${roundTo100(performance.now() - start)} ms`);
+
+// 2. All at once: start every step, then wait for all of them.
+start = performance.now();
+const results = await Promise.all(steps.map(runStep));
+console.log(`all at once:       about ${roundTo100(performance.now() - start)} ms`);
+console.log(`results keep their order: ${results.join(" | ")}`);
+
+// 3. At most 2 at a time, to stay inside rate limits.
+async function runWithLimit(items, limit, fn) {
+    const output = [];
+    let next = 0;
+    async function worker() {
+        while (next < items.length) {
+            const i = next++;
+            output[i] = await fn(items[i]);
+        }
+    }
+    await Promise.all(Array.from({ length: limit }, worker));
+    return output;
+}
+
+start = performance.now();
+await runWithLimit(steps, 2, runStep);
+console.log(`at most 2 at once: about ${roundTo100(performance.now() - start)} ms`);
+// one after another: about 1200 ms
+// all at once:       about 500 ms
+// results keep their order: search the help center | check the message is safe | load the customer's orders
+// at most 2 at once: about 700 ms
+```
+
+```python tab="Python" tab-group="lang"
+import asyncio
+import time
+
+# Three independent steps, with made-up durations in milliseconds.
+steps = [
+    ("search the help center", 300),
+    ("check the message is safe", 500),
+    ("load the customer's orders", 400),
+]
+
+
+async def run_step(step):
+    name, ms = step
+    await asyncio.sleep(ms / 1000)  # stands in for a network call
+    return name
+
+
+def round_to_100(ms):
+    return round(ms / 100) * 100
+
+
+def elapsed_ms(start):
+    return (time.perf_counter() - start) * 1000
+
+
+# At most `limit` steps at a time, to stay inside rate limits.
+async def run_with_limit(items, limit, fn):
+    semaphore = asyncio.Semaphore(limit)
+
+    async def guarded(item):
+        async with semaphore:
+            return await fn(item)
+
+    return await asyncio.gather(*(guarded(item) for item in items))
+
+
+async def main():
+    # 1. One after another: each step waits for the one before it.
+    start = time.perf_counter()
+    for step in steps:
+        await run_step(step)
+    print(f"one after another: about {round_to_100(elapsed_ms(start))} ms")
+
+    # 2. All at once: start every step, then wait for all of them.
+    start = time.perf_counter()
+    results = await asyncio.gather(*(run_step(step) for step in steps))
+    print(f"all at once:       about {round_to_100(elapsed_ms(start))} ms")
+    print(f"results keep their order: {' | '.join(results)}")
+
+    # 3. At most 2 at a time.
+    start = time.perf_counter()
+    await run_with_limit(steps, 2, run_step)
+    print(f"at most 2 at once: about {round_to_100(elapsed_ms(start))} ms")
+
+
+asyncio.run(main())
+# one after another: about 1200 ms
+# all at once:       about 500 ms
+# results keep their order: search the help center | check the message is safe | load the customer's orders
+# at most 2 at once: about 700 ms
+```
+
+With real model calls, it's the same code: `runStep` becomes a function that awaits `client.responses.create(...)`. In Python, use the async client, `AsyncOpenAI`, or the calls won't overlap.
+
+Four things to watch:
+
+- **Parallel calls cost the same.** You pay for every token either way. Only the waiting gets shorter.
+- **Bursts hit rate limits.** Firing 500 calls at once earns a wall of 429 errors. Cap how many run at a time, as `runWithLimit` and the semaphore do.
+- **You wait for the slowest.** The more calls you fan out to, the more likely one of them is slow. See [Tail latency](../../system-design/production/latency-percentiles.mdx#tail-latency).
+- **One can fail while the others succeed.** Decide what happens then: retry that one, or carry on without it. `Promise.allSettled` and `asyncio.gather(..., return_exceptions=True)` let you see every result, failures included.
+
+### Doing work before it's needed
+
+Two more tricks start work early:
+
+- **Speculative work**: start a step you'll **probably** need before you know for sure. For example, start writing the answer while the input check is still running, and only show it once the check passes. If the check fails, throw the answer away: you paid for some wasted tokens to save the check's time on every request.
+- **Precomputing**: do slow work ahead of time instead of during the request. Embed and summarize documents when they're added, generate chat titles in the background, and warm the answer cache with your top questions.
+
+## Timeouts and the slow tail
+
+Model calls vary a lot in time: a long answer, a busy hour or a retry can turn 3 seconds into 30. Users remember the slow ones, so look at the 95th and 99th percentiles, and protect yourself from the worst cases.
+
+**Set your own timeouts**, per kind of call, from real data: a little above how long that call takes for the slowest 1% of requests. The SDK's default is far too long for a person waiting. See [The SDK already retries for you](../llm-apis/errors-and-retries.mdx#the-sdk-already-retries-for-you).
+
+### Two timeouts for streams
+
+One total timeout doesn't fit a stream. A long answer that's still arriving is fine, even after 60 seconds. A stream where **nothing** has arrived after 10 seconds is stuck. So use two:
+
+- **A first-token timeout**: how long to wait for the first piece of text.
+- **A stall timeout**: how long a pause in the middle of an answer can last.
+
+Each new piece of text restarts the clock:
+
+```js tab="JavaScript" tab-group="lang" noRun
+import OpenAI from "openai";
+
+const client = new OpenAI();
+const FIRST_TOKEN_TIMEOUT = 10_000; // ms: no text at all after 10 s means something is wrong
+const STALL_TIMEOUT = 5_000; // ms: a pause this long in the middle of an answer means it's stuck
+
+async function streamAnswer(question) {
+    const controller = new AbortController();
+    let timer = setTimeout(() => controller.abort(), FIRST_TOKEN_TIMEOUT);
+    let text = "";
+    try {
+        const stream = await client.responses.create(
+            { model: process.env.OPENAI_MODEL, input: question, stream: true },
+            { signal: controller.signal }, // aborting this cancels the request
+        );
+        for await (const event of stream) {
+            if (event.type === "response.output_text.delta") {
+                clearTimeout(timer); // text arrived: restart the clock, now with the stall timeout
+                timer = setTimeout(() => controller.abort(), STALL_TIMEOUT);
+                text += event.delta;
+                process.stdout.write(event.delta);
+            }
+        }
+    } catch (error) {
+        if (!controller.signal.aborted) throw error; // a real API error, not one of our timeouts
+    } finally {
+        clearTimeout(timer);
+    }
+    // After an abort, the SDK may simply end the loop, so check the signal, not just for errors.
+    if (controller.signal.aborted) return { text, problem: text ? "stalled" : "no first token" };
+    return { text, problem: null };
+}
+
+const { text, problem } = await streamAnswer("Explain prompt caching in two sentences.");
+if (problem === "no first token") {
+    console.log("Nothing was shown yet, so it's safe to retry, or to try a backup model.");
+} else if (problem === "stalled") {
+    console.log(`\nStopped after ${text.length} characters. Keep them on screen, and offer a Retry button.`);
+} else {
+    console.log("\n(done)");
+}
+// Example output (yours will differ):
+// Prompt caching lets the provider reuse work on a repeated start. It saves money and time.
+// (done)
+```
+
+```python tab="Python" tab-group="lang"
+import asyncio
+import os
+
+from openai import AsyncOpenAI
+
+client = AsyncOpenAI()
+FIRST_TOKEN_TIMEOUT = 10.0  # seconds: no text at all after 10 s means something is wrong
+STALL_TIMEOUT = 5.0  # seconds: a pause this long in the middle of an answer means it's stuck
+
+
+async def stream_answer(question):
+    text = ""
+    loop = asyncio.get_running_loop()
+    try:
+        async with asyncio.timeout(FIRST_TOKEN_TIMEOUT) as clock:
+            stream = await client.responses.create(model=os.environ["OPENAI_MODEL"], input=question, stream=True)
+            async with stream:  # closes the connection, which cancels the request, however we leave
+                async for event in stream:
+                    if event.type == "response.output_text.delta":
+                        clock.reschedule(loop.time() + STALL_TIMEOUT)  # text arrived: restart the clock
+                        text += event.delta
+                        print(event.delta, end="", flush=True)
+        return text, None
+    except TimeoutError:
+        return text, "stalled" if text else "no first token"
+
+
+async def main():
+    text, problem = await stream_answer("Explain prompt caching in two sentences.")
+    if problem == "no first token":
+        print("Nothing was shown yet, so it's safe to retry, or to try a backup model.")
+    elif problem == "stalled":
+        print(f"\nStopped after {len(text)} characters. Keep them on screen, and offer a Retry button.")
+    else:
+        print("\n(done)")
+
+
+asyncio.run(main())
+# Example output (yours will differ):
+# Prompt caching lets the provider reuse work on a repeated start. It saves money and time.
+# (done)
+```
+
+What to do after each timeout is different:
+
+- **No first token:** the user hasn't seen anything, so a retry, or a switch to a backup model, is invisible to them. Retry once or twice, then fall back.
+- **Stalled:** the user is halfway through reading an answer. Don't quietly start again with another model mid-sentence. Keep the text on screen, and show an error with a Retry button.
+- **Either way, cancel the request.** Both versions do: aborting the signal, or leaving the `async with stream` block, closes the connection. Otherwise the model keeps writing tokens nobody reads, and you pay for them.
+
+Python's `asyncio.timeout` needs Python 3.11 or newer.
+
+**Give the whole request a deadline, too.** Retries and fallbacks each take time. Without a limit on the total, three attempts with 10-second timeouts become a 30-second wait. Decide a budget for the whole request, like "an answer or an error within 20 seconds", and give each attempt only what's left of it.
+
+### Hedged requests
+
+A **hedged request** attacks the slow tail directly. If a call hasn't produced its first token by the usual slow time, say the 95th percentile, send the **same request again**, to another region or provider, and keep whichever starts first. Cancel the other one.
+
+| | Without hedging | Hedging at the 95th percentile |
+| --- | --- | --- |
+| The slowest 5% of requests | Wait for the slow call | Usually rescued by the second call |
+| Extra calls | None | At most about 5%: only the slow ones get a second copy |
+
+Use it with care:
+
+- **Only for calls that are safe to repeat**: answering a question, not a tool call that refunds money.
+- **Not when the provider is overloaded.** If it's slow because it's busy, doubling your traffic makes things worse. Turn hedging off while you're getting 429 errors.
+- **Cap it**, for example at 5% of requests, so a bad day can't double your bill.
+
+It's the same idea as hedging between servers in [Tail latency](../../system-design/production/latency-percentiles.mdx#tail-latency), applied to model calls.
+
+## In the interview
+
+Expect "How do you make an AI app faster?", "How do you handle timeouts?" and "How do you implement caching?". Start with **measuring where the time goes**, then name the levers in order: fewer output tokens and fewer calls, smaller models and less reasoning, streaming, caching, and parallel work. For timeouts, mention the two stream timeouts and falling back only before the first token. For caching, name all three caches and the semantic cache's wrong-answer risk. See [How do you handle LLM API timeouts?](../../ai-interviews/questions/production.mdx#how-do-you-handle-llm-api-timeouts), [How do you implement caching?](../../ai-interviews/questions/production.mdx#how-do-you-implement-caching) and [Streaming vs normal responses](../../ai-interviews/questions/production.mdx#streaming-vs-normal-responses).
+
+<Callout title="Remember this" type="success">
+  - **Measure first**: a timestamp per step, and the 95th and 99th percentiles. Writing the answer is usually the biggest part.
+  - Biggest levers: **write less**, **make fewer calls in a row**, use a **smaller model and less reasoning**, and **stream**.
+  - Three caches: **prompt caching** (the provider, faster first token), the **exact cache** (the whole request as the key) and the **semantic cache** (similar meaning, so the **threshold** decides how many wrong answers you serve).
+  - Answer caches need expiry times, deletion when sources change, and **no sharing of personal answers**.
+  - Run independent steps **in parallel**, with a cap on how many run at once. It saves time, not money.
+  - Streams get **two timeouts**: first token and stall. Fall back to another model only **before** anything was shown, and always **cancel** abandoned requests.
+  - For the slow tail: a **deadline** for the whole request, and **hedged requests** for calls that are safe to repeat.
+</Callout>

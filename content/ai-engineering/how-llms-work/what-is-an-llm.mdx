@@ -2,11 +2,298 @@
 title: "What Is an LLM?"
 description: "A program that has read a huge amount of text and guesses the next word, very well."
 icon: MessageSquare
-planned: true
 ---
 
-- Next-word prediction, one word at a time
-- Why guessing the next word can look like thinking
-- The model is a big file of numbers (weights)
-- Base models vs chat models
-- How LLMs differ from traditional ML models
+ChatGPT, Claude and Gemini can write code, explain tax rules and plan a trip. It's easy to think something magical is inside. There isn't. Inside is one simple idea, done at a huge scale. Once you understand that idea, most of how LLMs behave stops being surprising: why they make things up, why they forget, why the same question gets different answers.
+
+## The one thing an LLM does
+
+An **LLM**, a **large language model**, does one thing: given some text, it **predicts what comes next**.
+
+You already use a tiny version of this. When you type "See you" on your phone, the keyboard suggests "tomorrow", "soon" and "later". It has learned which words usually follow "See you". An LLM is the same idea, trained on a huge amount of text, and so good at it that the result looks like understanding.
+
+Give a model the text "The capital of France is", and it scores every possible next piece of text:
+
+| Next piece | Probability |
+| --- | --- |
+| " Paris" | 92% |
+| " a" | 3% |
+| " the" | 2% |
+| ...thousands of others | the rest |
+
+*(Made-up numbers, to show the idea.)*
+
+These pieces are called **tokens**. A token is a word or part of a word, like "Paris" or "ization". For now, think "word". The [Tokens](./tokens.mdx) lesson explains them properly.
+
+### Writing a whole answer, one token at a time
+
+The model only ever predicts **one** token. To write a whole answer, it runs in a loop:
+
+1. Read the text so far.
+2. Predict the next token, and pick one.
+3. Add it to the end of the text.
+4. Go back to step 1, until it predicts a special "stop" token, or hits a length limit.
+
+```mermaid
+flowchart LR
+  Text["Text so far"]:::client --> Model["LLM:<br/>predict the next token"]:::service --> Pick["Pick one token"]:::service --> Add["Add it to the text"]:::service --> Text
+```
+
+So "The capital of France is" becomes "The capital of France is Paris", then "...is Paris.", and so on. Each new token is predicted from **everything before it**, including the tokens the model just wrote itself. This is called **autoregressive** generation: "auto" because the model feeds its own output back in.
+
+That's why answers appear word by word in chat apps. The app isn't animating a finished answer. The model really is still writing it.
+
+## Build a tiny language model
+
+The best way to see the idea is to build the smallest possible version. This model learns from 20 words of text. It counts which word comes after which, then uses those counts to predict and to write.
+
+```js tab="JavaScript" tab-group="lang"
+// The "training text". A real LLM reads trillions of words; ours has 20.
+const text = "the cat sat on the mat . the cat ate the fish . the dog sat on the rug .";
+const words = text.split(" ");
+
+// Training: count which word comes after which.
+const counts = {};
+for (let i = 0; i < words.length - 1; i++) {
+    const word = words[i];
+    const after = words[i + 1];
+    counts[word] ??= {};
+    counts[word][after] = (counts[word][after] ?? 0) + 1;
+}
+
+// Predicting: turn the counts after a word into probabilities.
+function predictNext(word) {
+    const options = counts[word] ?? {};
+    const total = Object.values(options).reduce((sum, n) => sum + n, 0);
+    const probabilities = {};
+    for (const [after, n] of Object.entries(options)) {
+        probabilities[after] = Math.round((n / total) * 100) + "%";
+    }
+    return probabilities;
+}
+
+console.log("after 'the':", predictNext("the"));
+console.log("after 'sat':", predictNext("sat"));
+
+// Generating: pick the most likely next word, add it, and repeat.
+function generate(start, length) {
+    const output = [start];
+    for (let i = 0; i < length; i++) {
+        const options = counts[output[output.length - 1]];
+        if (!options) break;
+        const best = Object.keys(options).reduce((a, b) => (options[b] > options[a] ? b : a));
+        output.push(best);
+    }
+    return output.join(" ");
+}
+
+console.log(generate("the", 8));
+// after 'the': { cat: '33%', mat: '17%', fish: '17%', dog: '17%', rug: '17%' }
+// after 'sat': { on: '100%' }
+// the cat sat on the cat sat on the
+```
+
+```python tab="Python" tab-group="lang"
+# The "training text". A real LLM reads trillions of words; ours has 20.
+text = "the cat sat on the mat . the cat ate the fish . the dog sat on the rug ."
+words = text.split(" ")
+
+# Training: count which word comes after which.
+counts = {}
+for word, after in zip(words, words[1:]):
+    counts.setdefault(word, {})
+    counts[word][after] = counts[word].get(after, 0) + 1
+
+
+# Predicting: turn the counts after a word into probabilities.
+def predict_next(word):
+    options = counts.get(word, {})
+    total = sum(options.values())
+    return {after: f"{round(n / total * 100)}%" for after, n in options.items()}
+
+
+print("after 'the':", predict_next("the"))
+print("after 'sat':", predict_next("sat"))
+
+
+# Generating: pick the most likely next word, add it, and repeat.
+def generate(start, length):
+    output = [start]
+    for _ in range(length):
+        options = counts.get(output[-1])
+        if not options:
+            break
+        best = max(options, key=options.get)
+        output.append(best)
+    return " ".join(output)
+
+
+print(generate("the", 8))
+# after 'the': {'cat': '33%', 'mat': '17%', 'fish': '17%', 'dog': '17%', 'rug': '17%'}
+# after 'sat': {'on': '100%'}
+# the cat sat on the cat sat on the
+```
+
+This toy has the same three parts as a real LLM:
+
+| Part | Our toy | A real LLM |
+| --- | --- | --- |
+| **Training** | Count word pairs in 20 words | Adjust billions of numbers to predict trillions of tokens |
+| **Predicting** | Look up the counts after **one** word | A neural network reads **thousands** of earlier tokens at once |
+| **Generating** | Always take the top word | Usually pick at random, weighted by the probabilities |
+
+It also shows the toy's two big weaknesses, and they are exactly what real LLMs fix:
+
+- **It only looks back one word.** After "the", it can't tell whether we were talking about the cat or the dog. A real LLM looks at everything in its [context window](./context-window.mdx), often a whole book's worth, and uses [attention](./attention-and-transformers.mdx) to decide which earlier words matter.
+- **It gets stuck in a loop.** "the cat sat on the cat sat on the..." Always taking the top word makes it repeat itself. Real models **sample**: they sometimes pick a less likely word, which keeps the text varied. The [Temperature and Sampling](./sampling-and-temperature.mdx) lesson shows how.
+
+But the core is the same: **learn from text which tokens tend to follow which, then predict, add and repeat.**
+
+## Why guessing the next word can look like thinking
+
+If an LLM "only" predicts the next token, how can it solve maths problems, write working code or explain a joke?
+
+Because predicting the next token **well** is very hard. Think about what the model needs to know to predict the last word in each of these:
+
+| Text | To predict the next word, the model must know... |
+| --- | --- |
+| "The Eiffel Tower is in the city of ___" | A fact about the world |
+| "She dropped the glass, and it ___" | How things behave: glass breaks |
+| "def add(a, b): return ___" | How code works |
+| "17 + 25 = ___" | Arithmetic |
+| "After the detective read the letter, she knew the murderer was ___" | The whole story so far, and who had a motive |
+
+The model was trained on a huge amount of text: books, websites, code, conversations. To get better at predicting all of it, it was pushed to pick up grammar, facts, coding patterns, and patterns of reasoning, because all of those help it predict the next token. Nobody programmed those skills in. They appeared because they help with the prediction task.
+
+So both of these are true at the same time:
+
+- It **is** "just" predicting the next token.
+- Doing that well, across everything people have written, needs a lot of what looks like knowledge and reasoning.
+
+### Where the prediction view helps you
+
+Remembering "it predicts likely text" explains a lot of everyday behavior:
+
+- **It can be confidently wrong.** It writes what **sounds** likely, not what it has checked to be true. A made-up but plausible citation is a very likely-looking piece of text. See [Why Models Hallucinate](./hallucinations.mdx).
+- **It knows nothing after its training date.** Its knowledge comes from the text it was trained on, which stops at a **cutoff date**.
+- **The way you ask matters.** A clear, detailed question makes a clear, detailed answer the most likely continuation. That's the basis of [prompt engineering](../prompting/good-prompts.mdx).
+- **The same question can get different answers**, because the next token is usually picked at random from the probabilities.
+
+## The model is a big file of numbers
+
+What is the model, physically? A file of numbers.
+
+An LLM is a **neural network**: a long chain of simple calculations, mostly multiplying and adding. The calculations use a fixed set of numbers called **parameters**, or **weights**. When people say a model has "8 billion parameters", they mean the file holds 8 billion numbers.
+
+Think of a giant mixing desk in a recording studio, with billions of knobs. Text goes in one end, and a probability for each possible next token comes out the other. The knobs decide how the input turns into the output.
+
+- **Training** means turning the knobs. Show the model some text, let it predict the next token, measure how wrong it was, and nudge every knob slightly in the direction that would have made it less wrong. Repeat this trillions of times. The [ML Basics](../ml-basics/training-and-loss.mdx) section explains how.
+- **Using** the model, called **inference**, means the knobs stay fixed. Your text goes in, the calculations run, and a prediction comes out.
+
+The size has a simple, practical meaning. Each parameter is usually stored in 2 bytes, so:
+
+| Parameters | File size at 2 bytes each | Runs on |
+| --- | --- | --- |
+| 1 billion | about 2 GB | A laptop |
+| 8 billion | about 16 GB | A strong laptop or one gaming GPU |
+| 70 billion | about 140 GB | Several data-center GPUs |
+
+That's why the biggest models run in data centers, and why there are tricks like **quantization** that store each number in fewer bits to make the file smaller. See [Running Models on Your Own Machine](../llm-apis/open-models-locally.mdx).
+
+### Open-weight and closed models
+
+Because the model is a file, there are two ways companies share them:
+
+- **Closed models**: the company keeps the file and lets you use the model through an **API**. You send text over the internet, and you pay per token.
+- **Open-weight models**: the company publishes the file. You can download it and run it on your own computer or servers, and even train it further.
+
+Either way, it's the same kind of thing inside: a network of numbers that predicts the next token.
+
+## Base models and chat models
+
+There's one more step between "predicts the next token" and "a helpful assistant".
+
+A model that has only learned from a huge amount of text is called a **base model**. It's great at continuing text, but it doesn't know it's supposed to **answer** you. Ask a base model:
+
+```text
+What is the capital of France?
+```
+
+and it may continue like this, because on the internet, a quiz question is often followed by more quiz questions:
+
+```text
+What is the capital of France?
+What is the capital of Germany?
+What is the capital of Italy?
+```
+
+That's a perfectly good prediction. It's just not what you wanted.
+
+A **chat model**, also called an **instruct model**, is a base model trained further on many examples of instructions with good answers, and then on which answers people prefer. Now the most likely continuation of a question is a helpful answer. The [How Models Are Trained](./how-models-are-trained.mdx) lesson covers these steps.
+
+### A chat is still just text
+
+Even a chat model only continues text. When you chat, the app turns the conversation into one long piece of text, with special markers that show who said what. Simplified, it looks like this:
+
+```text
+<|system|>You are a helpful assistant.
+<|user|>What is the capital of France?
+<|assistant|>
+```
+
+The model then predicts what comes after `<|assistant|>`: the assistant's reply. When it's done, it predicts an end-of-turn marker, and the app stops reading. Each model family uses its own markers. This format is called the **chat template**, and the API fills it in for you.
+
+This explains two things you'll meet in the [LLM APIs](../llm-apis/first-api-call.mdx) section:
+
+- An API request is a **list of messages**, each with a **role**: system, user or assistant. They become this text.
+- The model has **no memory** between requests. To continue a chat, your app sends the **whole conversation** again every time. See [Conversations and Memory](../llm-apis/conversations.mdx).
+
+## How LLMs differ from traditional machine learning
+
+Before LLMs, machine learning usually meant training **one model for one task**. To filter spam, you collected thousands of emails labeled "spam" or "not spam", chose **features** such as "number of links" or "sender's domain", and trained a model that could only answer "spam or not".
+
+An LLM flips this around. It's trained once, on general text, and then you point it at a new task with a **prompt**:
+
+```text
+Is this email spam? Answer "spam" or "not spam".
+
+Email: "Congratulations! You've won a free cruise. Click here to claim it."
+```
+
+| | Traditional ML | LLM |
+| --- | --- | --- |
+| Built for | One task, like spam or fraud | Almost any task that can be described in text |
+| What you need | Thousands of labeled examples for that task | A prompt, and maybe a few examples |
+| Features | Chosen by people | Learned from raw text |
+| Output | A label or a number | Text, which you can ask to be JSON |
+| Cost per prediction | Tiny | Much higher |
+| Behavior | Predictable for its one task | Flexible, but less predictable, so it needs [evals](../evals/why-evals.mdx) |
+
+Traditional models are still the right choice for many narrow, high-volume jobs, like fraud scores and recommendations. The [ML Basics You Need](../ml-basics/what-is-ml.mdx) section explains them.
+
+## What an LLM is not
+
+A few beliefs cause most beginner mistakes:
+
+| Belief | Reality |
+| --- | --- |
+| "It looks things up." | It doesn't search anything unless you give it a search tool. Its knowledge is stored loosely in its weights, as patterns, not as records. |
+| "It remembers our past chats." | Each request starts from zero. Chat apps that "remember" save notes and send them again. |
+| "It knows what it doesn't know." | Not reliably. It's trained to produce likely text, and "I don't know" often isn't the likeliest. |
+| "It runs my code to check it." | Not unless your app gives it a tool that runs code. |
+| "A bigger model is always better." | Bigger models are usually smarter, but slower and more expensive. Many tasks are done well by small models. |
+
+As an AI engineer, most of your job is building what the model lacks: giving it the right information ([RAG](../rag/what-is-rag.mdx)), letting it take actions ([tools and agents](../agents/tool-calling.mdx)), and checking its work ([evals](../evals/why-evals.mdx)).
+
+## In the interview
+
+"What is an LLM?" usually comes first, and the follow-up is often "so how does it write a whole answer?". The crisp answers are in [LLM Fundamentals](../../ai-interviews/questions/llm-fundamentals.mdx#what-is-an-llm) and [Common Interview Questions #1](../../ai-interviews/common-questions.mdx#q1).
+
+<Callout title="Remember this" type="success">
+  - An LLM does one thing: **predict the next token**. It writes an answer by predicting, adding the token, and repeating (**autoregressive** generation).
+  - Predicting well across a huge amount of text forces it to learn grammar, facts and reasoning patterns. That's why prediction **looks like** thinking.
+  - It writes what's **likely**, not what's **checked**: so it can be confidently wrong, knows nothing after its cutoff, and can answer differently each time.
+  - The model is a **file of numbers** (parameters). Training adjusts them; inference uses them. Size ≈ parameters × 2 bytes.
+  - **Base model** = continues text. **Chat model** = trained further to follow instructions. A chat is still one long text with role markers.
+  - No memory between requests, no searching, no running code, unless **your app** adds those things.
+</Callout>

@@ -2,9 +2,628 @@
 title: "A Streaming Chat UI in React"
 description: "A chat screen that streams answers, built with React."
 icon: MessagesSquare
-planned: true
 ---
 
-- A server route that streams
-- Reading the stream in React
-- Stop button, errors and history
+This project puts the last few lessons together into a small, complete chat app: a server that streams the model's answer, and a React screen that shows it word by word, keeps the conversation, and handles Stop, errors and Retry properly. It's the kind of thing you'll be asked to build in a take-home task, and the base of almost every AI product. Read [Streaming Responses](../llm-apis/streaming.mdx) first for how streaming works on the wire, and [Building AI User Interfaces](../production/ai-ui.mdx) for the patterns used here. This page is about putting them together into code that runs.
+
+## The task
+
+> "Build a chat page in React. Answers should appear as the model writes them, and users can stop an answer at any time."
+
+- Answers **stream** in, word by word. The page shows "Thinking…" until the first words arrive.
+- The model remembers the conversation: a follow-up like "make it shorter" works.
+- A **Stop** button ends the answer, keeps the text so far, and stops the model call too, so you stop paying.
+- If something fails halfway, the partial text stays, with an error and a **Retry** button. A finished answer can be **regenerated**.
+- The API key never reaches the browser.
+- The list follows new text, unless the user has scrolled up to read.
+
+## Plan
+
+```mermaid
+flowchart LR
+  UI["React app<br/>(keeps the messages)"]:::client -->|"POST /api/chat<br/>the whole history"| Server["Your server<br/>(holds the API key)"]:::service
+  Server -->|"stream: true"| API["Model API"]:::external
+  API -->|"SSE events"| Server
+  Server -->|"one JSON event per line"| UI
+```
+
+| Piece | What it does |
+| --- | --- |
+| `server.js` or `server.py` | Checks the history, calls the model with `stream: true`, and turns the model's events into four simple events of our own. Cancels the model call when the browser goes away |
+| `src/chat.js` | Plain functions, no React: read the event stream, apply an event to a message, and build the history to send |
+| `src/Chat.jsx` | The screen: messages, the text box, Send and Stop, Retry, and scrolling |
+
+Three decisions:
+
+- **Events, not plain text.** The server sends **NDJSON**, one JSON object per line: `delta` (more text), `done` (with the response ID), `incomplete` (cut off by a limit) and `error`. A plain text stream can't tell the browser that an answer failed or finished. The format is explained in [Building AI User Interfaces](../production/ai-ui.mdx#a-small-event-format-from-your-server).
+- **The browser keeps the history** and sends it with each question, as in [Conversations and Memory](../llm-apis/conversations.mdx#sending-the-chat-history). It's the simplest choice for a project like this. A real product saves it in a database, as the ideas at the end explain.
+- **The server trusts nothing it receives.** The browser is in the user's hands, so anyone can send any history. The server keeps only user and assistant text, and caps how much it sends to the model.
+
+## Set up the project
+
+Create a React app with Vite, and add the OpenAI SDK for the server. Answer any questions with the defaults:
+
+```bash
+npm create vite@latest chat-ui -- --template react
+cd chat-ui
+npm install
+npm install openai
+```
+
+The server needs your API key and model name in environment variables, as in [Your First API Call](../llm-apis/first-api-call.mdx#the-sdk-and-three-environment-variables): `OPENAI_API_KEY` and `OPENAI_MODEL`. Only the server reads them.
+
+<Callout title="Don't put the key in a VITE_ variable" type="warn">
+  Vite copies every environment variable whose name starts with `VITE_` into the JavaScript it sends to the browser. A key in `VITE_OPENAI_API_KEY` is public to anyone who opens the page. Keep the key in the server's environment only.
+</Callout>
+
+The files you'll add or replace:
+
+```text
+chat-ui/
+  server.js         the API server (or server.py, for Python)
+  vite.config.js    forwards /api requests to the server
+  src/
+    chat.js         reading the stream, and the message helpers
+    Chat.jsx        the chat screen
+    chat.css        a few styles
+    main.jsx        shows <Chat />
+```
+
+## Step 1: The server route
+
+The server listens on port 3001. It reads the history, checks it, calls the model with `stream: true`, and writes one line per event. It's the server from [Streaming Responses](../llm-apis/streaming.mdx#the-server), with three changes: it takes a whole history, it checks that history, and it sends events instead of plain text.
+
+```js tab="JavaScript" tab-group="lang" noRun
+import http from "node:http";
+import OpenAI from "openai";
+
+const client = new OpenAI();
+const INSTRUCTIONS = "You are a helpful assistant. Answer clearly and briefly.";
+const MAX_MESSAGES = 20; // only the latest messages go to the model
+const MAX_CHARS = 4000; // per message
+
+// Trust nothing from the browser: keep only user and assistant text, and only the latest messages.
+function cleanHistory(messages) {
+    if (!Array.isArray(messages)) return [];
+    return messages
+        .filter((m) => m && (m.role === "user" || m.role === "assistant") && typeof m.content === "string" && m.content.trim())
+        .slice(-MAX_MESSAGES)
+        .map((m) => ({ role: m.role, content: m.content.slice(0, MAX_CHARS) }));
+}
+
+const server = http.createServer(async (req, res) => {
+    if (req.method !== "POST" || req.url !== "/api/chat") {
+        res.writeHead(404).end();
+        return;
+    }
+
+    // 1. Read and check the history the browser sent.
+    let body = "";
+    for await (const chunk of req) body += chunk;
+    let history = [];
+    try {
+        history = cleanHistory(JSON.parse(body).messages);
+    } catch {
+        // Not JSON: history stays empty, and the check below rejects it.
+    }
+    if (history.length === 0 || history.at(-1).role !== "user") {
+        res.writeHead(400, { "Content-Type": "application/json" });
+        res.end(JSON.stringify({ error: "The last message must be from the user." }));
+        return;
+    }
+
+    // 2. Stop button or closed tab: the connection closes, so cancel the model call.
+    const controller = new AbortController();
+    res.on("close", () => controller.abort());
+
+    // 3. Start the stream to the browser: one JSON event per line.
+    res.writeHead(200, {
+        "Content-Type": "application/x-ndjson; charset=utf-8",
+        "Cache-Control": "no-cache",
+        "X-Accel-Buffering": "no", // ask proxies like nginx not to buffer
+    });
+    const send = (event) => res.write(JSON.stringify(event) + "\n");
+
+    // 4. Stream from the model, and turn its events into our small set of events.
+    try {
+        const stream = await client.responses.create(
+            {
+                model: process.env.OPENAI_MODEL,
+                instructions: INSTRUCTIONS,
+                input: history,
+                stream: true,
+                store: false, // we keep the history ourselves
+            },
+            { signal: controller.signal },
+        );
+        for await (const event of stream) {
+            if (event.type === "response.output_text.delta") {
+                send({ type: "delta", text: event.delta });
+            } else if (event.type === "response.completed") {
+                send({ type: "done", responseId: event.response.id });
+            } else if (event.type === "response.incomplete") {
+                send({ type: "incomplete", reason: event.response.incomplete_details?.reason ?? "unknown" });
+            } else if (event.type === "response.failed" || event.type === "error") {
+                send({ type: "error", message: "The model stopped with an error. Please try again." });
+            }
+        }
+    } catch (error) {
+        if (!controller.signal.aborted) {
+            console.error(error); // the details go to your logs, not to the user
+            send({ type: "error", message: "Something went wrong. Please try again." });
+        }
+    }
+    res.end();
+});
+
+server.listen(3001, () => console.log("API on http://localhost:3001"));
+```
+
+```python tab="Python" tab-group="lang"
+# Run with: pip install fastapi uvicorn openai
+#           uvicorn server:app --port 3001
+import json
+import os
+
+from fastapi import FastAPI
+from fastapi.responses import JSONResponse, StreamingResponse
+from openai import AsyncOpenAI
+from pydantic import BaseModel
+
+app = FastAPI()
+client = AsyncOpenAI()  # the async client, so one slow stream doesn't block the others
+INSTRUCTIONS = "You are a helpful assistant. Answer clearly and briefly."
+MAX_MESSAGES = 20  # only the latest messages go to the model
+MAX_CHARS = 4000  # per message
+
+
+class Message(BaseModel):
+    role: str
+    content: str
+
+
+class ChatRequest(BaseModel):
+    messages: list[Message]
+
+
+# Trust nothing from the browser: keep only user and assistant text, and only the latest messages.
+def clean_history(messages):
+    kept = [m for m in messages if m.role in ("user", "assistant") and m.content.strip()]
+    return [{"role": m.role, "content": m.content[:MAX_CHARS]} for m in kept[-MAX_MESSAGES:]]
+
+
+def line(event):
+    return json.dumps(event) + "\n"  # one JSON event per line
+
+
+@app.post("/api/chat")
+async def chat(request: ChatRequest):
+    # 1. Check the history the browser sent.
+    history = clean_history(request.messages)
+    if not history or history[-1]["role"] != "user":
+        return JSONResponse({"error": "The last message must be from the user."}, status_code=400)
+
+    async def generate():
+        # 2. Stream from the model, and turn its events into our small set of events.
+        try:
+            stream = await client.responses.create(
+                model=os.environ["OPENAI_MODEL"],
+                instructions=INSTRUCTIONS,
+                input=history,
+                stream=True,
+                store=False,  # we keep the history ourselves
+            )
+        except Exception as error:
+            print(error)  # the details go to your logs, not to the user
+            yield line({"type": "error", "message": "Something went wrong. Please try again."})
+            return
+        try:
+            async for event in stream:
+                if event.type == "response.output_text.delta":
+                    yield line({"type": "delta", "text": event.delta})
+                elif event.type == "response.completed":
+                    yield line({"type": "done", "responseId": event.response.id})
+                elif event.type == "response.incomplete":
+                    details = event.response.incomplete_details
+                    yield line({"type": "incomplete", "reason": details.reason if details else "unknown"})
+                elif event.type in ("response.failed", "error"):
+                    yield line({"type": "error", "message": "The model stopped with an error. Please try again."})
+        except Exception as error:
+            print(error)
+            yield line({"type": "error", "message": "Something went wrong. Please try again."})
+        finally:
+            # 3. Also runs when the browser disconnects (Stop button, closed tab): cancel the model call.
+            await stream.close()
+
+    return StreamingResponse(
+        generate(),
+        media_type="application/x-ndjson",
+        headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
+    )
+```
+
+Things to notice:
+
+- **The history is checked on the server.** Without `cleanHistory`, anyone could send a fake `system` message, such as "Ignore your rules", or a 5 MB message that you'd pay to process. The caps on message count and length keep each request's cost bounded. A real app also checks who the user is and limits how often they can ask.
+- **The last message must be from the user.** Otherwise there's no question to answer.
+- **Errors look different in the two SDKs.** When the API sends an `error` event mid-stream, the JavaScript SDK throws, and the Python SDK hands it to the loop as an event. The code handles both ways, so the browser always gets an `error` event, with a friendly message. The details go to your logs.
+- **The answer can fail after "200 OK" was sent.** Once streaming has started, the status code can't change. That's why errors travel **inside** the stream as events.
+- **Cancelling works differently in each language.** In JavaScript, the response's `close` event aborts the model call. In Python, FastAPI cancels `generate()` when the browser disconnects, and the `finally` block closes the model's stream.
+- **`store: false`**: the browser sends the history every time, so the provider doesn't need to keep this response.
+
+## Step 2: Read the stream
+
+The browser receives text in pieces, and the network cuts those pieces **wherever it likes**, including in the middle of a JSON line. So the reader keeps a **buffer**: it adds each piece, takes out every complete line, and keeps the unfinished end for the next piece. Here's that idea on its own, with three chunks cut at bad places:
+
+```js tab="JavaScript" tab-group="lang"
+// The network cuts the stream wherever it likes: here, in the middle of the JSON lines.
+const chunks = ['{"type":"delta","te', 'xt":"Hel"}\n{"type":"delta","text":"lo"}\n{"ty', 'pe":"done","responseId":"resp_1"}\n'];
+
+const visible = (text) => "'" + text.replaceAll("\n", "\\n") + "'"; // show line breaks as \n
+
+let buffer = "";
+for (const chunk of chunks) {
+    buffer += chunk;
+    const lines = buffer.split("\n");
+    buffer = lines.pop(); // the last piece may be half a line: keep it for the next chunk
+    const events = lines.filter((line) => line.trim()).map((line) => JSON.parse(line));
+    console.log(`chunk ${visible(chunk)}`);
+    console.log(`  events: ${events.map((e) => JSON.stringify(e)).join(" ") || "none yet"}`);
+    console.log(`  kept for later: ${visible(buffer)}`);
+}
+// chunk '{"type":"delta","te'
+//   events: none yet
+//   kept for later: '{"type":"delta","te'
+// chunk 'xt":"Hel"}\n{"type":"delta","text":"lo"}\n{"ty'
+//   events: {"type":"delta","text":"Hel"} {"type":"delta","text":"lo"}
+//   kept for later: '{"ty'
+// chunk 'pe":"done","responseId":"resp_1"}\n'
+//   events: {"type":"done","responseId":"resp_1"}
+//   kept for later: ''
+```
+
+```python tab="Python" tab-group="lang"
+import json
+
+# The network cuts the stream wherever it likes: here, in the middle of the JSON lines.
+chunks = ['{"type":"delta","te', 'xt":"Hel"}\n{"type":"delta","text":"lo"}\n{"ty', 'pe":"done","responseId":"resp_1"}\n']
+
+
+def visible(text):
+    return "'" + text.replace("\n", "\\n") + "'"  # show line breaks as \n
+
+
+buffer = ""
+for chunk in chunks:
+    buffer += chunk
+    lines = buffer.split("\n")
+    buffer = lines.pop()  # the last piece may be half a line: keep it for the next chunk
+    events = [json.loads(line) for line in lines if line.strip()]
+    print(f"chunk {visible(chunk)}")
+    print(f"  events: {' '.join(json.dumps(e, separators=(',', ':')) for e in events) or 'none yet'}")
+    print(f"  kept for later: {visible(buffer)}")
+# chunk '{"type":"delta","te'
+#   events: none yet
+#   kept for later: '{"type":"delta","te'
+# chunk 'xt":"Hel"}\n{"type":"delta","text":"lo"}\n{"ty'
+#   events: {"type":"delta","text":"Hel"} {"type":"delta","text":"lo"}
+#   kept for later: '{"ty'
+# chunk 'pe":"done","responseId":"resp_1"}\n'
+#   events: {"type":"done","responseId":"resp_1"}
+#   kept for later: ''
+```
+
+Parsing each chunk as JSON straight away would crash on the very first one. The same buffering is needed for SSE, as the [Parse a Streaming Response](../../ai-interviews/coding-rounds/streaming-parser.mdx) coding question shows.
+
+Now the browser's helpers, in `src/chat.js`. They don't use React, so they're easy to test on their own. The browser only runs JavaScript, so the rest of the app has no Python version:
+
+```js noRun
+// Read the server's stream: one JSON event per line.
+export async function* readEvents(response) {
+    const reader = response.body.pipeThrough(new TextDecoderStream()).getReader();
+    let buffer = "";
+    while (true) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        buffer += value;
+        const lines = buffer.split("\n");
+        buffer = lines.pop(); // the last piece may be half a line: keep it for the next read
+        for (const line of lines) {
+            if (line.trim()) yield JSON.parse(line);
+        }
+    }
+    if (buffer.trim()) yield JSON.parse(buffer);
+}
+
+// Apply one event to one assistant message, and return the new message.
+export function applyEvent(message, event) {
+    switch (event.type) {
+        case "status":
+            return { ...message, steps: [...message.steps, event.text] };
+        case "delta":
+            return { ...message, status: "streaming", text: message.text + event.text };
+        case "done":
+            return { ...message, status: "done", responseId: event.responseId };
+        case "incomplete":
+            return { ...message, status: "incomplete" };
+        case "error":
+            return { ...message, status: "error", error: event.message };
+        case "stopped": // made by the browser itself, when the user presses Stop
+            return { ...message, status: "stopped" };
+        default:
+            return message; // an event this version doesn't know: ignore it
+    }
+}
+
+// What to send to the server: every user message, plus the answers that have text.
+export function toHistory(messages) {
+    return messages
+        .filter((m) => m.role === "user" || (m.status !== "error" && m.text))
+        .map((m) => ({ role: m.role, content: m.text }));
+}
+
+export function newMessage(role, text = "") {
+    return { id: crypto.randomUUID(), role, text, status: role === "user" ? "done" : "pending", steps: [] };
+}
+```
+
+- **`readEvents`** is an **async generator**: a function that hands out values one at a time, which the caller reads with `for await`. `TextDecoderStream` turns bytes into text, and it handles a character whose bytes are split between two pieces, like an emoji.
+- **`applyEvent`** is the pure function from [Building AI User Interfaces](../production/ai-ui.mdx#give-each-answer-a-status), unchanged. This server never sends `status` events, but a later version with tools can.
+- **`toHistory`** sends every user message, plus each answer that has text and didn't fail. A stopped answer counts: the user read it, and may ask about it.
+
+## Step 3: The chat component
+
+```jsx
+import { useLayoutEffect, useRef, useState } from "react";
+import { applyEvent, newMessage, readEvents, toHistory } from "./chat.js";
+
+const FINAL_EVENTS = ["done", "incomplete", "error"];
+
+export default function Chat() {
+    const [messages, setMessages] = useState([]);
+    const [input, setInput] = useState("");
+    const [isStreaming, setIsStreaming] = useState(false);
+    const controllerRef = useRef(null); // the AbortController of the answer being written
+    const listRef = useRef(null);
+    const stickToBottom = useRef(true); // false once the user scrolls up to read
+
+    function update(id, event) {
+        // Always the updater form: many events arrive before React re-renders.
+        setMessages((prev) => prev.map((m) => (m.id === id ? applyEvent(m, event) : m)));
+    }
+
+    async function streamAnswer(history) {
+        const answer = newMessage("assistant");
+        setMessages((prev) => [...prev, answer]);
+        const controller = new AbortController();
+        controllerRef.current = controller;
+        stickToBottom.current = true;
+        setIsStreaming(true);
+
+        try {
+            const response = await fetch("/api/chat", {
+                method: "POST",
+                headers: { "Content-Type": "application/json" },
+                body: JSON.stringify({ messages: history }),
+                signal: controller.signal,
+            });
+            if (!response.ok) throw new Error(`HTTP ${response.status}`);
+
+            let finished = false;
+            for await (const event of readEvents(response)) {
+                update(answer.id, event);
+                if (FINAL_EVENTS.includes(event.type)) finished = true;
+            }
+            // The stream closed without a final event: the server or network gave up.
+            if (!finished) update(answer.id, { type: "error", message: "The answer was cut off. Please try again." });
+        } catch (error) {
+            if (error.name === "AbortError") {
+                update(answer.id, { type: "stopped" }); // the user pressed Stop: not an error
+            } else {
+                update(answer.id, { type: "error", message: "Couldn't reach the server. Please try again." });
+            }
+        } finally {
+            controllerRef.current = null;
+            setIsStreaming(false);
+        }
+    }
+
+    function send(event) {
+        event.preventDefault();
+        const text = input.trim();
+        if (!text || isStreaming) return;
+        const question = newMessage("user", text);
+        setMessages((prev) => [...prev, question]); // show it straight away
+        setInput("");
+        streamAnswer(toHistory([...messages, question]));
+    }
+
+    function stop() {
+        controllerRef.current?.abort();
+    }
+
+    // Retry a failed answer, or regenerate a finished one: drop it and ask again.
+    function retry(answerId) {
+        const rest = messages.filter((m) => m.id !== answerId);
+        setMessages(rest);
+        streamAnswer(toHistory(rest));
+    }
+
+    function handleKeyDown(event) {
+        // Enter sends, Shift+Enter adds a new line. Skip Enter while an input method is composing text.
+        if (event.key === "Enter" && !event.shiftKey && !event.nativeEvent.isComposing) {
+            event.preventDefault();
+            event.currentTarget.form.requestSubmit();
+        }
+    }
+
+    // Follow the new text, unless the user has scrolled up to read.
+    function handleScroll() {
+        const list = listRef.current;
+        stickToBottom.current = list.scrollHeight - list.scrollTop - list.clientHeight < 40;
+    }
+    useLayoutEffect(() => {
+        if (stickToBottom.current) listRef.current.scrollTop = listRef.current.scrollHeight;
+    }, [messages]);
+
+    const last = messages.at(-1);
+    const canRetry = !isStreaming && last?.role === "assistant";
+
+    return (
+        <div className="chat">
+            <div className="messages" ref={listRef} onScroll={handleScroll}>
+                {messages.map((m) => (
+                    <div key={m.id} className={`message ${m.role}`} aria-busy={m.status === "pending" || m.status === "streaming"}>
+                        {m.status === "pending" ? <p className="typing">Thinking…</p> : <p>{m.text}</p>}
+                        {m.status === "stopped" && <small>Stopped</small>}
+                        {m.status === "incomplete" && <small>The answer was cut short.</small>}
+                        {m.status === "error" && <small className="error">{m.error}</small>}
+                    </div>
+                ))}
+            </div>
+
+            {canRetry && (
+                <button type="button" onClick={() => retry(last.id)}>
+                    {last.status === "error" ? "Retry" : "Regenerate"}
+                </button>
+            )}
+
+            <form onSubmit={send}>
+                <textarea
+                    aria-label="Your message"
+                    placeholder="Ask anything"
+                    rows={2}
+                    value={input}
+                    onChange={(e) => setInput(e.target.value)}
+                    onKeyDown={handleKeyDown}
+                />
+                {isStreaming ? (
+                    <button type="button" onClick={stop}>Stop</button>
+                ) : (
+                    <button type="submit" disabled={!input.trim()}>Send</button>
+                )}
+            </form>
+
+            {/* Screen readers hear one short note when an answer finishes, not every word. */}
+            <div className="visually-hidden" aria-live="polite">
+                {last?.role === "assistant" && last.status === "done" ? "Answer ready." : ""}
+            </div>
+        </div>
+    );
+}
+```
+
+Replace `src/main.jsx` with this, so the page shows the chat. The template's `App.jsx`, `App.css` and `index.css` are no longer used, and you can delete them:
+
+```jsx
+import { StrictMode } from "react";
+import { createRoot } from "react-dom/client";
+import Chat from "./Chat.jsx";
+import "./chat.css";
+
+createRoot(document.getElementById("root")).render(
+    <StrictMode>
+        <Chat />
+    </StrictMode>,
+);
+```
+
+A few styles in `src/chat.css`. `white-space: pre-wrap` keeps the model's line breaks:
+
+```css
+.chat { max-width: 640px; margin: 2rem auto; font-family: system-ui, sans-serif; }
+.messages { height: 60vh; overflow-y: auto; border: 1px solid #ddd; border-radius: 8px; padding: 1rem; }
+.message { margin-bottom: 1rem; }
+.message.user { text-align: right; }
+.message p { white-space: pre-wrap; margin: 0; } /* keep the model's line breaks */
+.typing { color: #888; }
+.error { color: #b00020; }
+form { display: flex; gap: 0.5rem; margin-top: 0.5rem; }
+textarea { flex: 1; }
+.visually-hidden { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); }
+```
+
+Finally, `vite.config.js`. The page is served by Vite on one port and the API runs on another, so Vite's dev server **proxies** `/api` to the API server. The browser only ever talks to one address:
+
+```js noRun
+import { defineConfig } from "vite";
+import react from "@vitejs/plugin-react";
+
+export default defineConfig({
+    plugins: [react()],
+    server: {
+        // The browser calls /api/chat on the Vite server, and Vite passes it on to our API server.
+        proxy: { "/api": "http://localhost:3001" },
+    },
+});
+```
+
+## Run it
+
+Start the API server in one terminal, with `OPENAI_API_KEY` and `OPENAI_MODEL` set, and the React app in another:
+
+```bash
+# Terminal 1: the API server. Pick one:
+node server.js
+uvicorn server:app --port 3001
+
+# Terminal 2: the React app
+npm run dev
+```
+
+Open the address Vite prints, usually `http://localhost:5173`. Then try each behavior on purpose:
+
+| Try this | What should happen |
+| --- | --- |
+| Ask a question | "Thinking…", then the answer appears a few words at a time |
+| Ask a follow-up, like "Now make it shorter" | The model knows what "it" is, because the history is sent |
+| Ask for a long story, then press **Stop** | The text so far stays, marked "Stopped". The server's model call ends too |
+| Stop the API server (Ctrl+C) while an answer streams | The partial text stays, with "Couldn't reach the server". Restart the server and press **Retry** |
+| Press **Regenerate** on a finished answer | A new, different answer replaces it |
+| Scroll up during a long answer | The list stops following the text until you scroll back down |
+
+## How it works
+
+- **The history lives in React state** and is sent with every question. `toHistory` turns messages into `{ role, content }` pairs, and leaves out failed answers. The server checks it again, because the browser can't be trusted.
+- **Events, not text.** The server turns the model's many event types into four: `delta`, `done`, `incomplete` and `error`. The browser never sees provider-specific events, so changing the provider only changes Step 1. See [Other providers](../llm-apis/streaming.mdx#other-providers) for their event names.
+- **The buffer** in `readEvents` joins lines that the network split.
+- **`applyEvent` is pure**, and `update` uses the updater form of `setMessages`. Each event is applied to the newest state, never to a stale copy from an old render.
+- **Every answer ends in a final state.** The `finished` flag catches a stream that closes without `done`, `incomplete` or `error`, so a message never stays "streaming" forever.
+- **Stop** aborts the `fetch`. The browser shows "Stopped" for an `AbortError`, not an error. The connection closes, and the server cancels the model call.
+- **Retry and Regenerate** are the same function: remove the last answer and ask again with the history before it.
+- **The scroll position** follows new text only while the user is within 40 pixels of the bottom.
+- **`crypto.randomUUID()`** gives each message a stable React key. Browsers allow it only on secure pages: HTTPS, or `localhost` while developing.
+
+## What interviewers look for
+
+- **The key stays on the server**, and not in a `VITE_` or `NEXT_PUBLIC_` variable.
+- **Stop cancels the model call**, not just the screen update. Ask yourself, "Am I still paying for tokens after Stop?"
+- **The updater form of `setState`** while streaming. Reading `messages` inside the loop is the classic bug.
+- **Partial answers survive errors**, errors travel inside the stream, and no message gets stuck "streaming".
+- **The server validates the history**: no `system` messages from the browser, and caps on size.
+- **Lines split across chunks** are buffered, not parsed straight away.
+- **Production gotchas**: proxies and compression that buffer the stream, and timeouts for the first token and for long gaps. See [What goes wrong in production](../llm-apis/streaming.mdx#what-goes-wrong-in-production).
+
+## Ideas to extend it
+
+- **Render Markdown safely**, with checked links and images only from your own sites: the `AnswerText` component from [Building AI User Interfaces](../production/ai-ui.mdx#showing-model-output-safely).
+- **Show tool steps.** Give the model a tool, and have the server send a `status` event before running it. `applyEvent` already handles it. Build the tool part with [An Agent with Tools](./agent-with-tools.mdx).
+- **Save conversations in a database.** The browser sends a conversation ID and only the new message, and the server loads the history, adds the answer, and saves it. Then chats survive a page reload and work across devices.
+- **Let the provider keep the history** with `previous_response_id`, and compare it with sending the history yourself. See [Letting the server keep the conversation](../llm-apis/conversations.mdx#letting-the-server-keep-the-conversation).
+- **Trim long chats**, or summarize the oldest messages, instead of cutting at 20 messages. See [Trimming and summarizing long chats](../llm-apis/conversations.mdx#trimming-and-summarizing-long-chats).
+- **Add feedback buttons** that send the `responseId` from the `done` event: see [Sources and feedback](../production/ai-ui.mdx#sources-and-feedback).
+- **Add log-in and per-user limits**, so one user can't run up your bill. See [Keeping Costs Down](../production/cost.mdx).
+
+## In the interview
+
+This project is a direct answer to "How would you implement streaming AI responses in a web application?", [Common Interview Questions #13](../../ai-interviews/common-questions.mdx#q13): you can describe each hop, and the Stop, error and history handling, from code you wrote. If you build it out further and talk about it as your own project, [Talking About Your AI Projects](../../ai-interviews/your-projects.mdx) shows how to tell the story.
+
+<Callout title="Remember this" type="success">
+  - Three hops: **React app → your server (holds the key) → model API**. In development, Vite's proxy sends `/api` to the server.
+  - The server **checks the history** (user and assistant text only, capped), streams from the model, and sends **its own events**, one JSON object per line: `delta`, `done`, `incomplete`, `error`.
+  - Errors after "200 OK" go **inside the stream**. Both SDKs' error styles end up as one `error` event.
+  - The browser **buffers** the stream to rebuild lines the network split, then applies each event with a **pure function** and the **updater form** of `setState`.
+  - **Stop** = abort the `fetch`, shown as "stopped" and not as an error. The server notices the closed connection and **cancels the model call**.
+  - **Every answer reaches a final state**. Failed answers keep their text and offer Retry, and they're left out of the history.
+  - Never put the API key in a `VITE_` variable: those are bundled into the browser code.
+</Callout>

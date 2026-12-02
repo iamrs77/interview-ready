@@ -2,9 +2,630 @@
 title: "Build an MCP Server"
 description: "Give any AI app access to your own tool."
 icon: Cable
-planned: true
 ---
 
-- A server with one tool
-- Connect it to an AI app
-- Add a resource
+[MCP: Model Context Protocol](../agents/mcp.mdx) explained the protocol: hosts, clients and servers, tools and resources, and the stateless 2026-07-28 spec. This project builds a real server for something you own: **a folder of notes**. When it's done, Claude Desktop, Claude Code, VS Code and your own agent can all search your notes, with one server and no code written for each app. You'll build a server with one tool, test it without any AI, connect it to apps, add a resource, and then put it online over HTTP. Every step is in JavaScript and Python, with the official MCP SDKs.
+
+## The task
+
+> "Let AI apps search my notes. Any app that speaks MCP should be able to use it, and it must never read anything outside the notes folder."
+
+- **A tool**, `search_notes(query)`, that returns the notes that match and their matching lines.
+- **A test without any AI app**, so you know the server works before you blame the app.
+- **Connected to an app:** a ready-made one, and your own agent.
+- **A resource:** each note at an address like `notes://deploy-checklist`, so an app can attach a whole note.
+- **Online:** the same server over HTTP, for apps on other machines.
+
+## Plan
+
+```mermaid
+flowchart LR
+  subgraph Hosts ["Hosts: AI apps"]
+    H1["Claude Desktop,<br/>Claude Code, VS Code"]:::client
+    H2["Your own agent"]:::client
+  end
+  H1 -->|"stdio"| S["Notes MCP server<br/>search_notes tool<br/>notes:// resource"]:::service
+  H2 -->|"stdio or HTTP"| S
+  S --> F[("notes/ folder<br/>*.md files")]:::storage
+```
+
+The project is a folder of Markdown notes next to the server:
+
+```text
+notes-server/
+├── notes/
+│   ├── deploy-checklist.md
+│   ├── reading-list.md
+│   └── team-meeting-2026-11-24.md
+├── server.mjs      or server.py
+└── try-it.mjs      or try_it.py
+```
+
+Each note is a plain Markdown file, like this one, `notes/deploy-checklist.md`:
+
+```md
+# Deploy checklist
+
+- Run the database migrations before the new code goes out.
+- Deploy from Monday to Thursday only. Never deploy on a Friday.
+- Watch the error dashboard for 30 minutes after each deploy.
+```
+
+Install the SDKs. This lesson uses version 2 of both: 2.4 of the TypeScript SDK, which works from plain JavaScript, and 2.3 of the Python SDK. Both speak the current 2026-07-28 spec, and still talk to older clients.
+
+```bash
+# JavaScript
+npm install @modelcontextprotocol/server @modelcontextprotocol/client zod
+
+# Python
+pip install mcp
+```
+
+Older tutorials use one package called `@modelcontextprotocol/sdk`, and a Python class called `FastMCP`. That's version 1. Version 2 split the JavaScript SDK into a server package and a client package, and renamed the Python class `MCPServer`.
+
+## Step 1: A server with one tool
+
+```js tab="JavaScript" tab-group="lang" noRun
+// server.mjs
+import { readdir, readFile } from "node:fs/promises";
+import path from "node:path";
+import { McpServer } from "@modelcontextprotocol/server";
+import { serveStdio } from "@modelcontextprotocol/server/stdio";
+import { z } from "zod";
+
+// The one folder this server may read.
+const NOTES_DIR = path.resolve(process.env.NOTES_DIR ?? "notes");
+
+// Read every .md file in the folder: [{ name: "deploy-checklist", text: "# Deploy..." }, ...]
+async function loadNotes() {
+    const files = (await readdir(NOTES_DIR)).filter((file) => file.endsWith(".md")).sort();
+    return Promise.all(
+        files.map(async (file) => ({
+            name: file.slice(0, -".md".length),
+            text: await readFile(path.join(NOTES_DIR, file), "utf8"),
+        })),
+    );
+}
+
+// Keyword search: a note scores one point for each query word it contains.
+function search(notes, query, limit = 3) {
+    const words = query.toLowerCase().split(/\W+/).filter((word) => word.length > 2);
+    return notes
+        .map((note) => ({
+            name: note.name,
+            score: words.filter((word) => note.text.toLowerCase().includes(word)).length,
+            lines: note.text.split("\n").filter((line) => words.some((word) => line.toLowerCase().includes(word))),
+        }))
+        .filter((result) => result.score > 0)
+        .sort((a, b) => b.score - a.score)
+        .slice(0, limit);
+}
+
+function createNotesServer() {
+    const server = new McpServer({ name: "notes", version: "1.0.0" });
+
+    // A tool: the model decides when to call it.
+    server.registerTool(
+        "search_notes",
+        {
+            description:
+                "Search the user's personal notes by keywords. Use it when the user asks about something " +
+                "they may have written down: meetings, checklists, plans. Returns up to 3 notes, " +
+                "each with its name and the lines that match.",
+            inputSchema: z.object({
+                query: z.string().min(2).max(100).describe("Keywords to look for, like 'deploy friday'"),
+            }),
+            annotations: { readOnlyHint: true }, // tells the host this tool changes nothing
+        },
+        async ({ query }) => {
+            const results = search(await loadNotes(), query);
+            const text =
+                results.length === 0
+                    ? `No notes match "${query}".`
+                    : results.map((r) => `## ${r.name}\n${r.lines.slice(0, 3).join("\n")}`).join("\n\n");
+            return { content: [{ type: "text", text }] };
+        },
+    );
+
+    return server;
+}
+
+serveStdio(createNotesServer);
+```
+
+```python tab="Python" tab-group="lang"
+# server.py
+import os
+import re
+from pathlib import Path
+from typing import Annotated
+
+from mcp.server import MCPServer
+from mcp.types import ToolAnnotations
+from pydantic import Field
+
+# The one folder this server may read.
+NOTES_DIR = Path(os.environ.get("NOTES_DIR", "notes")).resolve()
+
+
+# Read every .md file in the folder: [{"name": "deploy-checklist", "text": "# Deploy..."}, ...]
+def load_notes():
+    return [{"name": p.stem, "text": p.read_text(encoding="utf-8")} for p in sorted(NOTES_DIR.glob("*.md"))]
+
+
+# Keyword search: a note scores one point for each query word it contains.
+def search(notes, query, limit=3):
+    words = [w for w in re.split(r"\W+", query.lower()) if len(w) > 2]
+    results = []
+    for note in notes:
+        score = sum(1 for w in words if w in note["text"].lower())
+        lines = [line for line in note["text"].splitlines() if any(w in line.lower() for w in words)]
+        if score > 0:
+            results.append({"name": note["name"], "score": score, "lines": lines})
+    results.sort(key=lambda r: r["score"], reverse=True)
+    return results[:limit]
+
+
+mcp = MCPServer("notes")
+
+
+# A tool: the model decides when to call it. The type hints become its input schema.
+@mcp.tool(
+    description=(
+        "Search the user's personal notes by keywords. Use it when the user asks about something "
+        "they may have written down: meetings, checklists, plans. Returns up to 3 notes, "
+        "each with its name and the lines that match."
+    ),
+    annotations=ToolAnnotations(readOnlyHint=True),  # tells the host this tool changes nothing
+)
+def search_notes(
+    query: Annotated[str, Field(min_length=2, max_length=100, description="Keywords to look for, like 'deploy friday'")],
+) -> str:
+    results = search(load_notes(), query)
+    if not results:
+        return f'No notes match "{query}".'
+    return "\n\n".join(f"## {r['name']}\n" + "\n".join(r["lines"][:3]) for r in results)
+
+
+if __name__ == "__main__":
+    mcp.run()  # stdio by default
+```
+
+Things to notice:
+
+- **The server is built by a function**, `createNotesServer`. The JavaScript SDK calls it whenever it needs a fresh server: once per connection here, and once per request over HTTP in step 5. So the same code serves both. The Python SDK takes care of this inside `mcp.run()`.
+- **The schema comes from your code.** JavaScript turns the Zod schema into JSON Schema. Python reads the type hint and `Field(...)`. Either way, a query of 1 character or 101 characters is rejected before your function runs.
+- **The description is for the model.** It says what the tool does, when to use it, and what comes back, like the descriptions in [Tool Calling](../agents/tool-calling.mdx#describing-tools-well).
+- **`readOnlyHint: true`** tells hosts that this tool changes nothing, so they can skip asking the user to confirm. It's only a hint. A host shouldn't trust hints from a server it doesn't trust.
+- **"No notes match" is a normal result**, not an error. The model reads it and can try other words.
+- **Nothing is printed to standard output.** Over stdio, standard output *is* the protocol: the host reads every line of it as an MCP message, so one stray `console.log` or `print` breaks the connection. Log to standard error instead, with `console.error` or Python's `logging`.
+- **One folder only.** `NOTES_DIR` is fixed when the server starts, and only `.md` files in it are read. Nothing the model sends can change which folder that is.
+
+## Step 2: Test it without an AI app
+
+Test the server on its own first. If it works here and not in an app, the problem is in the app's config, not your code.
+
+### With a short script
+
+The client SDK can start the server and call it, just as a host would:
+
+```js tab="JavaScript" tab-group="lang" noRun
+// try-it.mjs
+import { Client } from "@modelcontextprotocol/client";
+import { StdioClientTransport } from "@modelcontextprotocol/client/stdio";
+
+const client = new Client({ name: "try-it", version: "1.0.0" });
+await client.connect(new StdioClientTransport({ command: "node", args: ["server.mjs"] }));
+
+const { tools } = await client.listTools();
+console.log("Tools:", tools.map((tool) => tool.name).join(", "));
+
+const found = await client.callTool({ name: "search_notes", arguments: { query: "deploy friday" } });
+console.log(found.content[0].text);
+
+const tooShort = await client.callTool({ name: "search_notes", arguments: { query: "x" } });
+console.log("Query 'x' rejected:", tooShort.isError);
+
+await client.close();
+// Output:
+// Tools: search_notes
+// ## deploy-checklist
+// # Deploy checklist
+// - Deploy from Monday to Thursday only. Never deploy on a Friday.
+// - Watch the error dashboard for 30 minutes after each deploy.
+// Query 'x' rejected: true
+```
+
+```python tab="Python" tab-group="lang"
+# try_it.py
+import asyncio
+import sys
+
+from mcp import Client, StdioServerParameters
+
+
+async def main():
+    server = StdioServerParameters(command=sys.executable, args=["server.py"])
+    async with Client(server) as client:
+        tools = await client.list_tools()
+        print("Tools:", ", ".join(tool.name for tool in tools.tools))
+
+        found = await client.call_tool("search_notes", {"query": "deploy friday"})
+        print(found.content[0].text)
+
+        too_short = await client.call_tool("search_notes", {"query": "x"})
+        print("Query 'x' rejected:", too_short.is_error)
+
+
+asyncio.run(main())
+# Output:
+# Tools: search_notes
+# ## deploy-checklist
+# # Deploy checklist
+# - Deploy from Monday to Thursday only. Never deploy on a Friday.
+# - Watch the error dashboard for 30 minutes after each deploy.
+# Query 'x' rejected: True
+```
+
+The client starts `server.mjs` as a child process and talks to it over stdio. The query `"x"` breaks the schema's 2-character minimum, so the SDK answers with an **error result**, `isError: true`, instead of crashing. A model would read that message and try again.
+
+### With the MCP Inspector
+
+The **MCP Inspector** is the official test tool. It starts your server, lists its tools and resources, and lets you call them by hand:
+
+```bash
+# Opens a web page where you can browse and call everything the server offers
+npx @modelcontextprotocol/inspector node server.mjs
+
+# The command-line mode: handy in scripts and CI
+npx @modelcontextprotocol/inspector --cli node server.mjs --method tools/list
+```
+
+For the Python server, use `python server.py` as the command. The Inspector needs a recent Node.js release, so check the version its README asks for if it won't start.
+
+## Step 3: Connect it to an AI app
+
+### Ready-made apps
+
+Most AI apps that support MCP start local servers from a small config file. Claude Desktop reads `claude_desktop_config.json`, which you open from its settings:
+
+```json
+{
+  "mcpServers": {
+    "notes": {
+      "command": "node",
+      "args": ["/Users/you/notes-server/server.mjs"],
+      "env": { "NOTES_DIR": "/Users/you/notes-server/notes" }
+    }
+  }
+}
+```
+
+For the Python server, the command is the Python of the virtual environment where you installed `mcp`, and the argument is the full path to `server.py`.
+
+Claude Code adds a server with one command. Its options go before the server's name, and the command that starts the server goes after `--`:
+
+```bash
+claude mcp add --env NOTES_DIR=/Users/you/notes-server/notes --transport stdio notes -- node /Users/you/notes-server/server.mjs
+```
+
+Keep another option, like `--transport stdio`, between `--env` and the name. Otherwise the command reads `notes` as one more environment variable.
+
+Add `--scope project` to save it in a `.mcp.json` file in your repository, which has the same `mcpServers` shape as above, so everyone who clones the project gets it.
+
+VS Code reads `.vscode/mcp.json` in your workspace, with a different top-level key, `servers`, and a `type` for each server:
+
+```json
+{
+  "servers": {
+    "notes": {
+      "type": "stdio",
+      "command": "node",
+      "args": ["${workspaceFolder}/server.mjs"],
+      "env": { "NOTES_DIR": "${workspaceFolder}/notes" }
+    }
+  }
+}
+```
+
+Then ask the app "What's our rule about deploying on a Friday?". It should call `search_notes`, usually after asking you to allow it the first time. The usual reasons it doesn't work:
+
+| Problem | Fix |
+| --- | --- |
+| A relative path, like `server.mjs` | The app starts the server from its own folder, not yours. Use full paths |
+| `mcpServers` in VS Code, or `servers` in Claude's files | Each app has its own key and file, and they change between versions. Check the app's MCP docs |
+| The config changed, but nothing happens | Restart the app. Many read the config only at start-up |
+| The server starts, then disconnects | Something printed to standard output. Log to standard error |
+| "No notes match" for everything | `NOTES_DIR` isn't set, so the server looks in the wrong folder |
+
+### Your own app
+
+In your own agent, **you** are the host. You start the server, ask for its tools, show them to the model as function tools, and forward each function call to the server. It's the translation from [MCP vs function calling](../agents/mcp.mdx#mcp-vs-function-calling), inside the loop from [An Agent with Tools](./agent-with-tools.mdx):
+
+```js tab="JavaScript" tab-group="lang" noRun
+// notes-agent.mjs: your own AI app. It starts the MCP server, and lets the model use its tools.
+import OpenAI from "openai";
+import { Client } from "@modelcontextprotocol/client";
+import { StdioClientTransport } from "@modelcontextprotocol/client/stdio";
+
+const openai = new OpenAI();
+const mcp = new Client({ name: "notes-agent", version: "1.0.0" });
+await mcp.connect(new StdioClientTransport({ command: "node", args: ["server.mjs"] }));
+
+// 1. Ask the server for its tools, and describe each one to the model as a function tool.
+const { tools: mcpTools } = await mcp.listTools();
+const tools = mcpTools.map((tool) => ({
+    type: "function",
+    name: tool.name,
+    description: tool.description,
+    parameters: tool.inputSchema,
+    strict: false, // MCP schemas aren't written for strict mode's rules
+}));
+
+// 2. The agent loop from the last lesson, with one change: tool calls go to the MCP server.
+const input = [{ role: "user", content: "What's our rule about deploying on a Friday?" }];
+for (let step = 1; step <= 5; step++) {
+    const response = await openai.responses.create({ model: process.env.OPENAI_MODEL, input, tools });
+    const calls = response.output.filter((item) => item.type === "function_call");
+    if (calls.length === 0) {
+        console.log(response.output_text);
+        break;
+    }
+    input.push(...response.output);
+    for (const call of calls) {
+        const result = await mcp.callTool({ name: call.name, arguments: JSON.parse(call.arguments) });
+        const text = result.content.filter((part) => part.type === "text").map((part) => part.text).join("\n");
+        console.log(`[step ${step}] ${call.name}(${call.arguments})`);
+        input.push({ type: "function_call_output", call_id: call.call_id, output: result.isError ? `Error: ${text}` : text });
+    }
+}
+
+await mcp.close();
+// Example output (yours will differ):
+// [step 1] search_notes({"query":"deploy friday"})
+// Your deploy checklist says never to deploy on a Friday: deploys go out from Monday to Thursday only.
+```
+
+```python tab="Python" tab-group="lang"
+# notes_agent.py: your own AI app. It starts the MCP server, and lets the model use its tools.
+import asyncio
+import json
+import os
+import sys
+
+from mcp import Client, StdioServerParameters
+from openai import AsyncOpenAI
+
+openai = AsyncOpenAI()
+
+
+async def main():
+    server = StdioServerParameters(command=sys.executable, args=["server.py"])
+    async with Client(server) as mcp:
+        # 1. Ask the server for its tools, and describe each one to the model as a function tool.
+        listed = await mcp.list_tools()
+        tools = [
+            {
+                "type": "function",
+                "name": tool.name,
+                "description": tool.description,
+                "parameters": tool.input_schema,
+                "strict": False,  # MCP schemas aren't written for strict mode's rules
+            }
+            for tool in listed.tools
+        ]
+
+        # 2. The agent loop from the last lesson, with one change: tool calls go to the MCP server.
+        input_items = [{"role": "user", "content": "What's our rule about deploying on a Friday?"}]
+        for step in range(1, 6):
+            response = await openai.responses.create(model=os.environ["OPENAI_MODEL"], input=input_items, tools=tools)
+            calls = [item for item in response.output if item.type == "function_call"]
+            if not calls:
+                print(response.output_text)
+                break
+            input_items += response.output
+            for call in calls:
+                result = await mcp.call_tool(call.name, json.loads(call.arguments))
+                text = "\n".join(part.text for part in result.content if part.type == "text")
+                print(f"[step {step}] {call.name}({call.arguments})")
+                output = f"Error: {text}" if result.is_error else text
+                input_items.append({"type": "function_call_output", "call_id": call.call_id, "output": output})
+
+
+asyncio.run(main())
+# Example output (yours will differ):
+# [step 1] search_notes({"query":"deploy friday"})
+# Your deploy checklist says never to deploy on a Friday: deploys go out from Monday to Thursday only.
+```
+
+What the host does here:
+
+- **`listTools` → function tools.** The name, description and schema pass straight through. `strict` is `false` because the Responses API makes function tools strict by default, and strict mode has rules (every property required, `additionalProperties: false`) that MCP schemas don't follow.
+- **`callTool` for each function call.** The arguments arrive as a JSON string from the model, and go to the server as an object.
+- **Errors stay visible.** A result with `isError` is sent to the model as `Error: ...`, so it knows the call failed.
+
+A real host does a little more: it adds a prefix like `notes__` to tool names when it connects several servers, so two `search` tools don't clash; it asks the user before calling tools that aren't read-only; and it limits the steps, as in [The Agent Loop](../agents/agent-loop.mdx#when-to-stop).
+
+## Step 4: Add a resource
+
+A tool is something **the model** decides to call. A **resource** is data that **the app** decides to read, often because the user picked it from a menu: "attach my deploy checklist to this chat". The whole note goes into the conversation, without the model having to search for it. See [What a server offers](../agents/mcp.mdx#what-a-server-offers-tools-resources-and-prompts).
+
+Each note gets an address, `notes://<name>`. Because the names come from the folder, the address is a **resource template**: a pattern with a `{name}` slot. Add this to the server. In JavaScript, it goes inside `createNotesServer`, before `return server`, and `ResourceTemplate` joins the import from `@modelcontextprotocol/server`. In Python, it goes before the `if __name__` line:
+
+```js tab="JavaScript" tab-group="lang" noRun
+// A resource: each note, by its address. The app or the user decides when to read one.
+server.registerResource(
+    "note",
+    new ResourceTemplate("notes://{name}", {
+        // List every note, so apps can show them in a menu.
+        list: async () => ({
+            resources: (await loadNotes()).map((note) => ({
+                uri: `notes://${note.name}`,
+                name: note.name,
+                mimeType: "text/markdown",
+            })),
+        }),
+    }),
+    { title: "A note", description: "One of the user's notes, in Markdown.", mimeType: "text/markdown" },
+    async (uri, { name }) => {
+        // Only names that are in the folder's list: "../../.ssh/id_rsa" is not a note.
+        const note = (await loadNotes()).find((n) => n.name === name);
+        if (!note) {
+            throw new Error(`No note called "${name}".`);
+        }
+        return { contents: [{ uri: uri.href, mimeType: "text/markdown", text: note.text }] };
+    },
+);
+```
+
+```python tab="Python" tab-group="lang"
+# A resource: each note, by its address. The app or the user decides when to read one.
+@mcp.resource("notes://{name}", title="A note", description="One of the user's notes, in Markdown.", mime_type="text/markdown")
+def read_note(name: str) -> str:
+    notes = {note["name"]: note["text"] for note in load_notes()}
+    # Only names that are in the folder's list: "../../.ssh/id_rsa" is not a note.
+    if name not in notes:
+        raise ValueError(f'No note called "{name}".')
+    return notes[name]
+```
+
+To try it, add these lines to the test script, before it closes the client:
+
+```js tab="JavaScript" tab-group="lang" noRun
+const { resourceTemplates } = await client.listResourceTemplates();
+console.log("Templates:", resourceTemplates.map((t) => t.uriTemplate).join(", "));
+
+const { resources } = await client.listResources();
+console.log("Resources:", resources.map((r) => r.uri).join(", "));
+
+const { contents } = await client.readResource({ uri: "notes://reading-list" });
+console.log(contents[0].text);
+// Output:
+// Templates: notes://{name}
+// Resources: notes://deploy-checklist, notes://reading-list, notes://team-meeting-2026-11-24
+// # Reading list
+//
+// - Designing Data-Intensive Applications
+// - The Pragmatic Programmer
+// - A book about writing clearly, any of them
+```
+
+```python tab="Python" tab-group="lang"
+templates = await client.list_resource_templates()
+print("Templates:", ", ".join(t.uri_template for t in templates.resource_templates))
+
+resources = await client.list_resources()
+print("Resources:", ", ".join(r.uri for r in resources.resources))
+
+note = await client.read_resource("notes://reading-list")
+print(note.contents[0].text)
+# Output:
+# Templates: notes://{name}
+# Resources:
+# # Reading list
+#
+# - Designing Data-Intensive Applications
+# - The Pragmatic Programmer
+# - A book about writing clearly, any of them
+```
+
+Things to notice:
+
+- **Two lists.** Apps find fixed addresses with `resources/list`, and patterns with `resources/templates/list`. The JavaScript `list` callback also puts every note into `resources/list`, so an app can show them all in a menu. The Python SDK lists only the template, so its `Resources:` line is empty, and the app fills in the name.
+- **The name is checked against the folder's list.** An address like `notes://../../.ssh/id_rsa` must never become a file path. Looking the name up in the list of notes, instead of joining it onto a path, closes that door completely. The Python SDK also rejects `..` in template values by default, but don't rely on that alone.
+- **A missing note is an error, not a result.** Resource reads are made by the app, not the model, so a protocol error, which the app shows or logs, is the right answer.
+
+## Step 5: Put it online with Streamable HTTP
+
+Over stdio, the server runs on the user's machine, started by the app. To share it, or to let a hosted service reach it, serve it over **Streamable HTTP** instead. The tool and resource code stays exactly the same. Only the last lines change:
+
+```js tab="JavaScript" tab-group="lang" noRun
+// server.mjs: replace the serveStdio import with these three.
+import { createServer } from "node:http";
+import { createMcpHandler } from "@modelcontextprotocol/server";
+import { localhostHostValidation, localhostOriginValidation, toNodeHandler } from "@modelcontextprotocol/node";
+
+// ... loadNotes, search and createNotesServer stay exactly the same ...
+
+// Replace the last line, serveStdio(createNotesServer), with this.
+// One handler for every request. Each request gets a fresh server from the factory: nothing is shared.
+const handleMcp = toNodeHandler(createMcpHandler(createNotesServer));
+// Refuse requests that don't come from this machine (protects against DNS rebinding from web pages).
+const checkHost = localhostHostValidation();
+const checkOrigin = localhostOriginValidation();
+
+const PORT = Number(process.env.PORT ?? 3000);
+createServer((req, res) => {
+    if (!checkHost(req, res) || !checkOrigin(req, res)) {
+        return; // the check has already answered 403
+    }
+    if (req.url === "/mcp") {
+        handleMcp(req, res);
+    } else {
+        res.writeHead(404).end();
+    }
+}).listen(PORT, "127.0.0.1", () => console.error(`MCP server on http://127.0.0.1:${PORT}/mcp`));
+```
+
+```python tab="Python" tab-group="lang"
+# server.py: everything stays the same, except the last line.
+if __name__ == "__main__":
+    mcp.run(transport="streamable-http", port=3000)  # serves http://127.0.0.1:3000/mcp
+```
+
+The JavaScript version needs one more package for Node's HTTP server: `npm install @modelcontextprotocol/node`. The Python SDK already includes a web server. The server now answers at `http://127.0.0.1:3000/mcp`. Clients connect with a URL instead of a command: `new StreamableHTTPClientTransport(new URL("http://127.0.0.1:3000/mcp"))` in JavaScript, or `Client("http://127.0.0.1:3000/mcp")` in Python. The Inspector accepts the URL too.
+
+Two details:
+
+- **Each request gets a fresh server.** Under the 2026-07-28 spec there's no session, so `createMcpHandler` builds a server for every request, from the same `createNotesServer` function. Any copy of the server can answer any request, so you can run several behind a load balancer.
+- **Only this machine can call it.** The server listens on `127.0.0.1`, and checks the `Host` and `Origin` headers, so a web page open in your browser can't call it through a trick called **DNS rebinding**. The Python SDK turns these checks on by itself when it listens on localhost.
+
+Before it listens anywhere else, it needs what any public API needs: **HTTPS**, **logins** with OAuth, so each user reaches only their own notes (see [How remote servers log users in](../agents/mcp.mdx#how-remote-servers-log-users-in)), and **rate limits**. Right now, the server reads one folder, and anyone who can reach it could read that folder.
+
+### Letting the model API call it directly
+
+Once the server is reachable over HTTPS, a model API can be the MCP client itself. With the Responses API, you list it as a tool of type `mcp`:
+
+```json
+{
+  "type": "mcp",
+  "server_label": "notes",
+  "server_url": "https://notes.example.com/mcp",
+  "allowed_tools": ["search_notes"],
+  "require_approval": "never",
+  "authorization": "<an OAuth access token for this user>"
+}
+```
+
+The provider's servers then list the tools and call them, with no loop in your code. That's why the URL must be reachable from the internet, not just from your machine; OpenAI also offers a tunnel option for servers on a private network, so check its MCP guide. `require_approval: "never"` is fine for a read-only tool; for tools that change things, keep approvals on. The full request and response are in [Letting the model API call a remote server for you](../agents/mcp.mdx#letting-the-model-api-call-a-remote-server-for-you).
+
+## What interviewers look for
+
+- **The roles:** the server offers tools and resources; the host connects to it, shows the tools to the model, and runs the calls. The model never talks to the server.
+- **Tool vs resource:** the model decides when to call a tool; the app decides when to read a resource.
+- **Good tool design:** a clear name, a description that says when to use it, a tight schema, and small results.
+- **Safety in the server:** one fixed folder, names checked against a list, read-only hints, nothing trusted from the model.
+- **Transports:** stdio for local servers started by the app, Streamable HTTP for shared ones, with authentication before going public.
+- **Testing:** the Inspector or a client script, before connecting any app.
+
+## Likely follow-ups
+
+- **"Add a tool that writes a note."** Mark it with `destructiveHint` or leave `readOnlyHint` off, so hosts ask the user first. Check the name against a strict pattern, like letters, numbers and dashes only, and never overwrite a note without saying so. See [Human approval for risky actions](../agents/agent-safety.mdx#human-approval-for-risky-actions).
+- **"Thousands of notes?"** Keyword search over every file on every call gets slow and misses synonyms. Index the notes once, with embeddings, and search the index, as in [Chat with Your Docs](./chat-with-your-docs.mdx).
+- **"Several users?"** Over HTTP, log each user in with OAuth, and read the user's identity from the token, never from a tool argument. Each user's notes live in their own folder.
+- **"How do you stop a malicious server?"** You're on the other side of that question now: hosts should install only servers they trust, pin versions, and review tool descriptions. See [Security risks](../agents/mcp.mdx#security-risks).
+- **"Add a prompt."** Servers can also offer **prompts**, ready-made templates the user picks from a menu, like "Summarize this week's meeting notes". They're registered the same way, with `registerPrompt` in JavaScript or `@mcp.prompt()` in Python.
+
+## In the interview
+
+"How do you expose your tools through MCP?" is the usual question: [How does an app expose tools through MCP?](../../ai-interviews/questions/mcp.mdx#how-does-an-app-expose-tools-through-mcp). Follow-ups ask about the roles and the transports ([What are MCP clients and servers?](../../ai-interviews/questions/mcp.mdx#what-are-mcp-clients-and-servers)) and the risks ([What are the security risks?](../../ai-interviews/questions/mcp.mdx#what-are-the-security-risks)). A small server you built yourself, and can explain step by step, makes a strong project story: see [Talking About Your AI Projects](../../ai-interviews/your-projects.mdx).
+
+<Callout title="Remember this" type="success">
+  - An MCP server is **plain functions plus descriptions**. The SDK turns your schema into JSON Schema and handles the protocol.
+  - **Tools** are called by the **model**. **Resources** are read by the **app**, at an address like `notes://name`.
+  - Over **stdio**, standard output is the protocol: **log to standard error**. Hosts start the server from their own folder, so use **full paths**.
+  - **Test without AI first**, with a client script or the **MCP Inspector**.
+  - In your own app, you are the host: **`listTools` → function tools**, and **`callTool`** for each function call. Use `strict: false` for MCP schemas.
+  - **Never turn model input into a path.** Fix the folder at start-up, and look names up in a list.
+  - **Streamable HTTP** serves the same code, one fresh server per request. Bind to localhost, check `Host` and `Origin`, and add **HTTPS, OAuth and rate limits** before going public.
+</Callout>
