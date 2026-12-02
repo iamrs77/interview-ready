@@ -1,5 +1,97 @@
 # Review notes
 
+# All tracks, round 3 (2026-12-01)
+
+## Status: all MUST and SHOULD items fixed
+
+- **Checked:** all 468 pages in 8 tracks, read line by line by 16 reviewers. Both AI tracks were reviewed for the first time.
+  - Every runnable block was run the way the Run button runs it, with the earlier steps and the playground's own `format`, and its output comments compared. Python twins were run too.
+  - Algorithms and machine-coding solutions were compared with brute-force versions on random inputs: about 518,000 checks in DSA basics alone, and chess move counts against the known values.
+  - API examples were run with the real OpenAI SDKs against local mocks, and the MCP examples with the v2 SDKs.
+  - TypeScript blocks compiled with `tsc --strict`, and JSX parsed with esbuild.
+  - Time-sensitive facts were checked on the web.
+- **After the fixes, all pages:** MDX compiles on all 468 pages, 686 of 686 diagrams parse, and 4,164 links and anchors resolve, including same-page anchors. Revision pages and PROGRESS.md regenerated.
+- **Found and fixed:** 47 MUST, 139 SHOULD.
+
+| Slice | Must | Should |
+| --- | --- | --- |
+| SD: guide, foundations, HLD, caching, messaging, production | 4 | 3 |
+| SD: databases, distributed systems, reliability and security, advanced | 2 | 3 |
+| SD: 30 design questions | 5 | 29 |
+| LLD: principles, patterns, UML, concurrency | 2 | 4 |
+| LLD: problems, parking lot to ATM | 3 | 5 |
+| LLD: problems, Splitwise to file system | 1 | 12 |
+| React and Git | 4 | 11 |
+| DSA: toolkit to sorting | 3 | 1 |
+| DSA: trees to maths | 1 | 10 |
+| JavaScript: core, functions, objects, OOP | 2 | 8 |
+| JavaScript: async, modern, polyfills, TypeScript | 1 | 7 |
+| AI Engineering: LLMs, ML basics, APIs, glossary, cheat sheet | 5 | 14 |
+| AI Engineering: prompting, vector search, RAG | 5 | 3 |
+| AI Engineering: agents, evals, fine-tuning | 1 | 11 |
+| AI Engineering: production, Build It | 2 | 6 |
+| AI Interviews | 6 | 12 |
+| **Total** | **47** | **139** |
+
+- **Biggest fixes:**
+  - Code bugs:
+    - ticket booking's seat lock key had no event ID;
+    - an online auction never accepted the first bid (highest bid NULL);
+    - an elevator stop of 2.5 sent the car up forever;
+    - array-method polyfills could loop forever;
+    - a cookie with no `=` was parsed wrong;
+    - Splitwise accepted negative shares;
+    - Enter during loading crashed the React autocomplete;
+    - a Temporal workflow released stock without refunding a lost-reply charge;
+    - Postgres hybrid search ANDed every keyword;
+    - the dual-LLM diagram fed untrusted text back into the model with tools.
+  - Wrong claims:
+    - ICPC ranking;
+    - gradient direction;
+    - pgvector filters after the search by default;
+    - "nextTick before promises", which isn't true at the top level of ES modules;
+    - retry-layer arithmetic;
+    - several numbers in the text that didn't match what the code prints.
+  - Outdated:
+    - HTTP `QUERY` is now RFC 10008;
+    - the TimescaleDB compression API was renamed;
+    - React Router 8 removed `react-router-dom`;
+    - `git pull` on diverged branches now stops and asks how to reconcile;
+    - Angular now prefers `inject()`;
+    - Node 25 has `localStorage`;
+    - the OpenAI fine-tuning end date is in the future, so "stops", not "stopped".
+  - Consistency:
+    - database speed numbers;
+    - prices in cents;
+    - `new.target` for abstract classes across LLD;
+    - "Open/Closed Principle";
+    - the retrieval-fix order in AI Interviews;
+    - output comments in the playground's one-line format.
+  - Small interview gaps filled:
+    - deadlock conditions;
+    - union by rank;
+    - the bipartite check;
+    - DP property names;
+    - pass@k vs pass^k;
+    - the testing pyramid;
+    - git conflicts, squash and reflog;
+    - ROC and AUC.
+  - Run buttons: 9 `jsx` blocks on AI Engineering pages showed a Run button that crashed. They are now `noRun`.
+- **Spelling:** made American across all tracks, in prose only, never in code: 57 words in 28 files (behaviour, colour, neighbour, grey and so on).
+- **Open (owner's call):**
+  - Remove `'jsx'` from `RUNNABLE_LANGUAGES` in `src/components/code-block.tsx`.
+  - Make Run less noisy: a divider between the earlier steps' output and the block's own output, or `earlier-steps.ts` not pulling in blocks between for a plain function call.
+  - The playground's `format` prints `-0` as `0`, a class as `[Function]` and a Date as `Date {}`.
+  - The thin JS testing and TypeScript pages could get "Common mistakes" and "In the interview".
+  - A one-line note on React's `set-state-in-effect` lint rule.
+- **Fixed afterwards: 5 NICE edge cases in example code.** Each was re-run, and every output comment still matches.
+  - The key-value store rejects a `NaN`, `Infinity` or string TTL, with `Number.isFinite`. Before, a `NaN` TTL never expired.
+  - Hotel booking rejects dates that don't exist. `isRealDate` checks that the date reads back the same, because `Date.parse("2026-02-30")` gives 2 March. Leap years are still right.
+  - The faithfulness example prints "n/a (no claims)" instead of crashing on a `null` score, in both JS and Python.
+  - The AI Interviews output validator: Python's `json.loads` accepted `NaN`, which then passed every range check. It's now rejected as "not JSON", like JS. A `NaN` example was added, and both languages agree on 13 cases.
+  - `parseCookies` keeps a value like `100%` as it is, instead of throwing a `URIError` that broke reading every cookie.
+- Per-reviewer logs (scratchpad, not in the repo): `review/R01.md` to `review/R16.md`.
+
 # DSA, round 1 (2026-11-23)
 
 ## Status: all MUST and SHOULD items fixed

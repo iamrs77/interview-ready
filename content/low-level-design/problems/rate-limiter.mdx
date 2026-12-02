@@ -19,7 +19,7 @@ Why? So one user can't hog the server, an attacker can't guess passwords a milli
 There are two common ways to count:
 
 - **Token bucket.** Like a jar that holds at most 3 tokens. A new token drips in every third of a second. Each request takes one token. An empty jar means "refused". A full jar lets a short burst through.
-- **Sliding window.** Like a club bouncer with a notebook. He writes down the time of each guest, and lets you in only if fewer than 3 came in during the last second. Strict: never more than 3 in any one second.
+- **Sliding window** (also called the sliding window log). Like a club bouncer with a notebook. He writes down the time of each guest, and lets you in only if fewer than 3 came in during the last second. Strict: never more than 3 in any one second.
 
 Three things make it interesting:
 
@@ -427,8 +427,10 @@ The rest of the class. `fromConfig` reads a plain object, like one loaded from a
         const defaultRule = RateLimiter.makeRule(config.default);
         const limiter = new RateLimiter(defaultRule);
 
-        for (const userId of Object.keys(config.users)) {
-            const rule = RateLimiter.makeRule(config.users[userId]);
+        // A config may have no custom users at all.
+        const users = config.users ?? {};
+        for (const userId of Object.keys(users)) {
+            const rule = RateLimiter.makeRule(users[userId]);
             limiter.setUserRule(userId, rule);
         }
 
@@ -459,7 +461,7 @@ const limiter = RateLimiter.fromConfig({
 });
 
 // Send `count` requests at the same moment. Return how many got through.
-function countAllowed(userId, count, now) {
+function countAllowed(limiter, userId, count, now) {
     let allowed = 0;
 
     for (let i = 0; i < count; i++) {
@@ -475,8 +477,8 @@ function countAllowed(userId, count, now) {
 At 0 ms, Alice and Bob each send 4 requests at once. Both get 3 through.
 
 ```js
-console.log(countAllowed("alice", 4, 0)); // 3
-console.log(countAllowed("bob", 4, 0)); // 3
+console.log(countAllowed(limiter, "alice", 4, 0)); // 3
+console.log(countAllowed(limiter, "bob", 4, 0)); // 3
 ```
 
 This is the table from Step 3, in code. At 500 ms, the two algorithms give different answers.
@@ -500,7 +502,7 @@ Alice starts paying, so she gets 10 per second. A bad rule fails at once.
 ```js
 const paidRule = new RateLimitRule(Algorithm.TOKEN_BUCKET, 10, 1000);
 limiter.setUserRule("alice", paidRule);
-console.log(countAllowed("alice", 11, 2000)); // 10
+console.log(countAllowed(limiter, "alice", 11, 2000)); // 10
 
 try {
     new RateLimitRule("LEAKY_BUCKET", 5, 1000);
@@ -519,7 +521,7 @@ try {
 | Limit 0, a negative window, or an unknown algorithm | `RateLimitRule` throws at startup, not on the first request. |
 | A burst right after a quiet time | Token bucket: allowed up to the bucket size, on purpose. Sliding window: never more than the limit in any window. |
 | A user's rule changes | `setUserRule` throws away the old strategy. The next request starts fresh. |
-| The computer clock goes back | The bucket adds nothing until time moves on. Safer: a clock that only moves forward, like `performance.now()`. |
+| The computer clock goes back | The bucket adds nothing until the clock is past the last refill time again. Safer: a clock that only moves forward, like `performance.now()`. |
 | Millions of users who stop coming | Their strategies stay in the Map forever: a memory leak. Remove the ones not used for a few minutes, or keep strategies in an [LRU cache](./lru-cache.mdx). |
 | A request from someone not logged in | Use their IP address as the key. |
 
@@ -555,7 +557,7 @@ The fix: do "read, check, write" as **one step** inside the store. In Redis, tha
 
 ### Adding features
 
-- **A new algorithm** (fixed window, sliding window counter): add one strategy class and one line in the factory. `RateLimiter` doesn't change. This is the [Open-Closed Principle](../design-principles/open-closed.mdx).
+- **A new algorithm** (fixed window, sliding window counter): add one strategy class and one line in the factory. `RateLimiter` doesn't change. This is the [Open/Closed Principle](../design-principles/open-closed.mdx).
 - **Stricter limits for some endpoints** (login, but not search): use `userId + ":" + endpoint` as the key, with a rule for each endpoint.
 - **Two limits at once** (10 per second **and** 1,000 per day): a strategy that holds both and allows a request only if both say yes. This is [Composite](../design-patterns/composite.mdx). Careful: if the first one takes a token and the second one says no, that token is lost. Check both first, then take from both.
 - **A limiter in front of a service:** a `RateLimitedService` with the same methods as the real service calls `allow` first. Callers can't tell the difference. This is [Proxy](../design-patterns/proxy.mdx), and it is what an Express middleware does.
