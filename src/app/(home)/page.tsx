@@ -138,7 +138,6 @@ export default function HomePage() {
                 <TrackProgress pageUrls={pageUrls} trackName={title} />
                 <div className="relative z-10 mt-4 flex items-center justify-between gap-3">
                   <TrackCardAction
-                    track={track}
                     lessons={lessons}
                     revisionUrl={lessons.find((lesson) => lesson.url.endsWith('/revision'))?.url}
                   />
