@@ -1,0 +1,183 @@
+---
+title: "Web Performance and Core Web Vitals"
+description: "LCP, INP and CLS: what they measure, how to measure them, and the usual fixes."
+icon: Gauge
+---
+
+## The idea
+
+A "fast" page isn't one number. Users notice three different things: does the main content show up quickly, does the page react when I tap, and does it stay still while I read?
+
+Think of a restaurant. How long until your main dish arrives? When you wave at the waiter, how quickly do they come over? And does anyone move your plate just as you reach for your fork? A restaurant can be great at one of these and bad at another.
+
+Google measures these three things with three numbers called the **Core Web Vitals**: **LCP** (loading), **INP** (responding) and **CLS** (staying still).
+
+Interviews ask about them because every frontend team tracks them. You should be able to name the three, say what "good" means, explain how you'd measure them, and give the usual fix for each.
+
+## How it works
+
+### The three Core Web Vitals
+
+| Metric | Full name | In plain words | Good | Poor |
+| --- | --- | --- | --- | --- |
+| **LCP** | Largest Contentful Paint | How long until the **biggest thing** on the screen is drawn: the big banner image at the top (the "hero image"), a product photo, the headline | 2.5 s or less | over 4 s |
+| **INP** | Interaction to Next Paint | After a **click, tap or key press**, how long until the screen visibly updates | 200 ms or less | over 500 ms |
+| **CLS** | Cumulative Layout Shift | How much things **jump around** without the user asking | 0.1 or less | over 0.25 |
+
+Anything between "good" and "poor" is rated **needs improvement**.
+
+A few details interviewers like:
+
+- **INP looks at the whole visit**, not just the first click. It reports the **slowest** interaction. Hovering and scrolling don't count.
+- **INP replaced FID** (First Input Delay) as a Core Web Vital in **2024**. FID only measured the wait before the **first** click's code started. INP measures every interaction, all the way until the screen updates.
+- **CLS has no unit.** It's a score based on how much of the screen moved and how far. Shifts within **500 ms after a click, tap or key press** don't count: the user expected something to change.
+
+### How they're judged: the 75th percentile
+
+Google doesn't take an average. It collects the numbers from real visits, sorts them, and looks at the **75th percentile**: the value that 3 out of 4 visits are at or better than. Mobile and desktop are judged **separately**.
+
+So "our LCP is good" means: on mobile, at least 75% of visits saw the main content within 2.5 seconds. A page **passes** when all three metrics are good.
+
+Why the 75th percentile? An average hides the slow phones and bad networks. The 75th percentile makes sure most real users, not just the lucky ones, get a good page.
+
+### Measuring: lab data vs field data
+
+| | Lab data | Field data |
+| --- | --- | --- |
+| What it is | One test run, on one machine, with a set network speed | Numbers from **real users** on their own phones and networks |
+| Tools | **Lighthouse** (in Chrome DevTools), the DevTools **Performance** panel | **CrUX** (Chrome UX Report: data from real Chrome users), **PageSpeed Insights**, your own tracking with the **web-vitals** library |
+| Good for | **Debugging**: repeatable, shows what's slow and why | **The truth**: what users actually get, and what Google judges |
+| INP? | Only if you click around yourself: the Performance panel shows your own INP as you interact. A normal Lighthouse run only loads the page, so it shows **TBT** (Total Blocking Time: how long the page was too busy to respond while loading) as a stand-in | Yes |
+
+**PageSpeed Insights** shows both for a URL: field data from CrUX at the top, then a Lighthouse lab run below it.
+
+To collect field data from your own users, Google's small **web-vitals** library reports each metric for you:
+
+```js
+import { onLCP, onINP, onCLS } from "web-vitals";
+
+function sendToAnalytics(metric) {
+  // metric.name is "LCP", "INP" or "CLS". sendBeacon still works while the page closes.
+  navigator.sendBeacon("/analytics", JSON.stringify({ name: metric.name, value: metric.value }));
+}
+
+onLCP(sendToAnalytics);
+onINP(sendToAnalytics);
+onCLS(sendToAnalytics);
+```
+
+That `import` line works with a bundler (a build tool such as Vite). In a plain page, import it from a CDN address (a public link to the library) inside `<script type="module">`.
+
+### Fixing a slow LCP
+
+The LCP element is usually a big image or a headline. Getting it on the screen takes four steps, and each step has its own fix:
+
+```mermaid
+flowchart LR
+  A["1. Server sends<br/>the HTML"]:::service --> B["2. Browser finds<br/>the image"]:::client --> C["3. Image<br/>downloads"]:::network --> D["4. Image is<br/>drawn"]:::client
+```
+
+1. **Slow server:** cache pages and images on a **CDN** (servers close to the user). See [CDN and Edge Caching](../../system-design/caching/cdn.mdx).
+2. **Found late:** put the image in the HTML as a real `<img>`, not added later by JavaScript or hidden in a CSS background. Give it `fetchpriority="high"` ("download this first"), and **never lazy-load it** (`loading="lazy"` waits until the user scrolls near the image).
+3. **Slow download:** send the right size for the screen, in a modern format (WebP or AVIF), compressed. See responsive images in [Responsive Design](../css/responsive-design.mdx).
+4. **Drawn late:** big CSS files and scripts in the `<head>` block drawing. See [Loading Scripts and Resources](../how-browsers-work/loading-scripts.mdx) and [How a Browser Draws a Page](../how-browsers-work/rendering-a-page.mdx).
+
+```html
+<!-- The hero image: in the HTML, high priority, never lazy -->
+<img src="/hero.webp" width="1200" height="600" fetchpriority="high" alt="Summer sale: 30% off shoes">
+
+<!-- Images further down the page can wait -->
+<img src="/shoe-2.webp" width="400" height="400" loading="lazy" alt="Red running shoe">
+```
+
+Server-side rendering helps too: the content arrives in the first HTML instead of after the JavaScript runs. See [SSR, SSG and Hydration](../../react/modern-react/ssr-and-hydration.mdx).
+
+### Fixing a slow INP
+
+The browser has one **main thread**. It runs your JavaScript, and it also works out each new frame, the next picture of the screen (style, layout, paint). While your code runs, the page can't update in response to the click. A task that takes more than **50 ms** is called a **long task**. If a click starts a 300 ms task, the page can't respond for 300 ms. See [The Event Loop](../../javascript/async/event-loop.mdx).
+
+The fix is to **break up long work** and let the browser draw in between:
+
+```js
+// rows: 5,000 items. processRow(): some slow work on one item.
+const button = document.querySelector("#export");
+const message = document.querySelector("#message");
+
+// Gives the browser a turn: it can paint and handle clicks, then we continue.
+function yieldToBrowser() {
+  return new Promise((resolve) => setTimeout(resolve, 0));
+}
+
+button.addEventListener("click", async () => {
+  message.textContent = "Working...";          // 1. show feedback first
+  for (let i = 0; i < rows.length; i++) {
+    if (i % 500 === 0) await yieldToBrowser(); // 2. pause every 500 rows
+    processRow(rows[i]);
+  }
+  message.textContent = "Done";
+});
+```
+
+The first pause happens before any work, so "Working..." appears at once and the click feels instant.
+
+Other common fixes:
+
+- **Do less on each event.** Debounce a search box instead of filtering on every key press. See [Debounce and Throttle](../../javascript/write-your-own/debounce-and-throttle.mdx).
+- **Render less.** Show only the visible rows of a long list (virtualization), and avoid needless re-renders. See [Making React Apps Fast](../../react/performance/making-react-fast.mdx).
+- **Move heavy work off the main thread.** Work like parsing a big file can run in a **Web Worker** (a background thread for your JavaScript), so clicks stay fast.
+- **Avoid expensive layout work** in a loop. See [Reflow, Repaint and Compositing](../how-browsers-work/reflow-and-repaint.mdx).
+
+### Fixing layout shift (CLS)
+
+You go to tap "Read more", an ad loads above it, the text jumps down, and you tap the ad instead. That's a layout shift. The usual causes and fixes:
+
+| Cause | Fix |
+| --- | --- |
+| Images with no size | Add `width` and `height`, so the browser saves the space before the image arrives |
+| Ads, embeds (a video or map from another site), banners that load late | **Reserve the space** with `min-height` or `aspect-ratio` |
+| A web font arriving and swapping in | `font-display: optional` (use the web font only if it is ready in time), a fallback font of similar size, `<link rel="preload">` for the main font |
+| Animating `top`, `left`, `width` | Animate `transform` instead: it doesn't move other elements |
+
+```html
+<!-- The browser knows the shape (4:3) before the image downloads -->
+<img src="/shoe.webp" width="400" height="300" alt="Blue sneaker">
+```
+
+```css
+img { max-width: 100%; height: auto; }          /* still responsive, shape kept */
+.ad-slot { min-height: 250px; }                  /* room for the ad, even before it loads */
+.video-embed { width: 100%; aspect-ratio: 16 / 9; }
+```
+
+For boxes that aren't images, like a video embed, `aspect-ratio: 16 / 9` saves the shape before the content arrives.
+
+## Common mistakes
+
+- **"Lighthouse says 100, so users are happy."** Lighthouse is one lab run on one simulated phone. Field data from real users (CrUX, PageSpeed Insights, web-vitals) is what counts.
+- **"Lazy-load every image."** Lazy-loading the hero image **delays** LCP. Lazy-load only images below the first screen (what you see before scrolling).
+- **"INP is about loading."** It's about every click, tap and key press during the whole visit. A page can load fast and still freeze when you click.
+- **"FID is a Core Web Vital."** Not anymore: **INP replaced it** in March 2024.
+- **"Averages are fine."** Core Web Vitals use the **75th percentile**, so slow phones and bad networks count.
+- **"CLS only happens during load."** A late banner or an ad can shift the page any time. Only shifts right after the user's own click, tap or key press are excused.
+
+## In the interview
+
+> "Core Web Vitals are three metrics for what users feel. LCP, Largest Contentful Paint, is when the biggest content element is drawn: good is 2.5 seconds or less. INP, Interaction to Next Paint, is how long the page takes to visibly respond to clicks, taps and key presses: good is 200 milliseconds or less, and it replaced FID in 2024. CLS, Cumulative Layout Shift, is how much the layout jumps: good is 0.1 or less. They're judged at the 75th percentile of real visits, mobile and desktop separately. I debug with Lighthouse and DevTools, but I trust field data from CrUX, PageSpeed Insights or the web-vitals library. The usual fixes: a small, high-priority hero image from a CDN, breaking up long JavaScript tasks, and reserving space for images, ads and fonts."
+
+**Likely follow-up:** "Your LCP is 5 seconds. How do you find out why?"
+
+**Answer:** "First I check which element is the LCP; Lighthouse and the DevTools Performance panel show it. Then I split the time into four parts: was the server slow to send the HTML, did the browser find the image late, did the download take long, or was the image ready but blocked by CSS or JavaScript? Each part has its own fix: a CDN or caching, the image in the HTML with `fetchpriority="high"`, a smaller image, or less CSS and JavaScript blocking the first draw."
+
+**Likely follow-up:** "Why can't Lighthouse measure INP?"
+
+**Answer:** "A normal Lighthouse run only loads the page, and nobody clicks, so it can't measure INP. It shows Total Blocking Time instead: how long the main thread was stuck on long tasks during load. A low TBT is a good sign, but only field data tells you your real users' INP."
+
+<Callout title="Remember this" type="success">
+  - **LCP** = main content drawn, good **≤ 2.5 s**. **INP** = response to clicks and keys, good **≤ 200 ms**. **CLS** = layout jumps, good **≤ 0.1**.
+  - Judged at the **75th percentile** of real visits, **mobile and desktop separately**.
+  - **INP replaced FID** in **March 2024**. It covers every interaction, not just the first.
+  - **Lab** (Lighthouse, DevTools) to debug. **Field** (CrUX, PageSpeed Insights, web-vitals) is the truth. Lab tools can't tell you your **real users'** INP.
+  - **LCP fixes:** CDN, image in the HTML, **`fetchpriority="high"`**, **never lazy-load** it, smaller image.
+  - **INP fixes:** break up **long tasks** (over 50 ms), **yield** to the browser, show feedback first.
+  - **CLS fixes:** **`width`/`height`** or **`aspect-ratio`**, reserve space for ads, careful fonts, animate `transform`.
+</Callout>

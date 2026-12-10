@@ -1,0 +1,160 @@
+---
+title: "Reflow, Repaint and Compositing"
+description: "Which changes are expensive, layout thrashing, and animating smoothly."
+icon: Zap
+---
+
+## The idea
+
+After the first paint, the page keeps changing: a menu opens, a to-do item gets ticked, a message slides in. Each change makes the browser redo part of the work from [How a Browser Draws a Page](./rendering-a-page.mdx). Some changes redo a lot. Some redo almost nothing.
+
+Think of the magazine page again. If one article gets longer, everything below it moves, so the designer must **lay out the page again**. If a headline only changes color, the layout stays, and they just **re-ink** that headline. If a see-through sticker slides across the page, nothing underneath changes: they just **move the sticker**.
+
+Those are the three costs: **reflow** (layout again), **repaint** (paint again) and **composite** (just move the layers).
+
+Interviews ask about this because it explains why an animation stutters, why one loop can freeze a page, and why everyone says "animate `transform`, not `left`".
+
+## How it works
+
+### Three kinds of work
+
+Every visual change goes through some of these steps: **JavaScript → Style → Layout → Paint → Composite** (Style means working out each element's final styles). What you change decides how many steps the browser must redo:
+
+| What you change | Examples | The browser redoes | Cost |
+| --- | --- | --- | --- |
+| **Size or position** | `width`, `height`, `margin`, `padding`, `top`, `left`, `font-size`, adding or removing elements | Layout → Paint → Composite | Highest |
+| **Only the look** | `color`, `background-color`, `background-image`, `box-shadow` | Paint → Composite | Medium |
+| **`transform` or `opacity`** | `transform: translateX(100px)`, `transform: scale(1.1)`, `opacity: 0.5` | Composite only | Lowest |
+
+- **Reflow** is just another name for layout. One element's reflow can spread: a taller to-do item pushes every item below it down, so their positions change too.
+- **Repaint** means filling in pixels again, without moving anything.
+
+Why care? A screen usually redraws **60 times a second**, so the browser has about **16 ms** per frame. Your own code should finish in about **10 ms**, because the browser needs the rest. If a frame takes longer, the browser misses it, and the motion stutters. That stutter is called **jank**.
+
+### Layout thrashing
+
+Some properties **read** layout: `offsetHeight`, `offsetWidth`, `getBoundingClientRect()`, `scrollTop`, `getComputedStyle()`. To give you a correct answer, the browser must have fresh layout.
+
+Normally the browser waits and does layout once, just before the next frame. But if you **change** a style and then **read** a layout value, it must do layout **right now**. This is a **forced reflow**. Do that in a loop, and you get **layout thrashing**: write, layout, read, write, layout, read...
+
+Say you want to make every item in a to-do list 10 px taller:
+
+```js
+const items = document.querySelectorAll(".todo-item");
+
+// Before: read and write in the same loop
+for (const item of items) {
+  const height = item.offsetHeight;       // read: needs fresh layout
+  item.style.height = height + 10 + "px"; // write: layout is out of date again
+}
+// 100 items = about 100 layouts, all in one frame
+```
+
+The fix: **all the reads first, then all the writes**.
+
+```js
+const items = document.querySelectorAll(".todo-item");
+
+// After: 1. read everything
+const heights = Array.from(items, (item) => item.offsetHeight);
+
+// 2. then write everything
+items.forEach((item, i) => {
+  item.style.height = heights[i] + 10 + "px";
+});
+// 1 layout, done once, before the next frame
+```
+
+Reading is only expensive when something changed since the last layout. Reading ten values in a row costs one layout at most.
+
+### Animate `transform` and `opacity`
+
+Here's a "Saved!" message that slides in from the left. The first version animates `left`, so the browser does layout and paint on **every frame**:
+
+```css
+/* Janky: layout and paint every frame */
+.toast { position: fixed; left: -300px; transition: left 0.3s; }
+.toast.show { left: 20px; }
+```
+
+The second version animates `transform`. The toast sits on its own layer, and the compositor just slides that layer:
+
+```css
+/* Smooth: composite only */
+.toast { position: fixed; left: 20px; transform: translateX(-320px); transition: transform 0.3s; }
+.toast.show { transform: translateX(0); }
+```
+
+- To **move** something, use `translate`. To **grow or shrink** it, use `scale`. To **fade** it, use `opacity`.
+- The compositor works separately from your JavaScript. So a CSS animation of `transform` or `opacity` can stay smooth **even while JavaScript is busy**.
+- `transform` doesn't change layout. The element moves on screen, but its neighbors don't move out of its way. That's exactly why it's cheap.
+
+### `will-change`, used sparingly
+
+`will-change` tells the browser "this element is about to change", so it can put it on its own layer ahead of time:
+
+```css
+/* Only on the one drawer that slides, not on everything */
+.drawer { will-change: transform; }
+```
+
+Every layer **costs memory**, and phones don't have much. So use `will-change` only to fix an animation that already stutters, and only on a few elements. Never write `* { will-change: transform; }`: too many layers make the page **slower**, not faster.
+
+### `requestAnimationFrame`
+
+When JavaScript must change the page **every frame** (a drag, a game, a chart that follows the mouse), use `requestAnimationFrame(callback)`. The browser runs your callback **just before it draws the next frame** (see step 3 of the loop in [The Event Loop](../../javascript/async/event-loop.mdx#microtasks-vs-macrotasks)).
+
+```js
+const box = document.querySelector(".box");
+let start;
+
+function step(time) {
+  if (start === undefined) start = time;
+  const elapsed = time - start;              // ms since the animation began
+
+  const x = Math.min(elapsed / 2, 200);      // 200 px in 400 ms
+  box.style.transform = `translateX(${x}px)`;
+
+  if (x < 200) requestAnimationFrame(step);  // book the next frame
+}
+
+requestAnimationFrame(step);
+```
+
+- It runs **once per frame**, matching the screen: 60 times a second on most screens, 120 times on faster ones.
+- It's **one-shot**: to keep animating, call it again inside the callback.
+- Use the `time` it gives you, not a counter. Otherwise the animation runs faster on faster screens.
+- It **pauses in background tabs** in most browsers, which saves battery.
+
+Why not `setTimeout(step, 16)`? A timer isn't in step with the screen. It can run twice in one frame, or miss a frame. For a simple slide or fade, a CSS transition is easier still. Use `requestAnimationFrame` when JavaScript has to work out each frame.
+
+## Common mistakes
+
+- **"Reflow and repaint are the same thing."** Reflow recalculates positions and sizes, then repaints. A repaint alone (a new color) skips layout, so it's cheaper.
+- **"Animating `left`, `top` or `width` is fine."** It runs layout every frame. Animate `transform` and `opacity`.
+- **"Reading `offsetHeight` is free."** Right after a style change, it forces a layout on the spot. In a loop, that's layout thrashing.
+- **"`will-change` on everything makes the page faster."** Each layer uses memory. Too many make it slower.
+- **"`setTimeout(fn, 16)` is as good as `requestAnimationFrame`."** It isn't in step with the screen, so frames get missed or doubled.
+- **"`transform` pushes the elements around it."** It doesn't. Layout is unchanged, so the neighbors stay where they are.
+
+## In the interview
+
+> "When something changes, the browser redoes part of the pipeline. Changing size or position, like `width` or `top`, causes a reflow: layout, then paint, then composite. Changing only the look, like `color`, is a repaint: it skips layout. Changing `transform` or `opacity` only needs compositing, so it's the cheapest, and that's what I animate. Layout thrashing is when code writes a style and then reads something like `offsetHeight` in a loop, forcing a layout every time. The fix is to batch all the reads, then all the writes. For JavaScript animations, I use `requestAnimationFrame`, so my updates run once per frame, just before the browser draws."
+
+**Likely follow-up:** "How would you find layout thrashing in a real app?"
+
+**Answer:** "I'd record the page in the Performance panel of Chrome DevTools. Thrashing shows up as many small Layout blocks inside one JavaScript task. DevTools also has a "Forced reflow" insight that points to the function that caused them."
+
+**Likely follow-up:** "Why not put `will-change: transform` on every element?"
+
+**Answer:** "Because each layer takes memory, and the browser has to manage all of them. On a phone that can make the page slower. I'd add it only to the few elements that animate, and only if the animation actually stutters."
+
+<Callout title="Remember this" type="success">
+  - **Reflow** = layout again (size, position). **Repaint** = pixels again (color, shadow). **Composite** = just move layers.
+  - Cost: **reflow > repaint > composite**.
+  - **Animate `transform` and `opacity`**: compositor only, smooth even when JavaScript is busy.
+  - **Layout thrashing** = write a style, read `offsetHeight`, in a loop. Fix: **all reads, then all writes**.
+  - `will-change`: **sparingly**, on a few elements, because every layer costs memory.
+  - `requestAnimationFrame` runs **once per frame, just before the browser draws**. Call it again for the next frame.
+  - About **16 ms per frame** at 60 frames a second. Miss it and you get **jank**.
+</Callout>

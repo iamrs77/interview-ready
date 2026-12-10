@@ -1,0 +1,164 @@
+---
+title: "Positioning and Stacking Context"
+description: "static, relative, absolute, fixed and sticky, and why z-index sometimes does nothing."
+icon: Layers
+---
+
+## The idea
+
+Most elements sit in **normal flow**: one after another, like lines of text on a page. The `position` property lets you take an element and place it somewhere else: nudge it a little, pin it to a corner of a card, or keep it on screen while the page scrolls.
+
+Think of a page in a notebook. The written text is normal flow. A sticky note stuck on one paragraph is `absolute`. A note taped to your desk lamp, which stays in view whichever page you turn to, is `fixed`. And a heading that scrolls up with the page and then stays at the top is `sticky`.
+
+The second half of the topic is **which element is drawn on top** when two overlap. That's `z-index`, and it has one famous trap: a modal with `z-index: 9999` that still shows up **behind** the header.
+
+Interviews ask about this because every real app has badges, dropdowns, sticky headers and modals, and the bugs they cause are some of the most common CSS bugs there are.
+
+## How it works
+
+### The five position values
+
+Every positioned element measures `top`, `right`, `bottom` and `left` from some box. CSS calls that box the **containing block**. In plain words: "the box I'm placed inside of".
+
+| Value | Keeps its space in the page? | `top` / `left` measured from |
+| --- | --- | --- |
+| `static` (the default) | Yes | Nothing: `top`, `left` and `z-index` do nothing. |
+| `relative` | Yes. Other elements act as if it never moved. | Its own normal spot. `top: 10px` moves it 10px down. |
+| `absolute` | No. It's lifted out, and the rest closes the gap. | The nearest ancestor (parent, grandparent, and so on) that is **positioned**: anything but `static`. If there's none, the page. |
+| `fixed` | No | The **viewport** (the visible window). It stays put when you scroll. |
+| `sticky` | Yes | Acts like `relative` until you scroll past a point, then sticks like `fixed`, but only inside its parent. |
+
+### Absolute: the "nearest positioned ancestor" rule
+
+A shop's product card with a "Sale" badge in its top-right corner:
+
+```html
+<div class="card">
+  <img src="shoe.jpg" alt="Red running shoe" />
+  <span class="badge">Sale</span>
+</div>
+```
+
+```css
+.card {
+  position: relative; /* makes the card the badge's containing block */
+}
+
+.badge {
+  position: absolute;
+  top: 8px;
+  right: 8px; /* 8px from the card's top-right corner */
+}
+```
+
+`position: relative` with no offsets doesn't move the card at all. It's there only to say "measure my absolute children from me". Forget it, and the badge looks further up for a positioned ancestor, finds none, and flies to the top-right corner of the **page**.
+
+**The `fixed` gotcha.** `fixed` normally measures from the viewport. But if any ancestor has a `transform`, `filter` or `perspective` (other than `none`), that ancestor becomes the containing block instead. So a "fixed" pop-up inside an animated, transformed panel suddenly scrolls with the panel.
+
+### Sticky and its gotchas
+
+A sticky header for a news feed:
+
+```css
+.feed-header {
+  position: sticky;
+  top: 0; /* stick when my top edge reaches the top of the scroll area */
+}
+```
+
+It scrolls normally until its top edge reaches `top: 0`, then it stays there. When sticky "doesn't work", it's almost always one of these:
+
+1. **No `top` (or `bottom`, `left`, `right`).** Without one of them, sticky behaves exactly like `relative`.
+2. **A parent with `overflow: hidden`, `auto` or `scroll`.** Sticky sticks to the nearest ancestor that has a scroll setting like this, even if that ancestor never actually scrolls. The page scrolls, the parent doesn't, so nothing sticks. Remove the `overflow`, or use `overflow: clip`, which hides overflow without creating a scroll area.
+3. **The parent is too short.** A sticky element can't leave its parent. When the parent scrolls off screen, the sticky element goes with it. If the parent is only as tall as the sticky element, there's no room to stick at all.
+
+### z-index and stacking contexts
+
+`z-index` decides which element is drawn on top when they overlap: higher numbers come forward. Two rules make it tricky:
+
+- It only works on **positioned** elements (not `static`), and on flex and grid items.
+- It's only compared **inside the same stacking context**.
+
+A **stacking context** is a group of elements the browser stacks together, as one group. (Not the same as the compositor layers in [How a Browser Draws a Page](../how-browsers-work/rendering-a-page.mdx).) Think of folders on a desk. You can shuffle the papers inside a folder, but no paper can rise above another folder that lies on top of its own. A child's `z-index` only orders it inside its folder. The whole folder is placed by the parent's `z-index`.
+
+What creates a stacking context (the ones interviews ask about):
+
+| Property | Creates one when |
+| --- | --- |
+| The root `<html>` element | Always: it's the outermost context. |
+| `position: relative` or `absolute` | With a `z-index` other than `auto` |
+| `position: fixed` or `sticky` | Always |
+| A flex or grid item | With a `z-index` other than `auto` |
+| `opacity` | Below `1`, even `0.99` |
+| `transform`, `filter` | Any value other than `none` |
+| `isolation: isolate` | Always. That's its only job. |
+
+### The classic bug: "my modal's z-index: 9999 doesn't work"
+
+A shop page with a sticky header. The modal is inside the main content area:
+
+```html
+<header class="header">My Shop</header>
+<main class="content">
+  <div class="modal">Your cart (2 items)</div>
+</main>
+```
+
+```css
+.header  { position: sticky; top: 0; z-index: 10; }
+.content { position: relative; z-index: 1; }
+.modal   { position: fixed; inset: 0; z-index: 9999; } /* inset: 0 = fill the screen */
+
+/* Result: the modal covers the page, but the header is drawn on top of it. */
+```
+
+Here's what the browser sees:
+
+```mermaid
+flowchart TD
+  R["html<br/>(root stacking context)"]:::client --> H["header<br/>z-index: 10"]:::service
+  R --> C["main.content<br/>z-index: 1<br/>(its own stacking context)"]:::service
+  C --> M["modal<br/>z-index: 9999"]:::cache
+```
+
+At the top level, the browser compares only the header (10) and the content (1). The header wins. The modal's 9999 only counts **inside** the content group, where it has no rivals. It's like section numbers in a book: section 1.9999 still comes before section 10.
+
+**The fixes:**
+
+1. **Move the modal out.** Make it a direct child of `<body>`, so it's in the root context with the header. In React, a [portal](../../react/patterns/portals.mdx) does this while the component stays where you wrote it.
+2. **Remove the extra stacking context**, if the parent doesn't need it: drop `z-index: 1` from `.content` (or the `transform` or `opacity` that created it).
+3. **Use `<dialog>` with `showModal()`.** The browser puts a modal dialog in the **top layer**, a special layer above the whole page, so no `z-index` is needed.
+
+To debug, start at the element that's hidden and walk **up** its parents, looking for anything in the table above.
+
+## Common mistakes
+
+- **"`absolute` is measured from the parent."** It's measured from the nearest **positioned** ancestor. Forget `position: relative` on the card and the badge jumps to the page corner.
+- **"`relative` takes the element out of the flow."** It doesn't. Its original space stays empty. `absolute` and `fixed` are the ones that are lifted out.
+- **"`z-index` works on any element."** Not on `static` ones. Add a `position`, or make it a flex or grid item.
+- **"A higher `z-index` always wins."** Only against elements in the **same** stacking context.
+- **"`opacity: 0.99` or `transform` is harmless."** Both create a stacking context, which can trap a child's `z-index`.
+- **"Sticky is buggy."** It needs a `top` value, and a parent with `overflow: hidden` or `auto` quietly breaks it.
+- **"`fixed` is always relative to the screen."** Not inside a parent with a `transform` or `filter`.
+
+## In the interview
+
+> "`static` is normal flow. `relative` nudges an element from its normal spot but keeps its space. `absolute` lifts it out of the flow and places it against the nearest positioned ancestor, which is why you put `position: relative` on the card. `fixed` places it against the viewport, and `sticky` scrolls normally until it hits a threshold like `top: 0`, then sticks inside its parent. `z-index` only orders elements within the same stacking context. Things like `opacity` below 1, `transform`, or a position with a `z-index` create a new context, and children can never escape it. So a modal with `z-index: 9999` inside a parent with `z-index: 1` still sits below a header with `z-index: 10`."
+
+**Likely follow-up:** "How do you fix that modal?"
+
+**Answer:** "Render it at the end of `<body>`, for example with a React portal, so it's compared with the header directly. Or remove the parent's stacking context if it isn't needed. Or use a native `<dialog>` with `showModal()`, which puts it in the top layer above everything."
+
+**Likely follow-up:** "My sticky header doesn't stick. What do you check?"
+
+**Answer:** "First, that it has a `top` value. Then, that no ancestor has `overflow: hidden`, `auto` or `scroll`, because sticky attaches to that ancestor instead of the page. Last, that its parent is taller than the header, because a sticky element can't leave its parent."
+
+<Callout title="Remember this" type="success">
+  - **relative** keeps its space. **absolute** and **fixed** are lifted out of the flow.
+  - **absolute** is measured from the **nearest positioned ancestor**: add `position: relative` to the parent.
+  - **fixed** = viewport, unless an ancestor has a **transform** or **filter**.
+  - **sticky** needs a `top` value, and an ancestor with **overflow** hidden or auto breaks it.
+  - `z-index` only competes **inside the same stacking context**.
+  - Contexts come from **z-index + position**, **fixed/sticky**, **opacity < 1**, **transform**, **isolation**.
+  - Modal behind the header: move it to `<body>` (a **portal**) or use `<dialog>` with **showModal()**.
+</Callout>

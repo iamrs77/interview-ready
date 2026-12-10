@@ -1,0 +1,166 @@
+---
+title: "Loading Scripts and Resources"
+description: "async, defer and module scripts, render-blocking CSS, preload and prefetch."
+icon: ScrollText
+---
+
+## The idea
+
+An HTML page is a list of things to fetch: CSS, JavaScript, fonts, images. **How** you load them decides how soon the user sees the page.
+
+Think of a cook reading a recipe from top to bottom. A step says "buy eggs, then cook them". A plain `<script>` is the cook **stopping, going to the shop, and cooking the eggs** before reading another line. With `async`, the cook sends a helper to the shop and keeps reading, but drops everything to cook the eggs the moment the helper is back. With `defer`, the helper goes to the shop, the cook finishes reading the whole recipe, and then cooks the eggs, in the order the recipe lists them.
+
+"What's the difference between `async` and `defer`?" is one of the most asked frontend questions. This lesson answers it, plus the two follow-ups that come with it: why CSS blocks rendering, and what `preload`, `prefetch` and `preconnect` do.
+
+## How it works
+
+### A plain script blocks the page
+
+The browser reads (parses) the HTML from top to bottom, building the DOM as it goes (see [How a Browser Draws a Page](./rendering-a-page.mdx)). When it meets a plain `<script>`, it **stops**:
+
+```html
+<head>
+  <link rel="stylesheet" href="style.css">
+  <script src="app.js"></script>   <!-- the parser stops here -->
+</head>
+<body>
+  <h1>Today's news</h1>             <!-- not read until app.js has downloaded and run -->
+</body>
+```
+
+1. The parser stops.
+2. The browser downloads `app.js`, and runs it.
+3. Only then does it read the rest of the HTML.
+
+Why? The script might change the page, so the browser runs it before reading further. Two problems follow:
+
+- **The screen stays blank** while the script downloads, because the body hasn't been read yet.
+- **The script can't see the page below it.** In `app.js`, `document.querySelector("h1")` returns `null`, because the `<h1>` doesn't exist yet.
+
+Inline scripts (code written right inside `<script>...</script>`) also run right away. They need no download, but the parser still waits while they run.
+
+One thing helps a little: while the parser is stopped, a lighter helper called the **preload scanner** looks ahead in the HTML and starts downloading the images, CSS and scripts it finds. Nothing below gets shown, though.
+
+### `async` vs `defer` vs `type="module"`
+
+```html
+<script src="analytics.js" async></script>
+<script src="app.js" defer></script>
+<script src="main.js" type="module"></script>
+```
+
+| | Downloads | Runs | Order | Blocks the parser? | Use it for |
+| --- | --- | --- | --- | --- | --- |
+| Plain `<script>` | While the parser waits | Right away | Page order | **Yes** | Rarely: a tiny script that must run before anything else |
+| `async` | Alongside parsing | **As soon as it's downloaded** | **Whichever finishes first** | Only while it runs | Independent scripts: analytics, ads, chat widgets |
+| `defer` | Alongside parsing | **After the HTML is fully parsed** | **Page order** | No | Your app code: the usual choice |
+| `type="module"` | Alongside parsing, with its imports | After the HTML is parsed, **like `defer`** | Page order | No | Modern code that uses `import` |
+
+Here's the same `app.js` loaded three ways. Read each one left to right:
+
+```mermaid
+gantt
+  title One script, loaded three ways (example times)
+  dateFormat x
+  axisFormat %L ms
+  section Plain script
+  Parse HTML              :0, 20ms
+  Download and run app.js :crit, 20, 50ms
+  Parse the rest          :70, 60ms
+  section async
+  Parse HTML              :0, 55ms
+  Download app.js         :active, 20, 35ms
+  Run app.js              :crit, 55, 15ms
+  Parse the rest          :70, 25ms
+  section defer
+  Parse all the HTML      :0, 80ms
+  Download app.js         :active, 20, 35ms
+  Run app.js              :crit, 80, 15ms
+```
+
+- **Plain:** parsing stops for the whole download and run. The page is done last.
+- **`async`:** the download happens alongside parsing, but parsing **pauses** while the script runs.
+- **`defer`:** parsing never stops. The script runs at the very end, when the whole DOM is ready.
+
+A few rules worth knowing:
+
+- **Module scripts are deferred by default.** Adding `defer` to them changes nothing. Adding `async` makes them run as soon as they're ready, like `async`.
+- **`defer` and `async` only work on scripts with a `src`.** On a plain inline script, they do nothing.
+- **Use `defer` when scripts depend on each other** (say, a library and then your code). `async` might run your code first.
+
+### Where `DOMContentLoaded` and `load` fit
+
+Two page events come up with `async` and `defer`:
+
+| Event | Fires when |
+| --- | --- |
+| `DOMContentLoaded` | The HTML is fully parsed **and** all `defer` and module scripts have run. It doesn't wait for images or `async` scripts. |
+| `load` | **Everything** has loaded, including images. |
+
+So a `defer` script can use the whole DOM, with no need to wait for `DOMContentLoaded`. An `async` script might run before or after it.
+
+### CSS blocks rendering
+
+A stylesheet in the `<head>` is **render-blocking**: the browser won't paint anything until it has downloaded and read it. Otherwise the user would see a plain, unstyled page that suddenly jumps into shape.
+
+- **CSS does not stop the parser.** The browser keeps reading the HTML while the CSS downloads.
+- **But a plain script waits for the CSS above it.** The script might ask for a style, like an element's color, so it can't run until that CSS is ready.
+- **A stylesheet that doesn't apply right now doesn't block.** The browser still downloads it, at low priority:
+
+```html
+<link rel="stylesheet" href="main.css">                  <!-- blocks the first paint -->
+<link rel="stylesheet" href="print.css" media="print">   <!-- doesn't block: only for printing -->
+```
+
+To paint sooner: keep the CSS small, and put the few rules the top of the page needs (the "critical CSS") straight into a `<style>` tag in the `<head>`.
+
+### `preload`, `prefetch` and `preconnect`
+
+These are **hints**: `<link>` tags that tell the browser about something it will need, before it finds it on its own.
+
+| Hint | What it says | Use it when |
+| --- | --- | --- |
+| `preload` | "This page needs this file. Start fetching it **now**, before the browser would find it on its own." | The browser would find a key file late, like a font named inside the CSS, or the main image set as a CSS background. For the main image, also add `fetchpriority="high"`. |
+| `prefetch` | "The **next** page will probably need this. Fetch it when you're free, at low priority." | You know the user's next step, like loading the checkout code while they look at the cart. |
+| `preconnect` | "I'll fetch from this **other server** soon. Set up the connection now." | One or two important other servers, like a font server or an image [CDN](../../system-design/caching/cdn.mdx). It does the DNS, TCP and TLS work early (see [What Happens When You Type a URL](../../system-design/foundations/what-happens-when-you-type-a-url.mdx)). |
+
+```html
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link rel="preload" href="/fonts/inter.woff2" as="font" type="font/woff2" crossorigin>
+<link rel="prefetch" href="/checkout.js">
+```
+
+- `preload` needs `as` (what kind of file it is). Without it, the file can be downloaded **twice**.
+- Fonts need `crossorigin`, even on your own site. Without it, the preloaded font isn't used and gets downloaded again.
+- **Don't preload everything.** Every preload is an extra early download, and they all compete with the files the page needs first.
+
+## Common mistakes
+
+- **"`async` and `defer` are the same."** Both download alongside parsing. `async` runs as soon as it's ready, in any order. `defer` runs after parsing, in page order.
+- **"`defer` waits for images and the `load` event."** It doesn't. It runs after the HTML is parsed, before `DOMContentLoaded`.
+- **"CSS blocks HTML parsing."** It blocks **rendering**, and the plain scripts after it. The parser keeps going.
+- **"A script in the `<head>` can find any element."** A plain one can't: the body hasn't been parsed yet, so `querySelector` returns `null`. Use `defer`.
+- **"Use `async` for scripts that depend on each other."** Their order isn't guaranteed. Use `defer`.
+- **"Module scripts need `defer`."** They're deferred already.
+- **"Preload as much as possible."** Too many preloads slow down the files the page needs most.
+
+## In the interview
+
+> "A plain script tag stops the HTML parser: the browser downloads and runs it before reading any more HTML, so the page stays blank. `async` and `defer` both download the script alongside parsing. `async` runs it as soon as it arrives, in any order, so it's for independent scripts like analytics. `defer` waits until the HTML is parsed and keeps the page order, and it runs before `DOMContentLoaded`, so it's my default for app code. Module scripts behave like `defer` by default. CSS doesn't block parsing, but it blocks rendering, so I keep it small and put critical CSS inline."
+
+**Likely follow-up:** "What's the difference between `preload` and `prefetch`?"
+
+**Answer:** "`preload` is for the **current** page: fetch this now, early, because I'll need it soon, like a font hidden inside the CSS. `prefetch` is for the **next** page: fetch it at low priority when the browser is idle, in case the user goes there."
+
+**Likely follow-up:** "A page shows a blank screen for two seconds. What do you look at?"
+
+**Answer:** "First, how long the HTML itself takes to arrive. Then the render-blocking files in the head: big CSS files and plain scripts. I'd add `defer` to the scripts, shrink the CSS or inline the critical part, and `preconnect` to the servers the page needs early. In Chrome DevTools, the Performance panel's "Render-blocking requests" insight lists the files the first paint waited for."
+
+<Callout title="Remember this" type="success">
+  - A **plain `<script>` stops the parser** until it's downloaded and run.
+  - **`async`**: download alongside parsing, run **as soon as ready**, **any order**. For independent scripts.
+  - **`defer`**: download alongside parsing, run **after parsing**, **in order**, before `DOMContentLoaded`. The default for app code.
+  - **`type="module"`** is deferred by default.
+  - **CSS blocks rendering**, not parsing. `media="print"` CSS doesn't block.
+  - **preload** = this page, now. **prefetch** = next page, later. **preconnect** = open the connection early.
+</Callout>

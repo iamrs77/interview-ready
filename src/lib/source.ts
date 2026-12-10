@@ -10,7 +10,8 @@ import { defineDocs } from 'fumadocs-mdx/macro';
 import { applyMdxPreset } from 'fumadocs-mdx/config';
 import { learnRoute } from './shared';
 
-// Every track (system-design, low-level-design, react, dsa, javascript, git, ai-engineering, ai-interviews) is a folder inside /content.
+// Every track (system-design, low-level-design, react, dsa, javascript, git, ai-engineering, ai-interviews,
+// web-fundamentals, frontend-system-design) is a folder inside /content.
 const content = defineDocs({
   dir: 'content',
   docs: {
@@ -77,6 +78,8 @@ export const TRACKS = [
   'git',
   'ai-engineering',
   'ai-interviews',
+  'web-fundamentals',
+  'frontend-system-design',
 ] as const;
 export type Track = (typeof TRACKS)[number];
 

@@ -1,0 +1,187 @@
+---
+title: "State and Data on the Client"
+description: "Where state lives, caching server data, normalizing it, and optimistic updates."
+icon: Database
+---
+
+## The idea
+
+**State** is what the page remembers right now: which tab is open, what you typed in a box, the list of posts on screen. When state changes, the screen changes.
+
+Think of a desk in an office. A **sticky note** says which drawer you have open: it's yours, and it's fine to throw away. A **form** you're filling in is half done. The **address on the envelope** tells anyone where this letter goes. And a **photocopy** of a file from the archive is handy, but the real file is in the archive, and someone may have changed it since you made the copy.
+
+Those are the four kinds of state on the client, and the photocopy is the one people get wrong. Interviews ask about this in Step 3 of every question, the data model: what the page keeps, in which shape, and where.
+
+## How it works
+
+### Four kinds of state
+
+| Kind | Example in a shop | Where it lives | After a refresh |
+| --- | --- | --- | --- |
+| **UI state** | Is the cart drawer open? Which photo is shown? | The component that uses it | Gone, and that's fine |
+| **Form state** | What's typed in the address form, and its errors | The form | Gone, unless you save a draft |
+| **URL state** | Search text, filters, sort, page: `?q=shoes&sort=price` | The URL | Kept. The link can be shared and Back works |
+| **Server data** | Products, the user's profile, their orders | A client cache | Fetched again |
+
+The rule: keep each piece of state **as close as possible** to where it's used, and move it out only for a reason. A dropdown's "open" flag doesn't belong in a global store (one shared box of data for the whole app, like Redux). The full decision guide is on [Choosing Where State Lives](../../react/data-and-state/where-state-lives.mdx).
+
+And don't store what you can **work out** from other state, like a cart total or a filtered list. Compute it when you draw the screen. A stored copy goes out of date.
+
+### Server data is a cache, not your state
+
+The product list isn't really yours. The real one lives on the server. Your page holds a **copy**, and the copy can go out of date at any moment: another user buys the last one, or you change it in another tab.
+
+So treat it like a **cache**: keep the copy under a key (usually the request), use it while it's fresh, fetch it again when it's old, and throw it out after you change the data. Here is the core idea in a few lines:
+
+```js
+const cache = new Map(); // url -> { data, savedAt }
+
+async function getCached(url, maxAgeMs) {
+  const saved = cache.get(url);
+  if (saved && Date.now() - saved.savedAt < maxAgeMs) {
+    return saved.data; // fresh enough: no request at all
+  }
+  const response = await fetch(url);
+  const data = await response.json();
+  cache.set(url, { data, savedAt: Date.now() });
+  return data;
+}
+
+// Asked again within 30 seconds, after the first answer arrived: no request.
+getCached("/api/products", 30 * 1000);
+```
+
+Real apps use a library that does this and much more: it shows the old copy at once while it fetches a fresh one in the background, shares one request between components that ask at the same time, and retries failures. The best known is **TanStack Query**: see [Server State with TanStack Query](../../react/data-and-state/tanstack-query.mdx).
+
+In the interview, say it plainly: "Server data goes in a query cache, keyed by the request. I don't copy it into a global store by hand."
+
+### Normalizing data: store each item once, by ID
+
+In a feed, the same person writes many posts. If every post carries its own copy of the author, you have many copies of one person:
+
+```js
+// Before: nested copies
+const feed = [
+  { id: "p1", text: "Hello!", author: { id: "u1", name: "Maria" } },
+  { id: "p2", text: "Nice day", author: { id: "u1", name: "Maria" } },
+];
+// Maria changes her name: you must find and fix every copy.
+```
+
+**Normalizing** means storing each item **once**, in a lookup table by its ID, like a database table. Other items point to it by ID:
+
+```js
+// After: each item once, by ID
+const state = {
+  posts: {
+    p1: { id: "p1", text: "Hello!", authorId: "u1" },
+    p2: { id: "p2", text: "Nice day", authorId: "u1" },
+  },
+  users: {
+    u1: { id: "u1", name: "Maria" },
+  },
+  feedIds: ["p1", "p2"], // the order lives in a list of IDs
+};
+
+state.users.u1.name = "Maria G."; // one change, and both posts show it
+const author = state.users[state.posts.p2.authorId]; // { id: "u1", name: "Maria G." }
+```
+
+- **One copy, so no drift.** A like on the post page also shows in the feed, because both read the same `posts.p1`.
+- **Fast lookups.** `posts["p1"]` finds a post at once. `feed.find(...)` checks every item.
+- **When to bother:** when the same item shows up in many places, or lists change often, like a feed or a chat. For a small list shown once, nested data is fine.
+
+A query cache doesn't do this for you. TanStack Query keeps one copy per request. It does **not** normalize. If one item shows in many places, update each cached list when it changes, or keep a small store by ID, as the [news feed](../questions/news-feed.mdx) and [chat](../questions/chat-app.mdx) questions do.
+
+### Optimistic updates, with a rollback
+
+When you tap Like, waiting for the server to answer feels slow. An **optimistic update** changes the screen **first**, as if the server had already said yes, then sends the request. If it fails, you **roll back**: put the old value back, and tell the user.
+
+It's like telling a friend "done, I've booked the table!" while the booking app is still loading, and calling back to say sorry if it didn't work. It's fine because it almost always works.
+
+```js
+async function toggleLike(post) {
+  const before = { likedByMe: post.likedByMe, likeCount: post.likeCount };
+
+  // 1. Change the screen right away.
+  post.likedByMe = !post.likedByMe;
+  post.likeCount += post.likedByMe ? 1 : -1;
+  render(post);
+
+  try {
+    // 2. Send the state the user wants: PUT to like, DELETE to unlike.
+    const response = await fetch(`/api/posts/${post.id}/like`, {
+      method: post.likedByMe ? "PUT" : "DELETE",
+    });
+    if (!response.ok) throw new Error("Status " + response.status);
+    post.likeCount = (await response.json()).likeCount; // the real count
+  } catch (error) {
+    Object.assign(post, before); // 3. Failed: roll back
+    render(post);
+    showToast("Couldn't save your like. Please try again.");
+  }
+}
+```
+
+(`render` and `showToast` stand for your own code that draws the post and shows a short message.)
+
+- **Good for:** actions that almost always work and are easy to undo: likes, adding to the cart, sending a chat message, reordering a list.
+- **Not for:** paying, booking the last seat, deleting an account. There, wait for the server and show a spinner.
+- **Use the server's answer** when it arrives: other people liked the post too, so its count is the true one.
+
+Libraries like TanStack Query give you a place to do this: save the old value before the change, and put it back if the request fails.
+
+### When the user taps twice fast
+
+A classic follow-up: the user taps Like, then taps again before the server answers. With the code above, each tap sends its own request. Two requests are on their way, they can come back in any order, and a rollback from the first can undo the second tap. The screen ends up showing something the user didn't choose.
+
+The fix: the screen follows every tap, but only **one** request goes out, once the taps stop.
+
+1. **Change the screen on every tap**, at once.
+2. **Wait until the taps stop** for a moment, say half a second. Each new tap restarts the wait. This is a **debounce**: see [Debounce and Throttle](../../javascript/write-your-own/debounce-and-throttle.mdx).
+3. **Send only the final state**: `PUT` for liked, `DELETE` for not liked. Never "toggle", so sending the same request twice does no harm.
+4. **If that request fails, roll back to what the server last confirmed**, not to the value before the last tap.
+
+```js
+let timer = null;
+
+function onLikeTap(post) {
+  post.likedByMe = !post.likedByMe; // the screen follows every tap
+  post.likeCount += post.likedByMe ? 1 : -1;
+  render(post);
+
+  clearTimeout(timer); // a new tap restarts the wait
+  timer = setTimeout(() => saveLike(post), 500); // no tap for 0.5 s: send once
+}
+```
+
+(`saveLike` sends `PUT` or `DELETE` like `toggleLike` above. When it works, it keeps the server's answer as the last confirmed state. When it fails, it puts that state back on screen.)
+
+## Common mistakes
+
+- **Copying server data into a global store by hand**, and then writing loading, refetching and caching yourself. A query cache does that for you.
+- **Keeping filters and search text only in a component.** A refresh loses them, and the link can't be shared. Put them in the URL.
+- **Nested copies of the same item.** They drift apart: the feed says 10 likes, the post page says 11. Store it once, by ID.
+- **Storing values you can compute.** A stored total goes stale. Work it out when you draw the screen.
+- **An optimistic update with no rollback.** When the request fails, the screen lies. Always save the old value first.
+- **Optimistic updates for payments.** Never show "Paid!" before the server says so.
+
+## In the interview
+
+**Likely question:** "How would you manage the data in a news feed?"
+
+> "I split it by kind. Posts and users come from the server, so they're a copy that goes out of date, not state I own. I don't copy them into a global store by hand. A post shows in the feed and on its own page, and a query cache like TanStack Query keeps one copy per request, so I keep a small store by ID: posts and users each stored once, and the feed is just a list of post IDs. Then a like on a post updates it everywhere it's shown. The selected tab and filters go in the URL, so a refresh keeps them. Small things like an open menu stay in their component. For likes I use optimistic updates: change the screen at once, send the request, and roll back with a message if it fails."
+
+**Likely follow-up:** "What if the user taps Like twice, fast?"
+
+**Answer:** "The screen follows every tap. I wait until the taps stop for a moment, then send only the final state, `PUT` for liked or `DELETE` for not liked, so a repeat does no harm. If that request fails, I roll back to what the server last confirmed."
+
+<Callout title="Remember this" type="success">
+  - Four kinds of state: **UI** (in the component), **form** (in the form), **URL** (filters, search, page), **server data** (a cache).
+  - Keep state **as close as possible** to where it's used. **Don't store what you can compute.**
+  - Server data is a **copy that goes out of date**: keep it in a **query cache** (TanStack Query), not copied **by hand** into a global store.
+  - **Normalize**: store each item **once, by ID**, and keep lists as **lists of IDs**. TanStack Query **doesn't normalize**.
+  - **Optimistic update:** change the screen first, send the request, **roll back** and tell the user if it fails.
+  - **Fast double taps:** the screen follows every tap. When the taps stop, send only the **final state** (`PUT` / `DELETE`).
+  - Optimistic for **likes, cart, chat**. **Never for payments.**
+</Callout>

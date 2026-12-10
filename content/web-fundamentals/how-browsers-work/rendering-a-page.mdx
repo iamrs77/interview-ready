@@ -1,0 +1,157 @@
+---
+title: "How a Browser Draws a Page"
+description: "From HTML and CSS to pixels: the DOM, the CSSOM, layout, paint and composite."
+icon: Paintbrush
+---
+
+## The idea
+
+The [What Happens When You Type a URL](../../system-design/foundations/what-happens-when-you-type-a-url.mdx) lesson follows your request across the network, until the HTML arrives. This lesson is the other half: what the browser **does with that HTML** to put pixels on the screen.
+
+Think of a designer making a magazine page. First they read the **articles** (what goes on the page). Then they read the **style guide** (fonts, colors, sizes). Then they **lay out** the page: where each article goes and how much space it takes. Then they **print** the ink. Finally, they **stack** any see-through stickers on top.
+
+The browser does the same five jobs: read the HTML, read the CSS, lay out the boxes, paint the pixels, and stack the layers.
+
+Interviews ask about this because it's the frontend half of "what happens when you type a URL". It also explains why CSS and scripts can keep the screen blank, and why some animations are smooth while others stutter.
+
+## How it works
+
+Here's the whole trip from text to pixels:
+
+```mermaid
+flowchart LR
+  H["HTML"]:::client --> DOM["DOM"]:::service
+  C["CSS"]:::client --> CSSOM["CSSOM"]:::service
+  DOM --> RT["Render tree<br/>visible boxes only"]:::cache
+  CSSOM --> RT
+  RT --> L["Layout<br/>where and how big"]:::db
+  L --> P["Paint<br/>fill in the pixels"]:::db
+  P --> CO["Composite<br/>stack the layers"]:::storage
+```
+
+These steps, from HTML to pixels, are called the **critical rendering path**.
+
+### Step 1: HTML becomes the DOM
+
+The browser doesn't wait for the whole HTML file. It starts reading the first bytes **as they arrive**, and turns each tag into an object. This reading is called **parsing**, and the part of the browser that does it is the **parser**. The objects form a tree called the **DOM** (Document Object Model): the page as objects that JavaScript can read and change (more in [The DOM](../dom-and-events/dom.mdx)).
+
+```html
+<html>
+  <head>
+    <link rel="stylesheet" href="style.css">
+  </head>
+  <body>
+    <h1>My to-do list</h1>
+    <ul>
+      <li>Buy milk</li>
+      <li class="done">Call mom</li>
+    </ul>
+  </body>
+</html>
+```
+
+becomes this tree:
+
+```text
+html
+├── head
+│   └── link
+└── body
+    ├── h1   "My to-do list"
+    └── ul
+        ├── li   "Buy milk"
+        └── li.done   "Call mom"
+```
+
+While it reads, the browser finds links to other files (CSS, scripts, images) and starts downloading them.
+
+### Step 2: CSS becomes the CSSOM
+
+The CSS is read into a second tree, the **CSSOM** (CSS Object Model): all the style rules, in a form the browser can search quickly.
+
+```css
+body { font-size: 16px; }
+h1 { color: navy; }
+.done { color: gray; text-decoration: line-through; }
+.ad-banner { display: none; }
+```
+
+Then, for every element, the browser works out its **final styles**: which rules match it, and which rule wins when two disagree (that's the cascade, see [Box Model and Cascade](../css/box-model-and-cascade.mdx)). Every element gets styles, even with no CSS at all, because the browser has its own default styles.
+
+### Step 3: The render tree
+
+The browser joins the DOM and the CSSOM into the **render tree**: only the things that will actually show, each with its final styles.
+
+| Thing in the page | In the render tree? |
+| --- | --- |
+| `<head>`, `<script>`, `<meta>` | No, they're never drawn |
+| An element with `display: none` | **No**, it takes no space at all |
+| An element with `visibility: hidden` | **Yes**: it's an empty box that still takes space |
+| A `::before` or `::after` (extra content added by CSS) | **Yes**, even though it's not in the DOM |
+
+So the DOM and the render tree are **not the same**. The DOM is everything in the HTML. The render tree is only what gets drawn.
+
+### Step 4: Layout, paint and composite
+
+**Layout** (also called **reflow**). The browser works out the exact **position and size** of every box, in pixels, for example "this heading is 800 px wide, 40 px tall, and sits 20 px from the top". Sizes depend on the screen, so resizing the window means doing layout again.
+
+**Paint.** The browser fills in the pixels for each box: text, colors, borders, shadows, images.
+
+**Composite.** The page is drawn in separate **layers**, like see-through sheets. The **compositor** stacks them in the right order and puts the result on the screen. It works on its own **thread** (a separate line of work inside the browser), so it doesn't wait for your JavaScript. It often gets help from the graphics chip (the GPU).
+
+Why layers? If only one layer moves, say while you scroll, the browser just slides that sheet and stacks again. No layout and no paint needed. That's the key to smooth animations, covered in [Reflow, Repaint and Compositing](./reflow-and-repaint.mdx).
+
+This isn't a one-time trip. When JavaScript changes the DOM or a style, the browser **repeats the steps** from wherever the change starts.
+
+### What blocks the first paint
+
+The **first paint** is the moment the user stops staring at a blank screen. The browser wants to paint as early as it can, but two things hold it back:
+
+| Resource | Stops the HTML parser? | Holds back the first paint? |
+| --- | --- | --- |
+| CSS `<link>` in the `<head>` | No | **Yes**, until it's downloaded and read |
+| Plain `<script>` in the `<head>` | **Yes**, until it's downloaded and run | **Yes**: nothing below it has been read yet |
+| Images | No | No, they appear when they arrive |
+
+- **CSS blocks rendering.** Without the CSS, the browser would paint a plain, unstyled page and then jump to the styled one. That "flash of unstyled content" looks broken, so the browser waits.
+- **A plain script blocks parsing.** The script might change the page, so the parser stops and waits for it. The body isn't even read yet, so there's nothing to paint.
+
+The fixes are small CSS files and scripts that don't block: `defer`, `async` and module scripts. All of that is in [Loading Scripts and Resources](./loading-scripts.mdx).
+
+### Putting it together: the frontend half of "type a URL"
+
+1. **The network part.** Cache, DNS, TCP, TLS, the request and the response (see [What Happens When You Type a URL](../../system-design/foundations/what-happens-when-you-type-a-url.mdx#8-the-browser-builds-the-page)).
+2. **HTML → DOM.** The browser reads the HTML as it arrives and fetches the CSS, scripts and images it finds.
+3. **CSS → CSSOM.** The browser reads the CSS. Meanwhile, a plain script pauses the HTML parser while it downloads and runs.
+4. **Render tree → layout → paint → composite.** The **first paint** happens.
+5. **The page keeps going.** Images appear as they load, deferred scripts run, and the app fetches data (like your to-do items) and adds it to the DOM. Each change repeats layout and paint for the parts that changed.
+
+## Common mistakes
+
+- **"The browser waits for the whole HTML file."** It reads and builds the DOM as the bytes arrive, and can paint before the file is done.
+- **"The DOM is the HTML."** The HTML is text. The DOM is a live tree of objects built from it. JavaScript changes the DOM, never the HTML file. View Source shows the HTML, the Elements panel in DevTools shows the DOM.
+- **"`display: none` and `visibility: hidden` are the same."** `display: none` removes the box from the render tree. `visibility: hidden` keeps an empty box that still takes space.
+- **"CSS blocks HTML parsing."** It doesn't. CSS blocks **rendering**. Plain scripts block **parsing**.
+- **"Images block the first paint."** They don't. The page paints, and images fill in when they arrive.
+- **"Layout happens once."** It runs again when sizes or positions might change: a resize, a new element, a different font size.
+
+## In the interview
+
+> "Once the HTML arrives, the browser parses it into the DOM, a tree of objects, and parses the CSS into the CSSOM. It joins them into the render tree, which has only the visible elements with their final styles, so `display: none` elements aren't in it. Then layout works out the position and size of every box, paint fills in the pixels, and the compositor stacks the layers onto the screen. CSS in the head blocks rendering, and a plain script blocks parsing, so both delay the first paint. That's why we keep CSS small and use `defer` for scripts."
+
+**Likely follow-up:** "What's the difference between the DOM and the render tree?"
+
+**Answer:** "The DOM has every element in the HTML, including the head, scripts and hidden elements. The render tree has only what gets drawn, each with its final, computed styles. So a `display: none` element is in the DOM but not in the render tree, while a `::before` pseudo-element is in the render tree but not in the DOM."
+
+**Likely follow-up:** "Why does changing a style after the page loads cost anything?"
+
+**Answer:** "Because the browser has to redo part of the pipeline. Changing a width means layout, paint and composite again. Changing a color skips layout. Changing `transform` or `opacity` can skip both and only composite, which is why we animate those."
+
+<Callout title="Remember this" type="success">
+  - **HTML → DOM**, **CSS → CSSOM**, joined into the **render tree** (visible things only).
+  - Then **layout** (where and how big) → **paint** (fill in pixels) → **composite** (stack the layers).
+  - `display: none` is **not** in the render tree. `visibility: hidden` **is**, and takes space.
+  - **CSS blocks rendering.** A **plain script blocks parsing.** Images block neither.
+  - The browser parses and paints **as the HTML arrives**, not after the whole file.
+  - Any later change **repeats** the pipeline from where it starts: layout, paint or just composite.
+</Callout>

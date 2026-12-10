@@ -1,6 +1,6 @@
 # Interview Ready
 
-Get ready for tech interviews in one place. Short lessons in simple English on **System Design**, **Low-Level Design**, **React**, **DSA**, **JavaScript**, **Git** and **AI**. Each lesson has clear diagrams, code you can run on the page, and what to say in the interview.
+Get ready for tech interviews in one place. Short lessons in simple English on **System Design**, **Low-Level Design**, **React**, **Frontend System Design**, **DSA**, **JavaScript**, **Web Fundamentals**, **Git** and **AI**. Each lesson has clear diagrams, code you can run on the page, and what to say in the interview.
 
 **Live:** [interview-ready-two.vercel.app](https://interview-ready-two.vercel.app)
 
@@ -13,11 +13,13 @@ Preparing for interviews means jumping between books, blogs, paid courses and pr
 - **System Design.** From DNS and HTTP through databases, caching, messaging and distributed systems to full questions like WhatsApp, Uber and a payment system. Each question compares weak and strong answers, and says why.
 - **Low-Level Design.** OOP, SOLID, design patterns and practice problems like a parking lot, all in JavaScript.
 - **React.** From JSX and hooks to performance, Server Components and React 19, then machine-coding tasks (autocomplete, a modal, infinite scroll) and predict-the-output puzzles.
+- **Frontend System Design.** The frontend design round, step by step: a framework for the round, the building blocks (rendering, client state, talking to the server, offline and real-time), and questions like a news feed, autocomplete, a chat app and checkout.
 - **DSA.** Ordered by interview pattern, from two pointers to dynamic programming, with classic problems solved step by step.
 - **JavaScript.** The language from closures and the event loop to promises, OOP, TypeScript and guess-the-output puzzles.
+- **Web Fundamentals.** How a browser draws a page, the DOM and events, CSS layout, and the performance, security and accessibility questions frontend interviews ask.
 - **Git.** The commands interviews ask about: branches, merge and rebase, undoing changes, stash and cherry-pick.
 - **AI Interviews.** The questions AI engineer interviews ask: LLM basics, RAG, agents, MCP, evals and AI security, plus AI system design questions and coding rounds. Code comes in JavaScript and Python.
-- **AI Engineering** (in progress). A deep dive from how LLMs work to building and shipping AI apps, explained from scratch.
+- **AI Engineering.** A deep dive from how LLMs work to building and shipping AI apps, explained from scratch.
 
 Every track has a **cheat sheet** and a **last-minute revision** page, built from the key points of its lessons.
 
@@ -96,8 +98,10 @@ content/
   system-design/      one folder per track: lessons (MDX), meta.json for the sidebar,
   low-level-design/   a cheat sheet and a last-minute revision page
   react/
+  frontend-system-design/
   dsa/
   javascript/
+  web-fundamentals/
   git/
   ai-engineering/
   ai-interviews/

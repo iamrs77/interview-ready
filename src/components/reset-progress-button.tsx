@@ -25,7 +25,7 @@ export function ResetProgressButton({ pageUrls, trackName }: { pageUrls: string[
         className="inline-flex items-center gap-1.5 rounded-lg px-2.5 py-1 text-xs text-fd-muted-foreground transition-colors hover:bg-fd-accent hover:text-fd-foreground disabled:cursor-not-allowed disabled:opacity-40 disabled:hover:bg-transparent"
       >
         <RotateCcw className="size-3.5" />
-        Reset progress
+        Reset
       </button>
       <ConfirmDialog
         open={asking}

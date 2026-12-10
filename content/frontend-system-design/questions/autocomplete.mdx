@@ -1,0 +1,290 @@
+---
+title: "Design an Autocomplete"
+description: "A search box with suggestions: debouncing, stale answers, caching and the keyboard."
+icon: TextCursorInput
+---
+
+<Callout title="About this question">
+  **Difficulty:** Medium. **Building blocks used:** [Talking to the Server](../building-blocks/talking-to-the-server.mdx),
+  [State and Data on the Client](../building-blocks/client-state.mdx),
+  [Offline, Caching and Real-Time UI](../building-blocks/offline-and-real-time.mdx).
+</Callout>
+
+## Understand the problem
+
+Type "piz" into the search box of a shop or a video site, and a list drops down: "pizza near me", "pizza hut", "pizza dough recipe". This is **autocomplete** (also called **typeahead**).
+
+It looks like one text box and a list. Interviewers love it because the small box hides many traps: a request on every key, answers that arrive in the wrong order, and a list nobody can use without a mouse.
+
+The backend half, how the server finds the best suggestions, is [Design Search Autocomplete](../../system-design/questions/search-autocomplete.mdx). Here we design the box in the browser. Ask first: "Is this one search box for our site, or a **reusable component** other teams will use?" If it's a component, its options (Step 4) matter more.
+
+## Step 1: Requirements
+
+### What it must do
+
+1. As the user types, show up to **5 suggestions** from the server.
+2. Pick a suggestion with a click, a tap or the keyboard.
+3. **Highlight** the part of each suggestion that matches the typed text.
+4. Show clear states: **loading**, **no results**, and **error**.
+
+**Out of scope** (say this out loud): the search results page, how the server ranks suggestions, and spelling fixes.
+
+### What makes it good
+
+- **Feels instant:** suggestions show while the user is still typing, without a request for every key.
+- **Always correct:** the list never shows suggestions for old text.
+- **Accessible:** works with only a keyboard, and with a **screen reader** (software that reads the page aloud for blind users).
+- **Sturdy on a slow phone network:** answers are reused, and a failed request doesn't break the box.
+
+## Step 2: Architecture
+
+```mermaid
+flowchart TB
+  AC["Autocomplete<br/>(owns the state)"]:::client --> Input["SearchInput"]:::client
+  AC --> List["SuggestionList"]:::client
+  List --> Item["SuggestionItem<br/>(highlights the match)"]:::client
+  AC --> Status["Status message<br/>(read aloud)"]:::client
+  AC -.->|"typed text"| RM["Request manager<br/>(debounce, cancel)"]:::service
+  RM -.->|"check first"| Cache[("Results cache")]:::cache
+  RM --> Server(["Server<br/>GET /suggestions"]):::external
+```
+
+Who owns which data: the **Autocomplete** parent owns everything the user sees: the text, whether the list is open, which row is highlighted, the results and the status. **SearchInput**, **SuggestionList** and **SuggestionItem** own nothing. They draw what they're given and report keys and clicks back up. With one owner, the keyboard highlight and the list can never disagree.
+
+The **request manager** owns the network side: the debounce timer, the request still on its way, and the **results cache**. Keeping it apart from the drawing means you can test it alone, or swap where the data comes from.
+
+## Step 3: Data Model
+
+| State | Example | Where it lives |
+| --- | --- | --- |
+| `query` | `"piz"` | Autocomplete |
+| `status` | `"idle"`, `"loading"`, `"success"` or `"error"` | Autocomplete |
+| `results` | `["pizza near me", "pizza hut"]` | Autocomplete |
+| `isOpen` | `true` | Autocomplete |
+| `activeIndex` | `-1` (nothing highlighted), `0`, `1`, ... | Autocomplete |
+| Cache, timer, request | `"piz"` → its results and when they were saved. The debounce timer. The current `AbortController`. | Request manager, in memory |
+
+| Status | What the user sees |
+| --- | --- |
+| `idle` | Nothing. The text is empty or too short. |
+| `loading` | "Loading..." or a small spinner. |
+| `success` | The suggestions, or "No results" when the list is empty. |
+| `error` | "Couldn't load suggestions." The box still works: Enter searches the typed text. |
+
+## Step 4: Interface (API)
+
+```http
+GET /api/suggestions?prefix=piz&limit=5
+
+→ 200 OK
+Cache-Control: max-age=60
+{
+  "prefix": "piz",
+  "suggestions": ["pizza near me", "pizza hut", "pizza dough recipe", "pizza delivery", "pizzeria"]
+}
+```
+
+The answer repeats the `prefix` it belongs to. `Cache-Control: max-age=60` lets the browser reuse the answer for a minute without asking again. And `limit=5` means the server never sends more than the list shows. If it's a **reusable component**, its options are part of the interface too: `fetchSuggestions(text, signal)` (where the data comes from, with a `signal` so the box can cancel it), `minChars`, `debounceMs`, `placeholder` and `onSelect(item)`.
+
+## Step 5: Optimizations and Deep Dives
+
+### 1. Sending fewer requests: debounce and a minimum length
+
+<Callout title="Not great: a request on every key press" type="error">
+  Typing "pizza" sends 5 requests: "p", "pi", "piz", "pizz", "pizza". Four answers are thrown away, the server does five times the work, and on a slow network the requests pile up.
+</Callout>
+
+<Callout title="Okay: debounce" type="warn">
+  **Debounce** means: wait until the user stops typing for a short time, then send one request, like a friend who waits for you to finish your sentence before answering. Typing "pizza" quickly sends one request. But typing just "p" still sends a request, and almost everything starts with "p", so the answer is rarely useful.
+</Callout>
+
+<Callout title="Best: debounce, trim, and a minimum length" type="success">
+  Debounce, trim the spaces, and don't search until there are at least **2 characters**. Below that, close the list.
+</Callout>
+
+```js
+const input = document.querySelector("#search");
+let timer;
+
+input.addEventListener("input", () => {
+  clearTimeout(timer);                 // a new key press cancels the waiting search
+  const text = input.value.trim();
+  if (text.length < 2) {               // "p" matches almost everything: don't search
+    closeList();
+    return;
+  }
+  timer = setTimeout(() => search(text), 300); // search 300 ms after the last key
+});
+```
+
+Pick the wait with care: too short and you still send many requests, too long and the box feels slow. About 300 ms is a good start. Why not **throttle** (at most one request every 300 ms while typing)? It sends more requests, most for half-typed words. For a search box, debounce is the usual answer. See [Debounce and Throttle](../../javascript/write-your-own/debounce-and-throttle.mdx).
+
+### 2. Answers that arrive out of order
+
+The user types "pi", then "piz", and the slow answer for "pi" can arrive **last** and replace the right list: a **race condition** that debouncing makes rarer but can't stop. Cancel the old request with an **`AbortController`** (a browser object that can stop a `fetch`), and still check the answer is for the text in the box **now**, as a safety net. The full story is in [Answers that arrive out of order](../building-blocks/talking-to-the-server.mdx#answers-that-arrive-out-of-order-and-canceling-them).
+
+```js
+let controller = null;
+
+async function search(text) {
+  controller?.abort();                 // cancel the request still on its way
+  controller = new AbortController();
+  showLoading();
+  try {
+    const params = new URLSearchParams({ prefix: text, limit: 5 });
+    const res = await fetch("/api/suggestions?" + params, { signal: controller.signal });
+    if (!res.ok) throw new Error("HTTP " + res.status);
+    const data = await res.json();
+    if (text !== input.value.trim()) return;   // the text changed meanwhile: drop it
+    showResults(text, data.suggestions);
+  } catch (error) {
+    if (error.name === "AbortError") return;   // we canceled it on purpose: not a real error
+    showError();
+  }
+}
+```
+
+The same box in React is the [Search with Autocomplete](../../react/build-it/autocomplete.mdx) build-it lesson.
+
+### 3. Caching results
+
+The user types "pizza", then presses Backspace twice. "piz" was fetched a few seconds ago. Asking again wastes time on a slow network.
+
+<Callout title="Not great: no cache" type="error">
+  Every Backspace sends a new request and shows "Loading..." for text we just saw.
+</Callout>
+
+<Callout title="Okay: a Map that keeps everything forever" type="warn">
+  A `Map` is JavaScript's built-in list of key-value pairs: `"piz"` → its results. Instant, but on a page that stays open all day the Map keeps growing, and old suggestions never refresh.
+</Callout>
+
+<Callout title="Best: a small cache with a size limit and an age limit" type="success">
+  Keep, say, the last 50 texts, each for 5 minutes. When it's full, drop the oldest.
+</Callout>
+
+- **Key:** the cleaned-up text (trimmed, and lowercase if the server ignores case), so "Piz " and "piz" share one entry. **Value:** the results, and the time they were saved.
+- **Age limit:** when reading, treat an entry older than 5 minutes as missing.
+- **Size limit:** a `Map` keeps its keys in the order they were added. When it holds more than 50, delete the first key, the oldest: `cache.delete(cache.keys().next().value)`.
+- Check the cache on every key press, **before** the debounce wait. A hit shows at once: no wait, no request.
+- The browser's own **HTTP cache** helps too: thanks to `Cache-Control: max-age=60`, a repeated request can be answered without the network. See [Offline, Caching and Real-Time UI](../building-blocks/offline-and-real-time.mdx).
+
+### 4. Keyboard and screen readers
+
+A screen reader user can't see the list drop down. The page must **tell** them: "a list opened, 5 suggestions, pizza hut is highlighted". That's the job of **ARIA**: extra HTML attributes that tell screen readers what an element is and what state it's in.
+
+<Callout title="Not great: a list of divs with click handlers" type="error">
+  It only reacts to the mouse. Keyboard users can't reach it, and screen readers hear nothing.
+</Callout>
+
+<Callout title="Okay: arrow keys, but no ARIA" type="warn">
+  Sighted keyboard users are fine. But **focus** (where your typing goes) stays in the text box, so a screen reader doesn't notice the highlight moving.
+</Callout>
+
+<Callout title="Best: the ARIA combobox pattern" type="success">
+  Use the standard recipe for "a text box with a list of suggestions" from the W3C's ARIA Authoring Practices Guide, plus a status message that is read aloud. **ArrowDown** and **ArrowUp** move the highlight. **Enter** picks it, or searches the typed text if nothing is highlighted. **Escape** closes the list and keeps the text.
+</Callout>
+
+The key idea: **focus stays in the text box** the whole time, so the user can keep typing. The highlight is shown with `aria-activedescendant`, which points at the highlighted option's `id`.
+
+```html
+<label for="search">Search</label>
+<input id="search" type="text" role="combobox" autocomplete="off"
+       aria-autocomplete="list" aria-expanded="true"
+       aria-controls="search-list" aria-activedescendant="opt-1" />
+<ul id="search-list" role="listbox">
+  <li id="opt-0" role="option" aria-selected="false">pizza near me</li>
+  <li id="opt-1" role="option" aria-selected="true">pizza hut</li>
+</ul>
+<div role="status" class="visually-hidden">2 suggestions</div>
+```
+
+| Attribute | What it tells the screen reader |
+| --- | --- |
+| `role="combobox"`, `aria-autocomplete="list"` | This text box has a list of suggestions that match what was typed. |
+| `aria-expanded`, `aria-controls` | Whether the list is open right now, and which element it is. |
+| `aria-activedescendant` | Which option is highlighted, while focus stays in the box. |
+| `role="listbox"`, `role="option"`, `aria-selected` | The list, its items, and which one is highlighted. |
+| `role="status"` | A message read aloud when it changes: "5 suggestions", "No results". |
+
+- `autocomplete="off"` turns off the browser's own list of things you typed before, which would cover yours.
+- The status message is **visually hidden** (moved off screen with CSS) but still read aloud. Update it when results arrive, not on every key.
+- If the list closes when the text box loses focus, pick the option on `mousedown` and call `preventDefault()`. Otherwise the click takes focus away first, the list closes, and the click lands on nothing. More in [Accessibility Essentials](../../web-fundamentals/quality/accessibility.mdx).
+
+## Sum it up
+
+The whole design, said out loud in under a minute:
+
+> "One Autocomplete component owns the text, the list and the highlighted row, and a request manager does the network work. It waits 300 ms after the last key and never searches below 2 characters. Before each request it cancels the old one with an `AbortController`, and it only shows answers for the current text. Answers are cached by text, with a size limit and an age limit. It's an ARIA combobox: focus stays in the box, arrows move, Enter picks, Escape closes. Matches are highlighted with text pieces, never `innerHTML`."
+
+## Follow-up questions
+
+<Accordions>
+<Accordion title="How do you highlight the part that matches?">
+
+Find where the typed text starts, and wrap that part in a `<mark>` element: "Pizza hut" with "piz" typed becomes `<li><mark>Piz</mark>za hut</li>`. Build it from **text pieces**, not HTML:
+
+```js
+function renderOption(text, typed) {
+  const li = document.createElement("li");
+  const start = text.toLowerCase().indexOf(typed.toLowerCase());
+  if (start === -1) {
+    li.textContent = text; // no match: plain text
+    return li;
+  }
+  const end = start + typed.length;
+  const mark = document.createElement("mark");
+  mark.textContent = text.slice(start, end);
+  li.append(text.slice(0, start), mark, text.slice(end)); // strings are added as plain text
+  return li;
+}
+```
+
+The trap is `li.innerHTML = ...`. Suggestions come from what **other people** searched. If someone searched for `<img src=x onerror=...>` and it became popular, `innerHTML` would run their code on every visitor's page. That's called **XSS** (cross-site scripting). See [Frontend Security](../../web-fundamentals/quality/frontend-security.mdx).
+
+</Accordion>
+<Accordion title="The user presses Enter before the suggestions arrive. What happens?">
+
+Search for the typed text right away. Then clean up: clear the debounce timer, cancel the request in flight, and close the list. Otherwise a late list can pop up over the results page.
+
+</Accordion>
+<Accordion title="How would you show recent searches when the box is empty?">
+
+Save the user's last few searches in `localStorage` (a small store in the browser that survives a reload). When the box gets focus and is empty, show them with a clock icon, and let the user remove one. They stay on the device, so nothing private goes to the server. See [Browser Storage](../../javascript/json-storage/browser-storage.mdx).
+
+</Accordion>
+</Accordions>
+
+## What the interviewer expects
+
+<Tabs items={['Mid-level', 'Senior', 'Staff']}>
+<Tab value="Mid-level">
+
+- Debounce, no search below 2 characters, and loading, empty and error states.
+- Arrow keys, Enter and Escape, and a click to pick.
+
+</Tab>
+<Tab value="Senior">
+
+- The out-of-order race, fixed with `AbortController` plus a check, without showing `AbortError` as an error.
+- A cache with a size limit and an age limit.
+- The ARIA combobox (focus stays in the box, `aria-activedescendant`, a status message), and safe highlighting, never `innerHTML`.
+
+</Tab>
+<Tab value="Staff">
+
+- A reusable component: its options (`fetchSuggestions`, `minChars`, `debounceMs`, `onSelect`), and how other teams plug in their own data.
+- Working with the backend: `Cache-Control`, a CDN, and a small `limit`.
+- Measuring it: requests per search, time until suggestions show, and how often people pick one.
+
+</Tab>
+</Tabs>
+
+<Callout title="Remember this" type="success">
+  - **Debounce** the typing (wait for a short pause) and don't search below **2 characters**.
+  - **Out-of-order answers:** cancel the old request with **`AbortController`**, and only show results for the **current text**. Ignore `AbortError`.
+  - **Cache** answers by text, with a **size limit** and an **age limit**. Check it before the debounce wait.
+  - Show every state: **loading**, **no results**, **error**. On error, Enter still searches.
+  - **ARIA combobox:** `role="combobox"`, `role="listbox"` and `role="option"`, `aria-expanded`, and **`aria-activedescendant`**, so focus **stays in the text box**.
+  - Arrows move, **Enter** picks, **Escape** closes. A **`role="status"`** message says how many results.
+  - **Highlight** with text pieces and `<mark>`, **never `innerHTML`**: suggestions come from other people.
+</Callout>

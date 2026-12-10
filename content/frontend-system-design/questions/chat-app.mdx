@@ -1,0 +1,281 @@
+---
+title: "Design a Chat App"
+description: "Real-time messages, sending before the server answers, offline queues and order."
+icon: MessagesSquare
+---
+
+<Callout title="About this question">
+  **Difficulty:** Medium. **Building blocks used:** [Talking to the Server](../building-blocks/talking-to-the-server.mdx),
+  [Offline, Caching and Real-Time UI](../building-blocks/offline-and-real-time.mdx),
+  [State and Data on the Client](../building-blocks/client-state.mdx).
+</Callout>
+
+## Understand the problem
+
+Design the web app of a chat service, like WhatsApp Web or Messenger. On the left, a list of your chats. On the right, the open chat: the newest messages at the bottom, a box to type in, and a small icon under each of your messages that says whether it was sent.
+
+Think of passing notes in class through a friend. You hand over a note and wait for a nod that it arrived. If the friend steps out, you keep your notes in your pocket and hand them over, in order, when they're back. And the teacher's stamp decides which note came first, not each student's watch.
+
+This is a **frontend** question (the servers are in [Design WhatsApp](../../system-design/questions/whatsapp.mdx)). The hard parts are in the browser: the server must **push** messages to the page at any moment, my message must appear **at once** and never get lost or sent twice, the network drops all the time, and a chat with **years** of messages opens at the **bottom**.
+
+## Step 1: Requirements
+
+### What it must do
+
+1. See a list of chats, each with its last message and an unread count.
+2. Open a chat and see its messages, newest at the bottom. Scroll up for older ones.
+3. Send a text message, and receive new messages **live**, without reloading.
+4. See a status on each of my messages: **sending**, **sent**, or **failed** with a Retry button.
+
+**Out of scope** (say this out loud): photos and files, calls, group settings, search and encryption. Typing indicators and read receipts come up in the follow-ups.
+
+### What makes it good
+
+1. **Live and instant:** new messages show up within a second, and mine appear the moment I press Enter.
+2. **Never loses a message I typed**, even if the network drops or I reload, and **both people see the same order**.
+3. **Smooth scrolling** in a chat with 10,000 messages, even on a cheap phone.
+4. **Accessible:** works with the keyboard, and screen readers announce new messages.
+
+## Step 2: Architecture
+
+The page is a tree of components. The data lives outside them, in a store, an outbox and a connection manager:
+
+```mermaid
+flowchart TB
+  App["App"]:::client --> List["ChatList<br/>(sidebar)"]:::client
+  App --> Win["ChatWindow"]:::client
+  Win --> Msgs["MessageList"]:::client
+  Win --> Box["Composer<br/>(text box + Send)"]:::client
+  Store[("Message store")]:::cache --> List
+  Store --> Msgs
+  Box -->|"new message"| Out[("Outbox<br/>unsent messages")]:::queue
+  Out --> Conn["Connection manager<br/>(one WebSocket)"]:::service
+  Conn <-->|"WebSocket"| Server["Chat server"]:::external
+  Conn -->|"new messages, acks"| Store
+```
+
+- **Connection manager:** the only code that touches the WebSocket. It opens it, reconnects it, sends on it, and hands every incoming event to the store.
+- **Message store:** all chats and messages, in one place. `ChatList` and `MessageList` only **read** from it. A message for a chat that isn't open still updates the sidebar's unread count.
+- **Outbox:** my messages that the server hasn't confirmed yet, saved on the device so a reload can't lose them.
+- **Components** keep only small UI state, like the text in the box. Data flows one way: server → connection manager → store → components.
+
+## Step 3: Data Model
+
+| State | Shape | Where it lives |
+| --- | --- | --- |
+| Chats | `{ id, name, lastMessage, unreadCount }` | The store in memory, with a copy in IndexedDB |
+| Messages | per chat: `byId`, and a list of IDs in order | The store in memory, the latest ones in IndexedDB |
+| Outbox | my unsent messages, oldest first | IndexedDB, so it survives a reload |
+| Connection status | `"connecting"`, `"online"` or `"offline"` | Memory |
+| Open chat | `chat-9` | The URL: `/chats/chat-9` |
+
+**IndexedDB** is a database built into the browser, for more data than localStorage can hold (see [Browser Storage](../../javascript/json-storage/browser-storage.mdx)). With recent chats saved there, the app shows something the moment it opens. One message:
+
+```js
+const message = {
+  clientMsgId: "c-7f3a9e", // made by this browser, before sending
+  id: "m-5001",            // made by the server: null until it answers
+  seq: 5001,               // its place in this chat, set by the server: null until it answers
+  chatId: "chat-9",
+  text: "Hi Bob!",
+  status: "sent",          // "sending" | "sent" | "failed"
+  sentAt: 1765350000000,   // the server's time, shown as "10:40"
+};
+```
+
+Why two IDs? The browser needs a name for the message **before** the server has given it one (deep dive 2). One message shows in many places (the chat, the sidebar's last message), so the store keeps messages **by ID** (normalized): each one is stored once, in `byId`, and every list just holds IDs. When the server confirms a message, we change one object, and both the chat and the sidebar see it. (More in [State and Data on the Client](../building-blocks/client-state.mdx).)
+
+## Step 4: Interface (API)
+
+Live traffic goes over one **WebSocket**: a connection that stays open, so the server can send to the page at any time. (Compare it with polling and SSE in [Talking to the Server](../building-blocks/talking-to-the-server.mdx).)
+
+| Event | Direction | Meaning |
+| --- | --- | --- |
+| `send_message` | browser → server | "Please send this text to chat 9." It carries `clientMsgId`, `chatId` and `text`. |
+| `ack` | server → browser | "Got it. It's message `m-5001`, number 5001 in this chat." |
+| `new_message` | server → browser | "Here is a new message for you." |
+
+The `ack` (short for "acknowledgment") repeats our `clientMsgId`, so we know which bubble on screen it belongs to. Everything that isn't live uses plain HTTP. The `seq` number works as a **cursor**, the number of the last message you have in that direction: "before 5001, my oldest one" never shifts, even while new messages arrive.
+
+```http
+GET /chats                                         → my chats, with last message and unread count
+GET /chats/chat-9/messages?before=5001&limit=50   → the 50 messages before 5001 (scrolling up)
+GET /chats/chat-9/messages?after=4990             → every message after 4990 (catching up)
+```
+
+## Step 5: Optimizations and Deep Dives
+
+### 1. One live connection, and reconnecting
+
+<Callout title="Not great: polling" type="error">
+  Ask the server "anything new?" every 2 seconds. Messages arrive up to 2 seconds late, and almost every request comes back empty.
+</Callout>
+
+<Callout title="Okay: a WebSocket per open chat" type="warn">
+  Messages arrive at once. **But** other chats' unread counts need yet more sockets, and when a socket drops, nothing brings it back.
+</Callout>
+
+<Callout title="Best: one WebSocket for the whole app, that heals itself" type="success">
+  One socket for all chats. When it drops, it reconnects on its own, **catches up** on what it missed, and sends the outbox.
+</Callout>
+
+The browser's WebSocket does **not** reconnect by itself. When it closes, we open a new one. But not at once, and not on a fixed timer: if the server just restarted, a million browsers reconnecting in the same second would knock it over again. So we wait longer after each failure (**exponential backoff**): about 1, 2, 4, 8 seconds, up to 30, plus a random bit (**jitter**) so browsers spread out. Once it's open again, we **catch up** with `GET .../messages?after=<the last seq we have>`, and `flushOutbox()` sends what was typed while offline (deep dive 2). The code is in [Reconnecting and catching up](../building-blocks/offline-and-real-time.mdx#reconnecting-and-catching-up), and the same backoff for plain requests is in [Retrying with backoff](../building-blocks/talking-to-the-server.mdx#retrying-with-backoff).
+
+- **A connection can die silently.** In a tunnel, the socket can look open while nothing gets through. The browser's WebSocket has no ping method, so the app sends its own `ping` (a **heartbeat**) every 25 seconds or so. No `pong` within 10 seconds? Close it and reconnect.
+- **`offline` and `online` events are only hints.** On `offline`, show a "Waiting for network…" banner. On `online`, reconnect at once. But `navigator.onLine` being `true` only means "connected to some network", not "the internet works". The socket is the real test.
+
+### 2. Sending before the server answers, and the offline queue
+
+<Callout title="Not great: wait for the server" type="error">
+  Add the message only when the server answers. On a slow network, that's a second or more of nothing after pressing Enter.
+</Callout>
+
+<Callout title="Okay: show it at once, with no ID" type="warn">
+  Feels fast. **But** when the answer comes, which bubble is it for? And a resend after a drop may be saved twice, so Bob sees "Hi Bob!" twice.
+</Callout>
+
+<Callout title="Best: a client ID and a status (an optimistic update)" type="success">
+  The browser gives each message its own `clientMsgId` before sending. The `ack` carries the same ID, so we find the bubble and mark it sent. A resend uses the **same** ID, so the server knows it already has it.
+</Callout>
+
+```js
+function send(chatId, text) {
+  const msg = { clientMsgId: crypto.randomUUID(), chatId, text, status: "sending" };
+  store.addPending(msg); // the bubble appears now, with a clock icon
+  outbox.save(msg);      // saved in IndexedDB first, so a reload can't lose it
+  if (socket.readyState === WebSocket.OPEN) {
+    socket.send(JSON.stringify({ type: "send_message", clientMsgId: msg.clientMsgId, chatId, text }));
+  }
+}
+
+function onAck({ clientMsgId, id, seq, sentAt }) {
+  store.confirm(clientMsgId, { id, seq, sentAt, status: "sent" }); // clock → one tick
+  outbox.remove(clientMsgId);
+}
+```
+
+Three statuses: **sending** (a clock icon, until the `ack`), **sent** (one tick), and **failed** (a red "!" and a Retry button, when the server refused it or several tries got no `ack`).
+
+**The offline queue.** The outbox is a queue, oldest first. While offline, new messages just wait in it, showing a clock. When the socket opens, `flushOutbox()` sends them all, oldest first, and one WebSocket keeps them in that order. No `ack` within about 10 seconds? Send it again, with the same ID, so it's safe. After a few tries, mark it **failed**. Retry puts it back in the outbox. Because the outbox lives in IndexedDB, a user can type three messages in a tunnel, close the laptop, and they go out when the app next connects.
+
+### 3. Keeping messages in order
+
+<Callout title="Not great: sort by the device's clock" type="error">
+  Alice and Bob press Enter at the same second. Device clocks are often off by minutes, so they'd see different orders, and an answer could appear above its question.
+</Callout>
+
+<Callout title="Okay: show messages in the order they arrive" type="warn">
+  Usually right. **But** after a reconnect, catch-up and live messages arrive mixed, and one message can arrive twice.
+</Callout>
+
+<Callout title="Best: the server's order wins" type="success">
+  The server numbers each message in its chat, `seq`: 5001, 5002, 5003. Everyone sorts by `seq`, so everyone sees the same order. A message whose `id` we already have is skipped.
+</Callout>
+
+```js
+function addConfirmed(chat, msg) {
+  if (chat.byId[msg.id]) return; // we already have it: a duplicate
+  chat.byId[msg.id] = msg;
+  chat.order.push(msg.id);
+  chat.order.sort((a, b) => chat.byId[a].seq - chat.byId[b].seq); // the server's order
+  if (msg.seq > chat.lastSeq + 1) fetchAfter(chat.id, chat.lastSeq); // a gap: fetch what's missing
+  chat.lastSeq = Math.max(chat.lastSeq, msg.seq);
+}
+```
+
+**Where do my pending messages go?** They have no `seq` yet, so they sit **below** all confirmed messages, in the order I typed them. When the `ack` arrives, the message gets its `seq` and joins the confirmed list. Sometimes it moves up one place: Bob's message reached my screen first, but mine reached the server first. That small jump is the price of everyone seeing the same order.
+
+### 4. A long message list that starts at the bottom
+
+<Callout title="Not great: load and draw every message" type="error">
+  10,000 messages means a slow open, and thousands of elements make scrolling stutter on phones.
+</Callout>
+
+<Callout title="Okay: load 50 at a time" type="warn">
+  Fast to open. **But** each time older messages are added above, the view jumps, and old elements pile up on the page.
+</Callout>
+
+<Callout title="Best: pages of 50, keep the user's place, and virtualize" type="success">
+  Load in pages, keep the same message in view when older ones are added, and only draw the messages near the screen.
+</Callout>
+
+A chat is the opposite of a news feed: it opens at the **bottom**, and you scroll **up** for history.
+
+1. **Open at the bottom:** after the first 50 messages are drawn, `list.scrollTop = list.scrollHeight`.
+2. **Keep the user's place:** messages added above push everything down, so scroll down by the height they added.
+3. **Follow new messages only if the user is at the bottom** (within about 100 px). If they scrolled up to read, show a "3 new messages ↓" button instead.
+
+```js
+async function loadOlder(list, chat) {
+  const heightBefore = list.scrollHeight;
+  await showOlderMessages(chat); // fetch 50 older messages and add them to the top
+  list.scrollTop += list.scrollHeight - heightBefore; // the same message stays in view
+}
+```
+
+To know when the user nears the top, watch a small invisible element there with an `IntersectionObserver` (see [Pagination and Infinite Scroll](../../react/build-it/pagination-and-infinite-scroll.mdx)).
+
+**Virtualization:** draw only the messages near the screen, and measure each one's height, as in [Design a News Feed](./news-feed.mdx#2-smooth-scrolling-long-lists-and-images-that-dont-jump).
+
+**Accessibility:** give the list `role="log"`, so screen readers read out new messages when the user is idle, without moving their focus. After sending, keep focus in the text box.
+
+## Sum it up
+
+The whole design, said out loud in under a minute:
+
+> "One WebSocket for the whole app, owned by a connection manager, feeds a small store of messages kept by ID. When it drops, it reconnects after about 1, 2, 4, 8 seconds plus jitter, then catches up from the last `seq`. My message shows at once with a `clientMsgId`, waits in an outbox in IndexedDB until the server's `ack`, and a resend reuses that ID. Everyone sorts by the server's `seq`. The list opens at the bottom, loads older pages on scroll up, is virtualized, and uses `role="log"`."
+
+## Follow-up questions
+
+<Accordions>
+<Accordion title="How do you show 'Bob is typing…'?">
+
+While Alice types, her browser sends a small `typing` event, at most once every 3 seconds (**throttling**, see [Debounce and Throttle](../../javascript/write-your-own/debounce-and-throttle.mdx)). Bob's app shows "typing…" and hides it after about 5 seconds with no new event, or when the message arrives. Typing events are never saved or retried: if one is lost, nobody cares.
+
+</Accordion>
+<Accordion title="How do read receipts work?">
+
+When the chat is open **and** the tab is visible (`document.visibilityState === "visible"`), Bob's app sends **one** receipt: "read up to 5020", not one per message. Alice's store marks all her messages up to 5020 as read (two blue ticks). "Delivered up to" works the same way, sent as soon as messages arrive. The server side is in [Design WhatsApp](../../system-design/questions/whatsapp.mdx).
+
+</Accordion>
+<Accordion title="The same chat is open in two tabs. What happens?">
+
+Each tab has its own WebSocket, and the server sends new messages to both. Both tabs share the outbox in IndexedDB, so both might send the same queued message. That's harmless: the server saves a `clientMsgId` only once, and the store skips a duplicate `id`.
+
+</Accordion>
+</Accordions>
+
+## What the interviewer expects
+
+<Tabs items={['Mid-level', 'Senior', 'Staff']}>
+<Tab value="Mid-level">
+
+- A clear component tree, with one store that the components read from.
+- A WebSocket for live messages, and reconnecting when it drops.
+- Showing my message at once (sending, sent, failed), and loading older messages on scroll up.
+
+</Tab>
+<Tab value="Senior">
+
+- A `clientMsgId`, so the `ack` finds the right bubble and resends never make duplicates.
+- An outbox in IndexedDB that survives reloads and sends oldest first.
+- The server's `seq` decides the order. Backoff with jitter, heartbeats, catching up, virtualization.
+
+</Tab>
+<Tab value="Staff">
+
+- Many tabs and devices, and how they stay in sync.
+- How the client helps the server survive a reconnect storm (jitter, catch-up in pages).
+- How much history to keep on the device, and clearing it on logout.
+
+</Tab>
+</Tabs>
+
+<Callout title="Remember this" type="success">
+  - **One WebSocket** for the whole app, owned by a connection manager. It **reconnects with backoff and jitter**, then **catches up** with `after=<last seq>`.
+  - Show my message **at once** with a **`clientMsgId`**: **sending → sent**, or **failed** with Retry. Resends reuse the same ID, so no duplicates.
+  - Unsent messages wait in an **outbox in IndexedDB**, and go out **oldest first** when back online.
+  - **The server's order wins:** sort by `seq`, never by the device's clock. Skip duplicate IDs, fetch gaps.
+  - The list **opens at the bottom**, loads older pages on scroll up, **keeps the user's place**, and is **virtualized**.
+  - Follow new messages only if the user is **at the bottom**. Use `role="log"` for screen readers.
+</Callout>

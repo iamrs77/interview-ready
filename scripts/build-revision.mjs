@@ -4,7 +4,18 @@
 import { readFileSync, writeFileSync, existsSync } from 'node:fs';
 import { join, dirname, relative, resolve, posix } from 'node:path';
 
-const TRACKS = ['system-design', 'low-level-design', 'dsa', 'javascript', 'react', 'git', 'ai-engineering', 'ai-interviews'];
+const TRACKS = [
+  'system-design',
+  'low-level-design',
+  'dsa',
+  'javascript',
+  'web-fundamentals',
+  'react',
+  'frontend-system-design',
+  'git',
+  'ai-engineering',
+  'ai-interviews',
+];
 const PAGE_NAME = 'revision';
 
 // Pages with no lesson of their own to revise.

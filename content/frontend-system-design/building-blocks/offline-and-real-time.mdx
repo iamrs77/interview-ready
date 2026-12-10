@@ -1,0 +1,220 @@
+---
+title: "Offline, Caching and Real-Time UI"
+description: "The HTTP cache, service workers, IndexedDB, and staying in sync when the network drops."
+icon: WifiOff
+---
+
+## The idea
+
+Phones lose signal all the time: in an elevator, on a train, on weak café Wi-Fi. A good app doesn't fall apart. It shows what it already has, lets you keep working, sends your changes when the signal is back, and catches up on what it missed.
+
+Think of a delivery driver in an area with poor signal. They keep a printed copy of today's route (a **cache**). While offline, they write each delivery in a notebook (a **queue** of changes). When the signal comes back, they upload the notebook (**sync**), and call the office: "anything new since 2 pm?" (**catching up**).
+
+The browser gives you four tools for this: the **HTTP cache**, **service workers**, storage on the device like **IndexedDB**, and your own code for **reconnecting**. Interviews ask about them in the deep dives of chat apps, feeds, docs and anything "that must work on a train".
+
+## How it works
+
+### The HTTP cache: Cache-Control and ETag
+
+The browser keeps copies of the files and answers it downloads. The **server** says how long each copy may be used, with a **header** (a line of instructions sent with the response) called `Cache-Control`:
+
+| `Cache-Control` | Meaning | Use it for |
+| --- | --- | --- |
+| `max-age=31536000, immutable` | Keep it for a year, don't even ask | Files with a version in the name, like `app.3f9a1c.js` |
+| `no-cache` | Keep it, but **ask the server first** every time | HTML pages, data that must be fresh |
+| `no-store` | **Don't keep it** at all | Private data, like a bank statement |
+| `private, max-age=60` | Only this browser may keep it, for 60 seconds | Answers for one logged-in user |
+
+`no-cache` is the classic trap: it does **not** mean "don't cache". It means "check before you use it". That check is cheap thanks to an **ETag**: a short version tag the server sends with the response. Next time, the browser sends the tag back, and if nothing changed, the server answers `304 Not Modified` with **no body**:
+
+```http
+GET /api/products/42
+→ 200 OK
+ETag: "v7"
+Cache-Control: no-cache
+
+GET /api/products/42
+If-None-Match: "v7"
+→ 304 Not Modified     (no body: use your saved copy)
+```
+
+The usual setup: files with a version in their name are cached for a year, and the HTML that points to them is `no-cache`. A new release changes the file names, so users get it at once. More on [CDN and Edge Caching](../../system-design/caching/cdn.mdx#cache-rules-and-expiry).
+
+The HTTP cache is in the server's hands, and you can't count on it to open your app offline. For that, you need a service worker.
+
+### Service workers: a small proxy in the browser
+
+A **service worker** is a JavaScript file that the browser runs **apart from the page**. It sits between your page and the network, like a **proxy** (a middleman). Every request the page makes goes through it, once it has taken control, from the next page load. It decides the answer: from its own cache, or from the network.
+
+```mermaid
+flowchart LR
+  Page["Your page"]:::client --> SW["Service worker"]:::lb
+  SW -->|"cached copy"| Cache[("Cache storage")]:::cache
+  SW -->|"or the network"| Server["Server"]:::service
+```
+
+The page registers it once. It only works over HTTPS (`localhost` is allowed while you develop):
+
+```js
+if ("serviceWorker" in navigator) {
+  navigator.serviceWorker.register("/sw.js");
+}
+```
+
+Inside `sw.js`, you choose a **strategy** for each kind of request:
+
+| Strategy | What it does | Good | Bad | Use for |
+| --- | --- | --- | --- | --- |
+| **Cache-first** | Look in the cache. Go to the network only if it's missing | Instant, works offline | Can be old | Files with a version in the name, fonts, icons |
+| **Network-first** | Try the network. If it fails, use the cache | Fresh when online | Slow on a bad network | Pages, the feed, messages |
+| **Stale-while-revalidate** | Answer from the cache now, update the cache in the background | Instant, and fresh next time | One visit sees old data | Avatars, things a little old is fine for |
+
+```js
+// sw.js: network-first for pages, cache-first for other files
+self.addEventListener("fetch", (event) => {
+  if (event.request.method !== "GET") return; // let writes go straight through
+
+  if (event.request.mode === "navigate") {
+    event.respondWith(
+      fetch(event.request)
+        .then((response) => {
+          if (response.ok) {
+            // Save only good answers, so a 404 or 500 never replaces a good copy.
+            const copy = response.clone(); // a response can be read only once
+            caches.open("pages").then((cache) => cache.put(event.request, copy));
+          }
+          return response;
+        })
+        .catch(() => caches.match(event.request)) // offline: the saved copy
+    );
+  } else {
+    // Files saved in the cache when the worker was installed.
+    event.respondWith(
+      caches.match(event.request).then((saved) => saved || fetch(event.request))
+    );
+  }
+});
+```
+
+Most teams don't write this by hand: **Workbox**, a library from Google, has these strategies ready-made.
+
+One interview trap: **updates**. A new version of the service worker installs, then **waits** until every tab using the old one is closed. A refresh isn't enough. A common fix: show a "New version available" banner. When the user clicks it, tell the new worker to take over, and reload the page.
+
+### Storing data on the device
+
+A service worker caches whole responses. For your app's own data, like drafts, messages or a list of unsent changes, use **IndexedDB**, the database inside the browser.
+
+| | localStorage | IndexedDB | Cache storage |
+| --- | --- | --- | --- |
+| Holds | Small strings: about 5 MB | Lots of real objects | Whole HTTP responses |
+| Blocks the page? | Yes: the page waits for each read and write | No: it's async | No: it's async |
+| Works in a service worker | No | Yes | Yes |
+| Use for | Theme, language | Offline data, the outbox of unsent changes | Pages, files and API answers for offline |
+
+How to use each one, and what never to store, is on [Browser Storage](../../javascript/json-storage/browser-storage.mdx#indexeddb-for-big-data). And data on the device isn't safe forever: the browser can delete stored data when space runs low. So the **server stays the source of truth** (the one real copy): the device holds a copy and a queue, never the only copy.
+
+### Going offline: queue changes, send them later
+
+`navigator.onLine` and the `online` and `offline` events tell you when the device **seems** to be connected. But `true` only means "connected to a network", not "the internet works": a café Wi-Fi with no internet still counts. Treat a failed request as the real sign, and use the events only as hints.
+
+The pattern for changes made offline is an **outbox**:
+
+1. Save each change in a queue, in IndexedDB, so it survives closing the tab.
+2. Show it on screen at once, marked "sending" (an optimistic update).
+3. Send the queue **in order** when the network is back. Remove each item only after the server confirms it. If the server refuses one for good (for example a `400`), mark it failed and remove it from the queue, so it doesn't block the rest.
+4. Give each change an ID made on the client. If a send is repeated, the server sees the same ID and ignores the copy.
+
+```js
+const outbox = []; // a real app keeps this in IndexedDB
+let sending = false;
+
+function sendMessage(text) {
+  const message = { id: crypto.randomUUID(), text };
+  showAsSending(message); // your own code: grayed out until confirmed
+  outbox.push(message);
+  flushOutbox();
+}
+
+async function flushOutbox() {
+  if (sending) return; // already sending the queue
+  sending = true;
+  try {
+    while (outbox.length > 0) {
+      const response = await sendToServer(outbox[0]); // POST /messages, throws if offline
+      if (response.status >= 500 || response.status === 429) break; // try again later
+      const message = outbox.shift();
+      if (response.ok) markAsSent(message.id);
+      else markAsFailed(message.id); // refused for good, like a 400: don't block the rest
+    }
+  } catch {
+    // Still offline: the rest waits for the next try.
+  } finally {
+    sending = false;
+  }
+}
+
+window.addEventListener("online", flushOutbox);
+```
+
+`sendToServer`, `markAsSent` and `markAsFailed` stand for your own code (a failed message gets a Retry button). Also try again when the app opens, and on a timer: the `online` event doesn't fire if the network was there but the server was down.
+
+If two devices changed the **same thing** while offline, the server decides. The simple rule is "last write wins". Apps where losing a change hurts, like shared documents, merge the changes or ask the user.
+
+### Reconnecting and catching up
+
+An `EventSource` (SSE) reconnects by itself when the connection drops. If the server gave its events an ID, it also tells the server the ID of the last event it got, in a `Last-Event-ID` header. (If the server answers with an error, it stops for good.) A **WebSocket doesn't reconnect**: you write that yourself.
+
+Don't reconnect in a tight loop. Use the same **exponential backoff + jitter** as for retries: wait 1 s, then 2 s, then 4 s..., up to a limit, plus a random extra. Why the random extra matters is on [Retrying with backoff](./talking-to-the-server.mdx#retrying-with-backoff).
+
+```js
+let failures = 0;
+
+function connect() {
+  const socket = new WebSocket("wss://chat.example.com/live");
+
+  socket.addEventListener("open", () => {
+    failures = 0; // connected: next time, start with a short wait again
+    catchUp(); // ask for what we missed (below)
+  });
+  socket.addEventListener("message", (event) => handleMessage(JSON.parse(event.data)));
+  socket.addEventListener("close", () => { // also fires when connecting fails
+    // Wait 1 s, then 2 s, then 4 s... (at most 30 s), plus up to 1 s of jitter.
+    const delay = Math.min(30000, 1000 * 2 ** failures) + Math.random() * 1000;
+    failures++;
+    setTimeout(connect, delay);
+  });
+}
+
+connect();
+```
+
+Reconnecting isn't the end. While you were away, messages arrived that you never got. **Catch up**: ask the server for everything after the last one you have, `GET /messages?after=m-981` (a cursor again). Some messages may now arrive twice, once from the catch-up and once from the socket, so **skip any message whose ID you already have**.
+
+## Common mistakes
+
+- **"`no-cache` means don't cache."** It means "check with the server before using it". `no-store` means don't keep it.
+- **"`navigator.onLine` is `true`, so the server is reachable."** It only means a network is there. A failed request is the real sign.
+- **"A new service worker takes over on refresh."** It waits until every tab using the old one is closed.
+- **Keeping the offline queue in memory.** A reload loses the user's changes. Keep it in IndexedDB.
+- **Reconnecting at once, in a loop.** After an outage, every client hits the server together. Use backoff and jitter.
+- **Reconnecting without catching up.** Messages sent while you were offline are lost. Fetch everything after your last ID, and skip duplicates.
+- **Treating the device as the only copy.** The browser can delete stored data. The server is the source of truth.
+
+## In the interview
+
+**Likely question:** "How would you make a chat app work on a flaky network?"
+
+> "Three parts. First, cache: a service worker caches the app's files, so it opens offline, and recent messages are saved in IndexedDB, so the user can read them. Second, sending: every new message gets an ID made on the client, shows at once as 'sending', and goes into an outbox in IndexedDB. When the network is back, I send the outbox in order, and remove each one when the server confirms. Third, the live connection: when the WebSocket drops, I reconnect with exponential backoff and jitter. Once it's back, I fetch every message after the last ID I have, and skip duplicates by ID."
+
+**Likely follow-up:** "How do you make sure a message isn't sent twice?"
+
+**Answer:** "The client gives each message an ID before sending it, and the server saves only the first message with that ID. So if a send times out and I retry, or the outbox is sent twice, the server ignores the copy. On the screen, I also skip any message whose ID I already show."
+
+<Callout title="Remember this" type="success">
+  - **`Cache-Control`**: `max-age` = use it for a while, **`no-cache` = check first**, **`no-store` = don't keep**. **ETag** + `If-None-Match` → **304**, no body.
+  - Version in the file name → **cache for a year**. The HTML → **`no-cache`**.
+  - A **service worker** is a **proxy in the browser**: **cache-first** for files, **network-first** for pages and data. A new version **waits** for old tabs to close.
+  - **IndexedDB** for offline data and the **outbox**. localStorage only for small settings. The **server** stays the source of truth.
+  - Offline changes go into an **outbox**, each with a **client ID**, sent **in order**. One refused for good is marked **failed**.
+  - **WebSockets don't reconnect** by themselves: use **backoff + jitter**, then **catch up** after your last ID and **skip duplicates**.
+</Callout>

@@ -1,0 +1,168 @@
+---
+title: "The DOM"
+description: "Finding, creating and changing elements, and doing it without slowing the page."
+icon: Code
+---
+
+## The idea
+
+When the browser reads your HTML, it doesn't keep it as text. It turns every tag into an **object** and links them into a **tree**: the page holds the body, the body holds a list, the list holds its items. That tree of objects is the **DOM** (Document Object Model). JavaScript reads and changes the page through it.
+
+Think of the HTML file as the **plan** of a house, and the DOM as the **house itself**. You can walk into the house, move a chair, paint a wall. The plan on paper stays the same. In the same way, when your code changes the DOM, the page on screen changes at once, but the HTML file doesn't. That's why "View source" shows the original HTML, while the Elements panel in DevTools (the browser's developer tools) shows the live DOM.
+
+Every framework, React included, ends up making these same DOM changes for you. So interviews ask the basics: how you find an element, how you add one, why `innerHTML` can be dangerous, and how to add 1,000 items without slowing the page.
+
+## How it works
+
+### The page as a tree
+
+Here's a small to-do page:
+
+```html
+<body>
+  <h1>My to-dos</h1>
+  <ul id="todo-list">
+    <li class="done">Buy milk</li>
+    <li>Walk the dog</li>
+  </ul>
+</body>
+```
+
+And here's the tree the browser builds from it:
+
+```mermaid
+flowchart TB
+  D["document"]:::client --> HT["html"]:::service --> B["body"]:::service
+  B --> H["h1"]:::service
+  B --> U["ul<br/>id: todo-list"]:::service
+  U --> L1["li<br/>class: done"]:::service
+  U --> L2["li"]:::service
+  H --> T["text: My to-dos"]:::storage
+```
+
+- Each box is a **node**. Tags become **element** nodes. The words inside a tag become a **text** node.
+- A node inside another is its **child**. The outer one is its **parent**.
+- `document` is the **root**: the object your code starts from.
+
+For how the browser builds this tree while the page loads, see [How a Browser Draws a Page](../how-browsers-work/rendering-a-page.mdx).
+
+### Finding elements
+
+| Method | What it gives you | If nothing matches |
+| --- | --- | --- |
+| `document.getElementById("todo-list")` | The one element with that id. | `null` |
+| `document.querySelector(".done")` | The **first** element that matches any CSS selector. | `null` |
+| `document.querySelectorAll("li")` | **All** matches, as a `NodeList`. | An empty list |
+
+`querySelector` and `querySelectorAll` take any CSS selector, the same patterns CSS uses to pick elements (`"#id"`, `".class"`, `"ul > li"`), so they're what most code uses. You can also call them on an element to search **only inside it**: `list.querySelectorAll("li")`.
+
+Older methods like `getElementsByClassName` and `getElementsByTagName` return an `HTMLCollection` instead. The difference that interviews ask about: a `NodeList` from `querySelectorAll` is a **snapshot** (static), an `HTMLCollection` is **live** and updates itself when the page changes.
+
+```js
+const list = document.querySelector("#todo-list");
+const snapshot = list.querySelectorAll("li");      // static: taken now
+const live = list.getElementsByTagName("li");       // live: always up to date
+
+list.append(document.createElement("li"));
+
+console.log(snapshot.length); // 2 (the snapshot didn't change)
+console.log(live.length);     // 3
+```
+
+Neither one is a real array. A `NodeList` has `forEach`, but no `map` or `filter`. Turn it into an array first: `Array.from(snapshot).map(...)`.
+
+### Creating, changing and removing elements
+
+```js
+const list = document.querySelector("#todo-list");
+
+const item = document.createElement("li"); // made, but not on the page yet
+item.textContent = "Call mom";
+item.classList.add("new");                 // <li class="new">
+item.dataset.id = "42";                    // <li data-id="42">
+list.append(item);                         // now it's on the page
+
+item.classList.toggle("done");             // adds "done" if missing, removes it if there
+console.log(item.dataset.id);              // "42" (always a string)
+
+item.remove();                             // gone from the page
+```
+
+- **`createElement`** makes an element in memory. Nobody sees it until you put it on the page with **`append`**.
+- **`classList`** changes classes one at a time: `add`, `remove`, `toggle`, `contains`. Prefer it to setting `element.style` directly: the look stays in your CSS.
+- **`dataset`** reads and writes `data-*` attributes, small pieces of your own data stored on the element. A dash in the name becomes camelCase: `data-user-id` is `dataset.userId`. The values are always strings.
+- **`append`** vs the older **`appendChild`**: `append` can add several nodes and plain strings at once. `appendChild` adds one node and returns it.
+
+An element can only be in **one place**. Appending an element that's already on the page **moves** it; it doesn't copy it.
+
+### `textContent` vs `innerHTML`
+
+| Property | What it does | Safe with user input? |
+| --- | --- | --- |
+| `textContent` | Reads or sets **plain text**. Any `<` or `>` shows up as text. | Yes |
+| `innerHTML` | Reads or sets **HTML**. The browser turns the string into elements. | **No** |
+| `innerText` | Like `textContent`, but skips text hidden by CSS. Reading it makes the browser work out the layout first, so it's slower. | Yes |
+
+Say a chat app shows a message someone typed:
+
+```js
+const message = '<img src="x" onerror="alert(1)">';
+
+box.innerHTML = message;   // makes a real <img>. It fails to load, so the attacker's code runs.
+box.textContent = message; // shows the text exactly as typed. Nothing runs.
+```
+
+This is **XSS** (cross-site scripting): an attacker gets their code to run on your page, in your users' browsers. Note that a `<script>` tag added with `innerHTML` does **not** run, but tricks like `onerror` do. So: use `textContent` for anything a user typed. See [Frontend Security](../quality/frontend-security.mdx) for the full story.
+
+Setting `innerHTML` also **throws away** all the elements inside and builds new ones. Any listeners on the old children are gone with them.
+
+React shows the text you put in JSX as plain text, like `textContent`, which is why it's safe by default. Its version of `innerHTML` is named `dangerouslySetInnerHTML` to make you stop and think.
+
+### Adding many elements: `DocumentFragment`
+
+Say a search returns 1,000 results. You could add them to the page one by one. Or you could build them all in a **`DocumentFragment`** first: a light, invisible container that isn't part of the page. Then you add the fragment in one go.
+
+```js
+const results = document.querySelector("#results");
+const fragment = document.createDocumentFragment();
+
+for (const name of names) {          // say, 1,000 names
+  const li = document.createElement("li");
+  li.textContent = name;
+  fragment.append(li);               // not on the page yet
+}
+
+results.append(fragment);            // one change to the page. The fragment is now empty.
+```
+
+It's like packing a box before carrying it to the room: one trip instead of 1,000. When you append the fragment, its children **move** into the list and the fragment itself is left empty.
+
+Be honest about the speed gain. The browser already waits until your code finishes before it works out the new layout (the size and position of everything), so a fragment saves less than people think. What really slows a page is **reading** a layout value, like `offsetHeight`, between changes: each read forces the browser to redo the layout on the spot. That's **layout thrashing** (see [Reflow, Repaint and Compositing](../how-browsers-work/reflow-and-repaint.mdx)).
+
+## Common mistakes
+
+- **"Changing the DOM changes the HTML file."** It changes the live page only. Reload, and you're back to the original HTML.
+- **"`querySelectorAll` gives me an array."** It gives a `NodeList`: it has `forEach`, but no `map`. Use `Array.from()` first.
+- **"Every list of elements updates itself."** Only live ones, like an `HTMLCollection`. A `NodeList` from `querySelectorAll` is a snapshot.
+- **Using `innerHTML` to show what a user typed.** That's an XSS hole. A `<script>` added this way doesn't run, but an `<img onerror="...">` does. Use `textContent`.
+- **"Appending an element twice makes two copies."** It moves the same element. Use `cloneNode(true)` if you really want a copy.
+- **Reading layout inside a loop of changes.** Reading `offsetHeight` after each change forces a layout every time. Do all the reads first, then all the writes.
+
+## In the interview
+
+> "The DOM is the browser's tree of objects for the page: every tag becomes a node, and JavaScript changes the page by changing that tree. I find elements with `querySelector` or `querySelectorAll`, which take any CSS selector. `querySelectorAll` returns a static NodeList, while older methods like `getElementsByClassName` return a live HTMLCollection. To add an element I use `createElement`, set its text and classes, then `append` it. For anything a user typed I use `textContent`, never `innerHTML`, because `innerHTML` parses HTML and opens the door to XSS. For many new elements I build them in a `DocumentFragment` and append once, and I avoid reading layout values between writes."
+
+**Likely follow-up:** "How would you show 100,000 rows?"
+
+**Answer:** "I wouldn't put 100,000 rows in the DOM at once: every element costs memory and layout time. I'd render only the rows on screen and swap them as the user scrolls, which is called virtualization, or show the data a page at a time."
+
+See [Pagination and Infinite Scroll](../../react/build-it/pagination-and-infinite-scroll.mdx) for both.
+
+<Callout title="Remember this" type="success">
+  - The **DOM** is the page as a **tree of objects**. Change the tree, and the page changes.
+  - `querySelector` = **first** match, `querySelectorAll` = **all** matches. Both return `null` or an empty list, not an error.
+  - `querySelectorAll` gives a **static NodeList**. `getElementsBy...` gives a **live HTMLCollection**.
+  - `createElement` + `append` to add, `remove()` to delete, **`classList`** for classes, **`dataset`** for `data-*`.
+  - **`textContent`** for user input. **`innerHTML`** with user input = **XSS**.
+  - Many elements? Build them in a **`DocumentFragment`**, append **once**, and don't **read layout** between writes.
+</Callout>

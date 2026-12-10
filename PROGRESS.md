@@ -357,6 +357,29 @@ A page that is not written yet has `planned: true` in its frontmatter (it shows 
 - ✅ Puzzles: Stale Closures
 - ✅ Puzzles: Keys and Identity
 
+## Frontend System Design
+
+**Written: 13 of 13**
+
+### Guide
+- ✅ Start Here
+- ✅ The Frontend Design Framework
+- ✅ Cheat Sheet
+- ✅ Last-Minute Revision
+
+### 1. Building Blocks
+- ✅ Rendering Strategies
+- ✅ State and Data on the Client
+- ✅ Talking to the Server
+- ✅ Offline, Caching and Real-Time UI
+
+### 2. Interview Questions
+- ✅ Design a News Feed
+- ✅ Design an Autocomplete
+- ✅ Design a Chat App
+- ✅ Design a Photo Gallery
+- ✅ Design a Product Page and Checkout
+
 ## DSA
 
 **Written: 45 of 45**
@@ -519,6 +542,35 @@ A page that is not written yet has `planned: true` in its frontmatter (it shows 
 - ✅ Unions and Narrowing
 - ✅ Generics
 - ✅ Utility Types
+
+## Web Fundamentals
+
+**Written: 15 of 15**
+
+### Guide
+- ✅ Start Here
+- ✅ Cheat Sheet
+- ✅ Last-Minute Revision
+
+### 1. How the Browser Works
+- ✅ How a Browser Draws a Page
+- ✅ Reflow, Repaint and Compositing
+- ✅ Loading Scripts and Resources
+
+### 2. The DOM and Events
+- ✅ The DOM
+- ✅ Events: Bubbling, Capturing and Delegation
+
+### 3. CSS
+- ✅ The Box Model and the Cascade
+- ✅ Flexbox vs Grid
+- ✅ Positioning and Stacking Context
+- ✅ Responsive Design
+
+### 4. Performance, Security and Accessibility
+- ✅ Web Performance and Core Web Vitals
+- ✅ Frontend Security: XSS, CSP and Clickjacking
+- ✅ Accessibility Essentials
 
 ## Git
 

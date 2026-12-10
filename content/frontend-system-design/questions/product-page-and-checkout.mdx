@@ -1,0 +1,300 @@
+---
+title: "Design a Product Page and Checkout"
+description: "Fast, findable product pages, a cart that keeps its state, and a safe checkout."
+icon: ShoppingCart
+---
+
+<Callout title="About this question">
+  **Difficulty:** Medium. **Building blocks used:** [Rendering Strategies](../building-blocks/rendering-strategies.mdx),
+  [State and Data on the Client](../building-blocks/client-state.mdx), [Talking to the Server](../building-blocks/talking-to-the-server.mdx),
+  plus [Web Performance](../../web-fundamentals/quality/web-performance.mdx) and [Frontend Security](../../web-fundamentals/quality/frontend-security.mdx).
+</Callout>
+
+## Understand the problem
+
+Design the shopping part of a store like Amazon or Flipkart: a **product page** with photos, price and an "Add to cart" button, a **cart**, and a **checkout** where you enter your address and pay.
+
+Think of a real shop. The window display is set up once in the morning, and everyone walking past sees the same thing at a glance. The till is different: it checks every price again, takes the money exactly once, and the card machine belongs to the bank, not the shop. That's the whole design. The product page is a **window**: the same for everyone, so make it once and make it fast. Checkout is the **till**: careful, correct and safe. The backend side is [Design an E-commerce Platform](../../system-design/questions/e-commerce.mdx).
+
+## Step 1: Requirements
+
+### What it must do
+
+1. **Product page:** photos, name, price, stock, options (size, color), and Add to cart.
+2. **Cart:** change quantities and remove items. It works before logging in, and is kept after.
+3. **Checkout:** address, delivery option, payment, then a confirmation page.
+
+**Out of scope** (say this out loud): search and category pages, reviews, recommendations, order tracking.
+
+### What makes it good
+
+1. **Fast on a slow phone:** **LCP** (when the biggest thing on screen has loaded) of **2.5 seconds or less**, for at least 75% of visits.
+2. **Findable:** search engines see the whole product in the HTML.
+3. **Right prices:** the price you pay is the server's current price, never an old one.
+4. **Safe:** card numbers never touch our servers, and one click never places two orders.
+5. **Accessible checkout:** it works with the keyboard, screen readers and the browser's autofill.
+
+## Step 2: Architecture
+
+```mermaid
+flowchart TB
+  PP["ProductPage<br/>(HTML made ahead of time)"]:::service --> Gal["ImageGallery"]:::client
+  PP --> Info["Name, price, stock"]:::client
+  PP --> Add["AddToCartButton"]:::client
+  Add --> Cart[("Cart store<br/>copy of the server's cart")]:::cache
+  Cart --> Badge["Cart badge"]:::client
+  CO["CheckoutPage"]:::client --> Form["Address form"]:::client
+  CO --> Card["Card fields<br/>(provider's iframe)"]:::external
+  Cart --> Sum["Order summary"]:::client
+  CO --> Sum
+```
+
+Who owns which data:
+
+- **Name, photos, description:** the server. They arrive inside the HTML.
+- **Price and stock:** the server. They change often, so the page fetches them fresh (deep dive 1), and checkout checks them again.
+- **The cart:** the server is the source of truth. The browser keeps a copy for the badge, and a guest cart before login (deep dive 2).
+- **The card number:** only the payment provider's iframe. Our code never sees it (deep dive 4).
+
+## Step 3: Data Model
+
+| State | Shape | Where it lives |
+| --- | --- | --- |
+| Product | `{ id, name, images, variants }` | In the HTML, cached on a CDN |
+| Price and stock | `{ priceCents: 8999, inStock: true }` | The server. The page fetches it fresh |
+| Chosen option | `size=9` | The URL: `/p/road-runner-3?size=9`, so it can be shared |
+| Cart | `{ items: { "v_42_9": { qty: 2, priceCents: 8999 } }, subtotalCents }` | The server, with a copy in memory |
+| Guest cart | `{ "v_42_9": 1 }` (no prices) | localStorage |
+| Checkout form | `{ email, name, address, delivery }` | Form state |
+| Card number | — | **Never ours:** inside the provider's iframe |
+
+Prices are whole **cents**, never decimals: in JavaScript, `0.1 + 0.2` is `0.30000000000000004`. A **variant** is one exact item you can buy: the Road Runner 3, blue, size 9, is `v_42_9`.
+
+## Step 4: Interface (API)
+
+```http
+GET  /api/products/p_42/offer          → { "priceCents": 8999, "inStock": true }   (fresh, not cached)
+GET  /api/cart                         → the cart, with current prices
+PUT  /api/cart/items/v_42_9  { "qty": 2 }                      → the updated cart
+POST /api/cart/merge  { "items": { "v_42_9": 1 } }             → the merged cart (after login)
+
+POST /api/orders
+Idempotency-Key: 3f1c9e7a-5b2d-4c1e-9a7f-2d8e6b0c4a11
+{ "addressId": "addr_7", "delivery": "standard", "paymentMethodId": "pm_123" }
+
+→ 201 Created
+{ "orderId": "ord_555", "status": "paid" }
+```
+
+- `PUT { "qty": 2 }` **sets** the quantity instead of "add one". Sending the same request twice gives the same result, so a retry can't add two. (Two real clicks are two adds: disable the button while it saves if you don't want that.) And the client **never sends prices**: the server reads them itself.
+- `paymentMethodId` is a **token** from the payment provider, not a card number (deep dive 4). The `Idempotency-Key` stops double orders (deep dive 3).
+
+## Step 5: Optimizations and Deep Dives
+
+### 1. A fast product page that search engines can read
+
+<Callout title="Not great: render in the browser" type="error">
+  The server sends an almost empty page and a big JavaScript file. The browser downloads it, runs it, then fetches the product. On a slow phone, the photo appears after several seconds. Google can run JavaScript, but it queues pages to do it, and not every crawler runs JavaScript at all.
+</Callout>
+
+<Callout title="Okay: render on the server for every visit" type="warn">
+  Full HTML, great for search engines. **But** every visit waits while the server builds the page, millions of times a day for the same product.
+</Callout>
+
+<Callout title="Best: build the page ahead of time, rebuild it when the product changes" type="success">
+  Serve the same ready-made HTML to everyone from a **CDN**. When a seller edits the product, rebuild just that page. Fetch price and stock fresh in the browser.
+</Callout>
+
+A product page is the same for everyone, and it's viewed far more often than it changes. So make the HTML once and serve the same file from a [CDN](../../system-design/caching/cdn.mdx), close to each user. When a seller edits the product, the backend tells the site to rebuild just that page. Next.js calls this **Incremental Static Regeneration (ISR)**: the page is marked as old and rebuilt on the next visit (see [Rendering Strategies](../building-blocks/rendering-strategies.mdx)). Price and stock change too often for that, and must be right, so the page fetches them fresh with `GET /offer` when it loads. Checkout checks everything again on the server anyway. Then the page **hydrates**: JavaScript attaches to the HTML, so the gallery and the button start working (see [Server-Side Rendering and Hydration](../../react/modern-react/ssr-and-hydration.mdx)).
+
+For search engines, give each page a clear `<title>` and description, and add the product as **structured data**: a small block of JSON (JSON-LD, the format Google recommends) that lets Google show the price, stock and rating right in search results.
+
+**The main photo decides the LCP**, and speed sells: in a case study on web.dev, Vodafone's faster page had a 31% better LCP and made 8% more sales. On a product page, the biggest thing on screen is usually the main photo. So:
+
+```html
+<img src="/img/p_42/800.jpg" alt="Road Runner 3 running shoe, blue, side view"
+  srcset="/img/p_42/400.jpg 400w, /img/p_42/800.jpg 800w, /img/p_42/1600.jpg 1600w"
+  sizes="(max-width: 800px) 100vw, 50vw" width="1600" height="1600" fetchpriority="high">
+```
+
+Put it **in the HTML** (not added later by a JavaScript slider), so the browser finds it at once. Give it `fetchpriority="high"`, and **never** `loading="lazy"`: only the other gallery photos are lazy. `srcset` and `sizes` pick the right file (see [Design a Photo Gallery](./photo-gallery.mdx)), and `width` and `height` stop the text below from jumping (see [Fixing layout shift](../../web-fundamentals/quality/web-performance.mdx#fixing-layout-shift-cls)).
+
+### 2. The cart's state
+
+<Callout title="Not great: the cart lives only in the browser" type="error">
+  Fast, and works for guests. **But** it's missing on your other devices, its prices go stale, and the server can't trust it.
+</Callout>
+
+<Callout title="Okay: the cart lives only on the server, and every click waits" type="warn">
+  Always right. **But** Add to cart feels slow, and guests can't have a cart without an account.
+</Callout>
+
+<Callout title="Best: the server owns it, guests start in the browser, and adding is optimistic" type="success">
+  A guest cart in localStorage until login, then **merged** into the account's cart on the server. Add to cart updates the screen at once and lets the server have the last word.
+</Callout>
+
+- **Guest cart.** Before login, keep just `{ variantId: qty }` in localStorage (see [Browser Storage](../../javascript/json-storage/browser-storage.mdx)). Never prices: the cart page always fetches current prices from the server.
+- **Merge on login.** After login, send the guest items to `POST /api/cart/merge`, then clear localStorage. Say the rule out loud: an item that's only in the guest cart is added. An item in both keeps the **bigger** quantity, so it isn't doubled. Never more than what's in stock.
+- **Optimistic add.** Update the badge at once, then send the request. If it fails, undo and tell the user. This is an **optimistic update** (see [State and Data on the Client](../building-blocks/client-state.mdx)).
+
+```js
+async function addToCart(variantId) {
+  const before = cart;
+  const qty = (cart.items[variantId]?.qty ?? 0) + 1;
+  cart = withQty(cart, variantId, qty); // a copy with the new quantity
+  render();                             // the badge goes up at once
+  try {
+    const res = await fetch(`/api/cart/items/${variantId}`, {
+      method: "PUT", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ qty }),
+    });
+    if (!res.ok) throw new Error(`HTTP ${res.status}`);
+    cart = await res.json(); // the server's cart wins
+  } catch {
+    cart = before; // undo
+    showMessage("Sorry, we couldn't add that. It may be sold out."); // in a role="status" element
+  }
+  render();
+}
+```
+
+### 3. The checkout form
+
+<Callout title="Not great: placeholders instead of labels, red borders for errors" type="error">
+  The placeholder vanishes as you type, so users forget what the field was for. It's often hard to read, and screen readers don't treat it as a label. Color-blind users miss the red, and the button can be clicked twice.
+</Callout>
+
+<Callout title="Okay: labels and error messages, checked on every key press" type="warn">
+  Better. **But** "Invalid email" shows after the first letter, and the user types their whole address by hand.
+</Callout>
+
+<Callout title="Best: labels, autofill, errors at the right time, and one submit only" type="success">
+  Real `<label>`s, `autocomplete` hints so the browser fills the address in one tap, errors shown when leaving a field and on submit, and a button that can't place two orders.
+</Callout>
+
+```html
+<label for="email">Email</label>
+<input id="email" type="email" autocomplete="email" required>
+
+<label for="zip">ZIP code</label>
+<input id="zip" inputmode="numeric" autocomplete="shipping postal-code" required
+       aria-invalid="true" aria-describedby="zip-error">
+<p id="zip-error">Enter a 5-digit ZIP code.</p>
+```
+
+- **`<label for>`** names the field for screen readers, and clicking it focuses the field.
+- **`autocomplete`** tells the browser what each field is: `name`, `email`, `tel`, `shipping street-address`, `shipping postal-code`. On a phone, filling a whole address in one tap is a big win. **`type="email"`** and **`inputmode="numeric"`** show the right keyboard.
+- **Errors:** check a field when the user leaves it, and everything on submit. Show the error as **text**, link it with `aria-describedby`, mark the field `aria-invalid="true"`, and move focus to the first wrong field. More in [Accessibility Essentials](../../web-fundamentals/quality/accessibility.mdx). The browser's checks are only for comfort: **the server checks everything again.**
+
+**One click, one order.** Disabling the button stops the second click. But a request can also time out **after** the server placed the order, and then the user tries again. So the browser makes one **idempotency key** per checkout and sends it with every try. The server sees the same key and returns the first order instead of making a second one. (If the user changes the cart or the address first, that's a different order: make a new key.)
+
+```js
+const idempotencyKey = crypto.randomUUID(); // one per checkout, the same on every retry
+
+form.addEventListener("submit", async (event) => {
+  event.preventDefault();
+  if (button.disabled) return; // already placing the order
+  button.disabled = true;
+  try {
+    const res = await fetch("/api/orders", {
+      method: "POST", body: JSON.stringify(orderDetails()),
+      headers: { "Content-Type": "application/json", "Idempotency-Key": idempotencyKey },
+    });
+    if (!res.ok) throw new Error(`HTTP ${res.status}`);
+    location.assign("/order-confirmed");
+  } catch {
+    button.disabled = false; // they can try again: same key, so never two orders
+    showError("We couldn't place your order. Please try again.");
+  }
+});
+```
+
+### 4. Payments: keep card numbers off your server
+
+<Callout title="Not great: your own card fields, sent to your server" type="error">
+  Your servers now handle card numbers. A break-in leaks them, and you must follow the full card industry security rules (**PCI DSS**).
+</Callout>
+
+<Callout title="Okay: your own card fields, sent straight to the provider by your JavaScript" type="warn">
+  Your server never sees the card. **But** the number is typed into your page, so any script on your page can read it: a hacked analytics script, or an attacker's script (XSS).
+</Callout>
+
+<Callout title="Best: the provider's card fields, inside an iframe" type="success">
+  The card fields are a small page from the **provider's** domain (like Stripe), shown inside yours with an iframe. The card goes straight to the provider. You get back a **token** (`pm_123`) and send only that to your server.
+</Callout>
+
+```mermaid
+sequenceDiagram
+  participant P as Our page
+  participant F as Card iframe
+  participant X as Payment provider
+  participant S as Our server
+  P->>F: Place order clicked
+  F->>X: Card number
+  X-->>P: Token pm_123
+  P->>S: POST /api/orders with pm_123
+  S->>X: Charge pm_123
+```
+
+**Why the iframe is safe.** The iframe comes from a different **origin** (another domain). The browser's **same-origin policy** stops scripts on our page from reading anything inside another origin's frame. So even if a bad script runs on our checkout page, it can't read the card number. And because the card is typed only into the provider's iframe, never into our page, the store usually qualifies for the shortest PCI self-check (SAQ A). Card fields on our own page, even when sent straight to the provider, mean a much longer one.
+
+**Still protect the checkout page.** A bad script can't read the iframe, but it could **replace** it with a fake form that looks the same. So keep checkout pages lean: as few third-party scripts as possible (Stripe advises this too), and a strict **Content Security Policy**, a header that says which scripts may run. See [Frontend Security](../../web-fundamentals/quality/frontend-security.mdx).
+
+## Sum it up
+
+The whole design, said out loud in under a minute:
+
+> "The product page is ready-made HTML on a CDN, rebuilt when a seller edits the product, with price and stock fetched fresh. The main photo is in the HTML, never lazy, with `fetchpriority="high"`. The server owns the cart: guests keep items in localStorage, merged at login, and adding is optimistic. The checkout form has labels, `autocomplete` hints and clear errors, and every order carries one idempotency key. Card numbers go only into the provider's iframe, so our page gets back a token."
+
+## Follow-up questions
+
+<Accordions>
+<Accordion title="The price changes while the item sits in the cart. What happens?">
+
+The cart always shows the server's current price, and checkout charges the server's price. To avoid surprises, the page sends the total the user saw (`expectedTotalCents`), **only as a check**. If the server's total is different, it refuses, and the page shows "The price changed from $89.99 to $94.99" for the user to confirm.
+
+</Accordion>
+<Accordion title="An item sells out during checkout.">
+
+The server refuses the order and says which items are the problem. Nothing is charged. The page marks those items in the order summary and lets the user remove them or lower the quantity, then try again.
+
+</Accordion>
+<Accordion title="The bank wants an extra check before paying.">
+
+This is **3-D Secure**: the bank asks the user to confirm, for example with a code. The payment provider shows the bank's screen itself, in its own pop-up or iframe. Our page just waits for the result. The order's final status comes from our server, which hears from the provider (see [Design an E-commerce Platform](../../system-design/questions/e-commerce.mdx)).
+
+</Accordion>
+</Accordions>
+
+## What the interviewer expects
+
+<Tabs items={['Mid-level', 'Senior', 'Staff']}>
+<Tab value="Mid-level">
+
+- Product pages rendered on the server or ahead of time, not only in the browser.
+- A cart on the server, with a guest cart in localStorage.
+- A form with labels and a button that can't be clicked twice. Card fields from the provider.
+
+</Tab>
+<Tab value="Senior">
+
+- Static pages rebuilt when the product changes, with price and stock fetched fresh.
+- The LCP image rules: in the HTML, `fetchpriority="high"`, never lazy.
+- Merging carts on login, optimistic add with undo, and an idempotency key for orders. Why the iframe protects the card, and what it doesn't.
+
+</Tab>
+<Tab value="Staff">
+
+- Third-party scripts on checkout pages, CSP, and the PCI DSS scope.
+- Measuring LCP and sales on real users, and testing changes on part of the traffic (A/B tests).
+
+</Tab>
+</Tabs>
+
+<Callout title="Remember this" type="success">
+  - Product pages: **ready-made HTML from a CDN**, **rebuilt when the product changes** (ISR). **Price and stock are fetched fresh**, and the server **checks again** at checkout.
+  - The main photo is the **LCP**: in the HTML, `fetchpriority="high"`, **never lazy**, with `srcset`, `sizes`, `width` and `height`.
+  - **The server owns the cart.** Guests keep items in **localStorage** (no prices), **merged on login**. Add to cart is **optimistic**, with undo.
+  - Checkout form: **labels**, **`autocomplete`** hints, errors as text linked with **`aria-describedby`**, focus the first error.
+  - **One click, one order:** disable the button **and** send one **Idempotency-Key** per checkout.
+  - Card numbers go into the **provider's iframe**, never your page or server. The **same-origin policy** keeps your scripts out, and you get a **token**.
+</Callout>

@@ -10,8 +10,8 @@ export function TrackProgress({ pageUrls, trackName }: { pageUrls: string[]; tra
   const percent = percentOf(done, pageUrls.length);
 
   return (
-    <div className="mt-4">
-      <p className="mb-1.5 text-xs text-fd-muted-foreground">{percent}% done</p>
+    <div className="mt-2.5">
+      <p className="mb-1 text-xs text-fd-muted-foreground">{percent}% done</p>
       <ProgressBar percent={percent} label={`${trackName}: pages done`} className="h-2" />
     </div>
   );

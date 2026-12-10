@@ -1,6 +1,7 @@
 import {
   Activity,
   Anchor,
+  AppWindow,
   Atom,
   Binary,
   Blocks,
@@ -24,6 +25,7 @@ import {
   FlaskConical,
   Gauge,
   GitBranch,
+  Globe,
   Hammer,
   Layers,
   Layers2,
@@ -31,8 +33,11 @@ import {
   Link,
   MessageSquare,
   MessageSquareText,
+  MousePointerClick,
   MoveHorizontal,
   Network,
+  Palette,
+  PanelsTopLeft,
   PenTool,
   Plug,
   Puzzle,
@@ -178,12 +183,30 @@ export const aiInterviewSections = {
   'coding-rounds': { label: 'AI Coding Rounds', icon: Code, className: 'bg-amber-500/10 text-amber-700' },
 } satisfies Record<string, Section>;
 
+/** The same for Web Fundamentals (folders in content/web-fundamentals). */
+export const webFundamentalsSections = {
+  guide: { label: 'Guide', icon: Compass, className: 'bg-violet-500/10 text-violet-700' },
+  'how-browsers-work': { label: 'How the Browser Works', icon: Globe, className: 'bg-sky-500/10 text-sky-700' },
+  'dom-and-events': { label: 'The DOM and Events', icon: MousePointerClick, className: 'bg-amber-500/10 text-amber-700' },
+  css: { label: 'CSS', icon: Palette, className: 'bg-pink-500/10 text-pink-700' },
+  quality: { label: 'Performance, Security and Accessibility', icon: Gauge, className: 'bg-emerald-500/10 text-emerald-700' },
+} satisfies Record<string, Section>;
+
+/** The same for Frontend System Design (folders in content/frontend-system-design). */
+export const frontendSystemDesignSections = {
+  guide: { label: 'Guide', icon: Compass, className: 'bg-violet-500/10 text-violet-700' },
+  'building-blocks': { label: 'Building Blocks', icon: AppWindow, className: 'bg-teal-500/10 text-teal-700' },
+  questions: { label: 'Interview Questions', icon: PanelsTopLeft, className: 'bg-fuchsia-500/10 text-fuchsia-700' },
+} satisfies Record<string, Section>;
+
 /** Each track's sections, by track folder name. System Design is the default. */
 const sectionsByTrack: Record<string, Record<string, Section>> = {
   'low-level-design': lldSections,
   dsa: dsaSections,
   javascript: jsSections,
   react: reactSections,
+  'frontend-system-design': frontendSystemDesignSections,
+  'web-fundamentals': webFundamentalsSections,
   git: gitSections,
   'ai-engineering': aiEngineeringSections,
   'ai-interviews': aiInterviewSections,

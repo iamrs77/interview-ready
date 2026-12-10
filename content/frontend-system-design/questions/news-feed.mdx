@@ -1,0 +1,259 @@
+---
+title: "Design a News Feed"
+description: 'Infinite scroll, long lists, instant likes and a "new posts" banner.'
+icon: Newspaper
+---
+
+<Callout title="About this question">
+  **Difficulty:** Medium. **Building blocks used:** [Talking to the Server](../building-blocks/talking-to-the-server.mdx),
+  [State and Data on the Client](../building-blocks/client-state.mdx),
+  [Offline, Caching and Real-Time UI](../building-blocks/offline-and-real-time.mdx),
+  [Rendering Strategies](../building-blocks/rendering-strategies.mdx).
+</Callout>
+
+## Understand the problem
+
+Open Facebook, X or Instagram, and the first screen is the **feed**: a list of posts from the people you follow. You scroll, and more posts appear. You tap the heart, and it turns red at once.
+
+The backend version of this question, [Design a News Feed](../../system-design/questions/news-feed.mdx), asks how servers build feeds for millions of people. Here we design only the **page in the browser**, and the server is a black box that hands us posts, 10 at a time.
+
+The hard parts are all about **feel**: scrolling that never stutters, images that don't make the page jump, and likes that respond instantly, even on a cheap phone with a slow network. Start by asking: "Web only, or phones too? Images, or videos as well? Do I design writing a post?"
+
+## Step 1: Requirements
+
+### What it must do
+
+1. Show a **feed** of posts: author, text, an optional image, and a like count.
+2. **Infinite scroll:** load more posts as the user gets near the bottom. No "page 2" button.
+3. **Like** a post, and unlike it.
+4. Tell the user when **new posts** have arrived at the top.
+
+**Out of scope** (say this out loud): writing posts, comments, videos, ads, and how the server chooses the posts.
+
+### What makes it good
+
+- **Fast first screen** on a slow phone: show the first posts quickly, with gray boxes (**skeletons**) while they load.
+- **Smooth scrolling** past hundreds of posts, and **instant feedback** when the user taps Like.
+- **Nothing jumps** under the user's finger. Google measures this as **Cumulative Layout Shift (CLS)**, and a good score is **0.1 or less**. See [Web Performance](../../web-fundamentals/quality/web-performance.mdx).
+- **Accessible:** works with a keyboard and with a **screen reader** (software that reads the page aloud for blind users).
+
+## Step 2: Architecture
+
+The **component tree**: which pieces of the page contain which.
+
+```mermaid
+flowchart TB
+  Page["FeedPage"]:::client --> Banner["NewPostsButton"]:::client
+  Page --> List["FeedList<br/>(virtualized)"]:::client
+  List --> Card["PostCard"]:::client
+  Card --> Img["PostImage"]:::client
+  Card --> Like["LikeButton"]:::client
+  List --> Sentinel["Sentinel<br/>(loads more)"]:::client
+  Page -.->|"reads and updates"| Store[("Feed store<br/>(normalized)")]:::cache
+  Store -.->|"feed, likes, new posts"| API["API client"]:::service
+  API --> Server(["Server"]):::external
+```
+
+Who owns which data: the **feed store** owns the server data (posts, authors, the feed's order, the cursor, waiting new posts), so every screen agrees. **FeedList** owns only screen details: which posts are drawn, and how tall each one is. **PostCard** gets a post ID and reads that post from the store. The buttons own nothing: they call the store (`toggleLike(postId)`) or show what it holds.
+
+Why a store? One post can show up in many places (the feed, an open post, a pop-up), and that's when a small **store by ID** (normalized) pays off: one copy, so they never disagree. Components keep only small screen-only state, like "is this menu open". See [State and Data on the Client](../building-blocks/client-state.mdx).
+
+## Step 3: Data Model
+
+| State | Shape | Where it lives |
+| --- | --- | --- |
+| Posts | `{ "p-849": { id, authorId, text, image, likeCount, likedByMe } }` | Feed store |
+| Authors | `{ "u-7": { id, name, avatarUrl } }` | Feed store |
+| Feed order | `["p-910", "p-849", ...]`, newest first | Feed store |
+| Paging | `{ cursor: "p-840", hasMore: true, isLoading: false }` | Feed store |
+| Waiting new posts | a list of posts, not shown yet | Feed store |
+| Drawn posts, heights | numbers | FeedList |
+
+The store is **normalized**: each post and each author is stored **once**, in a lookup table by ID, and the feed is just a list of IDs (see [Normalizing data](../building-blocks/client-state.mdx#normalizing-data-store-each-item-once-by-id)).
+
+- **One update, everywhere.** A like changes `posts["p-849"]` once, even if the post is shown in the feed and in an open pop-up.
+- **No duplicates.** If a new page repeats a post, it has the same ID, so it lands in the same entry.
+- **Small redraws.** A card watches only its own post, so liking one post redraws one card, not the whole feed.
+
+## Step 4: Interface (API)
+
+```http
+GET /api/feed?limit=10&cursor=p-850
+
+→ 200 OK
+{
+  "posts": [{
+    "id": "p-849", "text": "Marathon done!",
+    "author": { "id": "u-7", "name": "Maria" },
+    "image": { "url": "https://cdn.example.com/p/849.jpg", "width": 1200, "height": 800, "alt": "Maria at the finish line" },
+    "likeCount": 12, "likedByMe": false
+  }, ...],
+  "nextCursor": "p-840"
+}
+```
+
+The **cursor** is the ID of the last post you have: `cursor=p-850` returns the 10 posts after it, p-849 to p-840, and `nextCursor` is `"p-840"`, the last one sent. `nextCursor: null` means there's nothing more. The author comes **inside** each post, and the client splits them apart as it saves them (normalizing). The image comes with its **width and height**, so we can save space for it before it loads (deep dive 2).
+
+```http
+PUT /api/posts/p-849/like      → 200 OK  { "likeCount": 13, "likedByMe": true }
+DELETE /api/posts/p-849/like   → 200 OK  { "likeCount": 12, "likedByMe": false }
+GET /api/feed/new?since=p-910  → 200 OK  { "posts": [ ... ] }
+```
+
+`PUT` means "set liked to true", not "flip it", so sending it twice does no harm. The last call fetches posts newer than the top one we show (deep dive 4). The server knows who's asking from the login cookie, so no URL ever names the user. See [Cookies, Sessions and JWT](../../system-design/foundations/cookies-sessions-jwt.mdx).
+
+## Step 5: Optimizations and Deep Dives
+
+### 1. Loading more as you scroll
+
+<Callout title="Not great: a scroll listener and page numbers" type="error">
+  The `scroll` event fires many times a second, and each time you measure heights to see if the user is near the bottom. That's slow, and easy to get wrong. Page numbers (`?page=3`) break too: new posts arrive at the top, everything shifts down, and page 3 repeats posts you already saw.
+</Callout>
+
+<Callout title="Okay: IntersectionObserver with page numbers" type="warn">
+  An **`IntersectionObserver`** is a browser API that tells you when an element comes on screen. No measuring, no work while scrolling. But page numbers still give duplicates.
+</Callout>
+
+<Callout title="Best: an observer on a sentinel, a cursor, and a guard" type="success">
+  Put an empty element, the **sentinel**, after the last post. When it comes near the screen, load the next page with the **cursor**. Allow only one request at a time, and stop when there's nothing more.
+</Callout>
+
+```js
+let cursor = "", hasMore = true, isLoading = false; // empty cursor = the first page
+
+async function loadMore() {
+  if (isLoading || !hasMore) return; // never two requests at once
+  isLoading = true;
+  try {
+    const res = await fetch("/api/feed?" + new URLSearchParams({ limit: 10, cursor }));
+    if (!res.ok) throw new Error("HTTP " + res.status);
+    const data = await res.json();
+    addPosts(data.posts);            // save to the store and draw the cards
+    cursor = data.nextCursor;
+    hasMore = data.nextCursor !== null;
+  } catch {
+    showRetryButton();               // keep the posts we have, offer "Try again"
+  } finally {
+    isLoading = false;
+  }
+}
+
+// rootMargin grows the "on screen" area 600 px downward, so loading starts early.
+const observer = new IntersectionObserver((entries) => {
+  if (entries[0].isIntersecting) loadMore();
+}, { rootMargin: "0px 0px 600px 0px" });
+observer.observe(document.querySelector("#feed-end"));
+```
+
+Why a cursor beats page numbers: [Talking to the Server](../building-blocks/talking-to-the-server.mdx). The same feature in React: the [Pagination and Infinite Scroll](../../react/build-it/pagination-and-infinite-scroll.mdx) build-it lesson.
+
+### 2. Smooth scrolling: long lists and images that don't jump
+
+<Callout title="Not great: keep every post in the page" type="error">
+  After half an hour of scrolling, the page holds 1,000 posts, each dozens of elements in the **DOM** (the tree of elements the browser keeps for the page). The browser has more work on every change, memory grows, and scrolling stutters on a phone.
+</Callout>
+
+<Callout title="Okay: virtualization with one fixed height" type="warn">
+  Draw only the posts near the screen, and assume every post is, say, 400 px tall. But posts have different heights (a long text, a tall photo), so posts overlap or leave gaps.
+</Callout>
+
+<Callout title="Best: virtualization that measures each post" type="success">
+  Draw only the posts on screen plus a few above and below. Use a guessed height until a post is drawn, then **measure** its real height and remember it.
+</Callout>
+
+**Virtualization** (also called **windowing**) is like reading a long scroll of paper through a small window: you only need to paint the part behind the window. Empty spacers above and below the drawn posts (say, posts 1 to 40 and 53 onward) keep the page its full height, so the scrollbar still looks right.
+
+Say the trade-offs: the browser's Find (Ctrl+F) can't see posts that aren't drawn, a screen reader only sees the drawn posts, and coming back to a spot means remembering the heights. You'd use a library like TanStack Virtual. See [Making React Apps Fast](../../react/performance/making-react-fast.mdx#long-lists-virtualization).
+
+**Images that don't jump.** Put the API's `width` and `height` on each `<img>`, and the browser saves the right space before the image arrives (see [Fixing layout shift](../../web-fundamentals/quality/web-performance.mdx#fixing-layout-shift-cls)).
+
+`loading="lazy"` waits until the image is near the screen, so the phone doesn't download 50 photos the user may never see. But **don't** lazy-load the first post's image: it's on screen right away, and waiting makes the page feel slower.
+
+### 3. Liking a post instantly
+
+Waiting for the server makes the heart feel broken on a slow network, so use an **optimistic update**: fill the heart and change the count at once, then send `PUT` or `DELETE`. If the request fails, put the old values back (**roll back**) and show a short message. The normalized store makes this one change in one place. The code is in [Optimistic updates, with a rollback](../building-blocks/client-state.mdx#optimistic-updates-with-a-rollback).
+
+**The classic trap:** three fast taps send three requests that can finish in any order, so an old answer can undo the newest tap (the fix is in [When the user taps twice fast](../building-blocks/client-state.mdx#when-the-user-taps-twice-fast)).
+
+### 4. New posts while you read
+
+<Callout title="Not great: push new posts in at the top" type="error">
+  The post you're reading slides down. You lose your place, or tap the wrong post. This also counts against CLS, because the user didn't cause it.
+</Callout>
+
+<Callout title="Okay: reload the whole feed every minute" type="warn">
+  The same jump, plus a lost scroll position and wasted data.
+</Callout>
+
+<Callout title="Best: hold them aside, show a button" type="success">
+  Fetch new posts in the background and keep them aside. Show a **"3 new posts"** button that floats over the top of the feed, so it pushes nothing down. On tap, put the posts at the top and scroll up. The user asked for the change, so nothing moves by surprise.
+</Callout>
+
+How does the page learn about new posts?
+
+- **Polling:** ask `GET /api/feed/new?since=p-910` once a minute. Simple, and a feed doesn't need to be up to the second. Skip the check while the tab is hidden (`document.visibilityState === "hidden"`).
+- **Server-Sent Events (SSE):** the server pushes a small "new posts" message down an open connection. Pick it when updates must arrive within seconds. **WebSockets** (two-way) are more than a feed needs.
+
+See [Polling, WebSockets and SSE](../../system-design/foundations/polling-websockets-sse.mdx) and [Offline, Caching and Real-Time UI](../building-blocks/offline-and-real-time.mdx).
+
+## Sum it up
+
+The whole design, said out loud in under a minute:
+
+> "The feed is a virtualized list that reads from a normalized store. An `IntersectionObserver` on a sentinel loads 10 more posts with a cursor, one request at a time. The API sends each image's width and height, so nothing jumps, and only the first image loads right away. Likes are optimistic, with a rollback. New posts wait behind a 'New posts' button, found by polling. Every post is an `<article>`, and it all works with a keyboard."
+
+## Follow-up questions
+
+<Accordions>
+<Accordion title="The user opens a post, then presses Back. How do they get their place back?">
+
+Keep the feed store in memory while the user looks at the post, so the posts are still there. Save the **ID of the top visible post** (not just a pixel position, which breaks when heights change). On Back, scroll to that post. To survive a full reload, save the ID and the cursor in `sessionStorage` too (browser storage that lasts while the tab is open).
+
+</Accordion>
+<Accordion title="Should the feed be rendered on the server?">
+
+The feed is personal and behind a login, so search engines don't matter. Most apps send a fast **app shell** (header, skeleton posts) and fetch the feed in the browser. Rendering the first few posts on the server shows real content sooner, at the cost of more server work. Everything after that loads in the browser. See [Rendering Strategies](../building-blocks/rendering-strategies.mdx).
+
+</Accordion>
+<Accordion title="How does a screen reader user read the feed?">
+
+Make each post an `<article>` and give the list `role="feed"`. Set `aria-busy="true"` on the feed while posts are being added, and back to `false` when done. Give each post `aria-posinset` (its position) and `aria-setsize` (the total, or `-1` if unknown), so the user hears "post 12" even when virtualization only draws a few. Keep the "New posts" button a real `<button>`.
+
+</Accordion>
+</Accordions>
+
+## What the interviewer expects
+
+<Tabs items={['Mid-level', 'Senior', 'Staff']}>
+<Tab value="Mid-level">
+
+- A component tree and a clear API with a cursor.
+- Infinite scroll with `IntersectionObserver`, a guard against double loads, and an end state.
+- Images with `width` and `height`, and a Like button that updates the screen at once.
+
+</Tab>
+<Tab value="Senior">
+
+- A normalized store, and why it helps.
+- Virtualization with measured heights, and its trade-offs (Find, screen readers, coming back).
+- Optimistic updates **with rollback**, and `PUT`/`DELETE` so repeats are safe.
+- A "new posts" button instead of pushing content down, and polling vs SSE.
+
+</Tab>
+<Tab value="Staff">
+
+- Measuring real users: CLS, slow first screens, slow taps on cheap phones.
+- The first screen (an app shell, or the first posts from the server), and restoring the place after Back.
+- Accessibility of a feed that never ends: `role="feed"`, `aria-busy`, positions.
+
+</Tab>
+</Tabs>
+
+<Callout title="Remember this" type="success">
+  - **Infinite scroll** = an `IntersectionObserver` on a **sentinel**, `rootMargin` to start early, a **cursor**, and a guard against double loads.
+  - **Long lists:** **virtualize**. Draw only the posts near the screen, and measure each post's real height.
+  - **Images:** the server sends **width and height**, so the browser **saves the space**. `loading="lazy"` only below the first screen.
+  - **Likes:** **optimistic update** with **rollback** on failure. `PUT`/`DELETE` set a state, so repeats are harmless.
+  - **New posts:** hold them aside behind a **"New posts" button**. Never push content down under the reader.
+  - **Normalize** the store: each post and author stored **once, by ID**. The feed is a list of IDs.
+</Callout>

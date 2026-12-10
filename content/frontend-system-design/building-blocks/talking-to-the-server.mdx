@@ -1,0 +1,187 @@
+---
+title: "Talking to the Server"
+description: "REST or GraphQL from the client, paging, and live updates for the UI."
+icon: Cable
+---
+
+## The idea
+
+Almost every screen talks to a server: it asks for data, sends changes, and sometimes waits for news. On the client side, four questions come up in every design:
+
+1. **What do the requests look like?** REST or GraphQL.
+2. **How do you get a long list?** A piece at a time: **paging**.
+3. **How does new data reach the screen?** Polling, SSE or WebSockets.
+4. **What if the network misbehaves?** Cancel old requests, retry failed ones, and ignore answers that arrive too late.
+
+Think of ordering at a restaurant. A **set menu** (REST) brings fixed plates, even the sides you don't want. **Build your own plate** (GraphQL) brings exactly what you asked for. Courses come **one at a time** (paging). And you either keep asking the waiter "is it ready?" (polling), or the waiter comes to tell you (a live connection).
+
+Interviews ask about this in Step 4, the interface, and again in the deep dives when the network gets slow or flaky.
+
+## How it works
+
+### REST vs GraphQL, from the client's side
+
+With **REST**, each kind of thing has its own URL (`/posts/42`, `/users/7`), and the **server** decides what each answer contains. Two problems come from that:
+
+- **Over-fetching:** you get more than you need. You want a user's name, and `/users/7` sends back 30 fields. On a slow phone, that's wasted data.
+- **Under-fetching:** one request isn't enough. You fetch the post, then its author, then its comments, **one after another**. Each extra round trip (a request and its answer) adds delay.
+
+With **GraphQL**, there is one URL, and the **client** sends a query that lists exactly the fields it wants, nested: the post, its author's name, its first 3 comments. One request, the exact shape. How it works on the server is on [gRPC and GraphQL](../../system-design/foundations/grpc-and-graphql.mdx).
+
+| | REST | GraphQL |
+| --- | --- | --- |
+| Who decides the shape | The server, per URL | The client, per query |
+| Over-fetching | Common | No: you list the fields |
+| Many round trips | Common | No: one nested query |
+| Caching by the browser | Easy: a `GET` to a URL | Harder: usually a `POST` to one URL |
+| Needs on the client | Just `fetch` | Usually a client library, like Apollo Client |
+| Good for | Most apps, public APIs, pages worth caching | Many screens (web and mobile) that each need different data |
+
+A middle way: a REST endpoint made for **one screen**, like `GET /screens/post/42`, which returns the post, the author and the comments together. This is often called a **BFF** (backend for frontend).
+
+In the interview: "REST by default. GraphQL if many different screens need different slices of the same data."
+
+### Offset vs cursor paging
+
+**Paging** means getting a long list in small pieces, say 20 items at a time.
+
+**Offset paging** says "skip 20, give me the next 20": `GET /posts?offset=20&limit=20`. It's simple, and you can jump to page 7. But in a feed, new posts keep arriving at the top. Say you loaded the 20 newest posts, and then 3 new ones are posted. Everything moves down by 3, so "skip 20" now gives you 3 posts you've already seen. In a list where items get deleted, you skip posts instead.
+
+**Cursor paging** says "give me the 20 posts **after this one**": `GET /posts?cursor=p-81&limit=20`. The **cursor** is a bookmark: the ID of the last item you have. New posts at the top don't change what comes after `p-81`. Each answer carries the next bookmark:
+
+```json
+{
+  "posts": [{ "id": "p-80", "text": "..." }, { "id": "p-79", "text": "..." }],
+  "nextCursor": "p-61"
+}
+```
+
+`"nextCursor": null` means you've reached the end.
+
+| | Offset | Cursor |
+| --- | --- | --- |
+| Request | `?offset=40&limit=20` | `?cursor=p-61&limit=20` |
+| Jump to page 7 | Yes | No, only "next" |
+| New items while you scroll | Duplicates or missed items | No problem |
+| Good for | Tables with page numbers, search results | Feeds, chat history, infinite scroll |
+
+That's why feeds and chats use cursors. The server side (and why big offsets are slow for the database) is on [API Pagination and Versioning](../../system-design/advanced-components/api-pagination-versioning.mdx), and a React version is in [Pagination and Infinite Scroll](../../react/build-it/pagination-and-infinite-scroll.mdx).
+
+### Live updates: polling, SSE and WebSockets
+
+| | How it works | Direction | Delay | Reconnects by itself | Good for |
+| --- | --- | --- | --- | --- | --- |
+| **Polling** | Ask again every few seconds | Client asks | Up to the gap | Not needed: each ask is a new request | Order status, dashboards that can wait |
+| **SSE** (Server-Sent Events) | One open response, the server keeps adding events | Server → client | Instant | Yes, when the connection drops. Not after an error answer | Notifications, live scores, AI answers word by word |
+| **WebSocket** | One open connection, both sides send | Both ways | Instant | **No:** you write it | Chat, games, editing together |
+
+Pick the simplest one that works: polling if a few seconds of delay is fine, **SSE** if only the server sends news, **WebSockets** if the client also sends a lot. The server side and how these scale are on [Polling, WebSockets and SSE](../../system-design/foundations/polling-websockets-sse.mdx).
+
+In the browser, SSE is a few lines with `EventSource`. It reconnects by itself when the connection drops. If the server answers with an error, it stops for good.
+
+```js
+const events = new EventSource("/api/notifications");
+
+events.addEventListener("message", (event) => {
+  const notification = JSON.parse(event.data);
+  showBadge(notification.unreadCount); // your own code
+});
+```
+
+One trap: a browser allows only a few open connections per site, so many tabs that each hold an SSE connection can block each other. HTTP/2 mostly removes this limit. Reconnecting a WebSocket yourself is on [Reconnecting and catching up](./offline-and-real-time.mdx#reconnecting-and-catching-up).
+
+### Answers that arrive out of order, and canceling them
+
+A search box sends a request as you type. You type "c", then "cat". Two requests are on their way, and the network doesn't promise they come back in order:
+
+```mermaid
+sequenceDiagram
+  participant UI as Search box
+  participant Server
+  UI->>Server: search "c"
+  UI->>Server: search "cat"
+  Server-->>UI: results for "cat"
+  Server-->>UI: results for "c" (late)
+  Note over UI: Now shows "c" results under "cat"
+```
+
+This is a **race condition**: the result depends on which answer wins the race. The fix is to **cancel** the old request when a new one starts, with an `AbortController`:
+
+```js
+let controller = null;
+
+async function search(text) {
+  controller?.abort(); // cancel the previous search, if there is one
+  controller = new AbortController();
+
+  try {
+    const url = "/api/search?q=" + encodeURIComponent(text);
+    const response = await fetch(url, { signal: controller.signal });
+    showResults(await response.json());
+  } catch (error) {
+    if (error.name === "AbortError") return; // we canceled it on purpose
+    showError();
+  }
+}
+```
+
+Canceling also stops the browser downloading an answer nobody needs. When a request can't be canceled, give each one a number and ignore any answer that isn't from the latest. Also **debounce** the box (wait until typing pauses, say 300 ms) so you send fewer requests: see [Debounce and Throttle](../../javascript/write-your-own/debounce-and-throttle.mdx). The React version is on [Fetching Data](../../react/data-and-state/fetching-data.mdx#race-conditions).
+
+Careful: `abort()` only stops the **browser** from waiting. A canceled `POST` may still have reached the server and been saved.
+
+### Retrying with backoff
+
+A request can fail because the network blinked. Trying again often works, but do it carefully:
+
+- **Retry only what's safe to repeat.** Reading (`GET`) is safe. Sending a payment twice is not, unless the server can spot a repeat. See [Idempotency](../../system-design/messaging/idempotency.mdx).
+- **Retry only errors that might go away:** no network, `5xx` server errors (codes 500 to 599), and `429 Too Many Requests` (wait as long as its `Retry-After` header says). Don't retry `400`, `401`, `403` or `404`: the answer won't change.
+- **Wait longer each time** (1 s, 2 s, 4 s...), called **exponential backoff**, and add a random extra, called **jitter**. Without it, a million phones that failed at the same moment all retry at the same moment, and knock the server over again.
+- **Stop after a few tries**, and show an error with a Retry button.
+
+```js
+async function fetchWithRetry(url, tries = 3) {
+  for (let attempt = 1; attempt <= tries; attempt++) {
+    try {
+      const response = await fetch(url);
+      // Success, or an error that retrying won't fix (like 404): stop here.
+      if (response.status < 500 && response.status !== 429) return response;
+      if (attempt === tries) return response;
+    } catch (error) {
+      if (attempt === tries) throw error; // still no network after the last try
+    }
+    // Wait 1 s, then 2 s, then 4 s..., plus up to 1 s of jitter.
+    const delay = 1000 * 2 ** (attempt - 1) + Math.random() * 1000;
+    await new Promise((resolve) => setTimeout(resolve, delay));
+  }
+}
+```
+
+Use it for `GET` requests. A fuller version would also wait as long as a `Retry-After` header asks. More on the idea in [Retries, Backoff and Timeouts](../../system-design/messaging/retries-backoff-timeouts.mdx). Libraries like TanStack Query retry failed reads for you.
+
+## Common mistakes
+
+- **Offset paging for a feed.** New posts shift everything down, so the user sees posts twice. Use a cursor.
+- **Showing whichever answer arrives last.** An old, slow answer overwrites the new one. Cancel old requests, or ignore answers that aren't from the latest.
+- **Thinking `abort()` undoes the request.** It only stops the browser waiting. The server may have done the work.
+- **Retrying everything, right away, forever.** Retry only safe requests and errors that can pass, with backoff, jitter and a limit.
+- **WebSockets for one-way news.** If only the server sends, SSE is simpler, and it reconnects by itself when the connection drops.
+- **Picking GraphQL "because it's modern".** It costs easy HTTP caching and adds a client library. Say why the screens need it.
+
+## In the interview
+
+**Likely question:** "How would the client of a search page talk to the server?"
+
+> "A REST `GET` with the search text in the URL, so the answers are easy to cache. As the user types, I debounce, so I only send a request when typing pauses. When a new request starts, I cancel the old one with an `AbortController`, so a slow old answer can never overwrite a newer one. Results come 20 at a time: page numbers for a results table, or a cursor if it's an infinite list that can change while you scroll. If a request fails with a network error or a 5xx, I retry a couple of times with exponential backoff and jitter, then show an error with a Retry button."
+
+**Likely follow-up:** "Why do feeds use cursors instead of page numbers?"
+
+**Answer:** "Because new posts keep arriving at the top. With an offset, 'skip 20' then points at different posts than a moment ago, so the user sees some twice or misses some. A cursor says 'after this post', which doesn't move when new posts arrive. The cost is that you can't jump to page 7, but nobody does that in a feed."
+
+<Callout title="Remember this" type="success">
+  - **REST:** the server picks the shape, so **over-fetching** (too much) and **under-fetching** (too many trips). Easy to cache.
+  - **GraphQL:** the client asks for **exact fields in one query**. Harder to cache. Use it when many screens need different data.
+  - **Offset** paging allows page numbers but **shifts** when items are added. **Cursor** = "after this one": right for **feeds and chat**.
+  - **Polling** if delay is fine, **SSE** for server → client (reconnects by itself after a drop), **WebSockets** for both ways.
+  - **Race condition:** an old answer arrives last. **Cancel** with `AbortController`, or ignore all but the latest.
+  - **Retry** only safe requests and errors that can pass (network, 5xx, 429), with **exponential backoff + jitter** and a limit.
+</Callout>

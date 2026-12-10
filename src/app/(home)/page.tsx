@@ -1,13 +1,16 @@
 import Link from 'next/link';
 import { flattenTree } from 'fumadocs-core/page-tree';
 import {
+  AppWindow,
   Atom,
   Binary,
   Bot,
   Boxes,
   BrainCircuit,
+  Clock,
   FileCode,
   GitBranch,
+  Globe,
   Network,
   type LucideIcon,
 } from 'lucide-react';
@@ -15,82 +18,90 @@ import { getTrackFolder, source, type Track } from '@/lib/source';
 import { TrackProgress } from '@/components/track-progress';
 import { ResetProgressButton } from '@/components/reset-progress-button';
 import { TrackCardAction } from '@/components/track-card-action';
+import { formatReadingTime, wordsOnPages, WORDS_PER_MINUTE } from '@/lib/reading-time';
 
-/** The tracks shown on the home page, in the owner's chosen order, each with a line on what's in it. */
-const TRACK_CARDS: { track: Track; title: string; about: string; icon: LucideIcon; iconClass: string }[] = [
+/**
+ * The tracks shown on the home page, four to a row: the core four first (DSA, JavaScript, System Design,
+ * Low-Level Design), then the rest, and the newest last.
+ */
+const TRACK_CARDS: { track: Track; title: string; icon: LucideIcon; iconClass: string }[] = [
   {
     track: 'dsa',
     title: 'DSA',
-    about: 'The patterns behind the problems, from arrays to dynamic programming. Every solution in JavaScript, mapped to the NeetCode 150.',
     icon: Binary,
     iconClass: 'bg-amber-500/10 text-amber-700',
   },
   {
     track: 'javascript',
     title: 'JavaScript',
-    about: 'Closures, this, prototypes, the event loop and promises, with guess-the-output puzzles and polyfills to write yourself.',
     icon: FileCode,
     iconClass: 'bg-yellow-500/15 text-yellow-700',
   },
   {
     track: 'system-design',
     title: 'System Design',
-    about: 'A plan for the round, the building blocks from caching to consensus, and 30 classic questions like Uber, WhatsApp and YouTube.',
     icon: Network,
     iconClass: 'bg-indigo-500/10 text-indigo-600',
   },
   {
     track: 'low-level-design',
     title: 'Low-Level Design',
-    about: 'OOP, SOLID and design patterns, then 20 practice problems, from a parking lot and an elevator to Splitwise and chess.',
     icon: Boxes,
     iconClass: 'bg-teal-500/10 text-teal-700',
   },
   {
     track: 'react',
     title: 'React',
-    about: 'Hooks, rendering, state and performance, plus machine-coding tasks to build and predict-the-output puzzles.',
     icon: Atom,
     iconClass: 'bg-cyan-500/10 text-cyan-700',
   },
   {
     track: 'git',
     title: 'Git',
-    about: 'The everyday commands, branching, merging and rebasing, and how to undo almost anything.',
     icon: GitBranch,
     iconClass: 'bg-orange-500/10 text-orange-700',
   },
   {
     track: 'ai-engineering',
     title: 'AI Engineering',
-    about: 'A deep dive, from how LLMs work to prompting, RAG, agents, evals and shipping AI apps, with code in JavaScript and Python.',
     icon: BrainCircuit,
     iconClass: 'bg-violet-500/10 text-violet-700',
   },
   {
     track: 'ai-interviews',
     title: 'AI Interviews',
-    about: 'The questions AI engineer interviews ask, AI system design and coding rounds, with crisp answers to give.',
     icon: Bot,
     iconClass: 'bg-rose-500/10 text-rose-700',
   },
+  {
+    track: 'web-fundamentals',
+    title: 'Web Fundamentals',
+    icon: Globe,
+    iconClass: 'bg-sky-500/10 text-sky-700',
+  },
+  {
+    track: 'frontend-system-design',
+    title: 'Frontend System Design',
+    icon: AppWindow,
+    iconClass: 'bg-fuchsia-500/10 text-fuchsia-700',
+  },
 ];
 
-/** A track's pages in sidebar order, with their titles. Links to other places (the canvas, NeetCode) are left out. */
-function lessonsOf(track: Track) {
+/** A track's pages in sidebar order. Links to other places (the canvas, NeetCode) are left out. */
+function pagesOf(track: Track) {
   const folder = getTrackFolder(track);
   if (!folder) return [];
   const pagesByUrl = new Map(source.getPages().map((page) => [page.url, page]));
   return flattenTree([folder]).flatMap((item) => {
     const page = pagesByUrl.get(item.url);
-    return page ? [{ url: page.url, title: page.data.title }] : [];
+    return page ? [page] : [];
   });
 }
 
 export default function HomePage() {
 
   return (
-    <main className="relative mx-auto w-full max-w-5xl px-4 py-16 md:py-24">
+    <main className="relative mx-auto w-full max-w-6xl px-4 py-16 md:py-24">
       {/* Soft color glow behind the title */}
       <div
         aria-hidden
@@ -105,38 +116,55 @@ export default function HomePage() {
           </span>
         </h1>
         <p className="mx-auto mt-4 max-w-2xl text-fd-muted-foreground md:text-lg">
-          Eight tracks, from data structures to AI engineering, each written for the interview, with a summary to
+          Ten tracks, from data structures to AI engineering, each written for the interview, with a summary to
           remember at the end of every lesson. Your progress is saved in this browser, no sign-up needed.
         </p>
       </section>
 
-      {/* Two cards per row; one per row on phones. */}
-      <section className="mx-auto mt-16 grid max-w-4xl gap-4 md:grid-cols-2">
-        {TRACK_CARDS.map(({ track, title, about, icon: Icon, iconClass }) => {
-          const lessons = lessonsOf(track);
+      {/* Four cards per row on laptops, two on tablets, one on phones. */}
+      <section className="mt-14 grid gap-4 sm:grid-cols-2 lg:grid-cols-4">
+        {TRACK_CARDS.map(({ track, title, icon: Icon, iconClass }) => {
+          const pages = pagesOf(track);
+          const lessons = pages.map((page) => ({ url: page.url, title: page.data.title }));
           const pageUrls = lessons.map((lesson) => lesson.url);
+          // Worked out from the words on every page, when the site is built: see lib/reading-time.ts.
+          const words = wordsOnPages(pages);
           return (
             // The whole card opens the track (the title link stretches over it).
             // The buttons sit above that link, so each can be clicked on its own.
             <div
               key={track}
-              className="group relative flex flex-col rounded-2xl border bg-fd-card p-6 shadow-sm transition hover:border-fd-primary/40 hover:shadow-md"
+              className="group relative flex flex-col rounded-xl border bg-fd-card p-4 shadow-sm transition hover:border-fd-primary/40 hover:shadow-md"
             >
-              <div className="flex items-center gap-3">
-                <span className={`rounded-xl p-2.5 ${iconClass}`}>
-                  <Icon className="size-5" />
+              <div className="flex items-center gap-2.5">
+                <span className={`shrink-0 rounded-lg p-2 ${iconClass}`}>
+                  <Icon className="size-4" />
                 </span>
-                <h2 className="text-lg font-semibold transition-colors group-hover:text-fd-primary">
-                  <Link href={`/learn/${track}`} className="after:absolute after:inset-0 after:rounded-2xl">
-                    {title}
-                  </Link>
-                </h2>
-                <span className="ml-auto shrink-0 text-xs text-fd-muted-foreground">{lessons.length} lessons</span>
+                <div className="min-w-0">
+                  <h2 className="text-[15px] font-semibold leading-snug transition-colors group-hover:text-fd-primary">
+                    <Link href={`/learn/${track}`} className="after:absolute after:inset-0 after:rounded-xl">
+                      {title}
+                    </Link>
+                  </h2>
+                  <p className="text-xs text-fd-muted-foreground">
+                    {lessons.length} lessons
+                    <span aria-hidden className="mx-1.5">
+                      ·
+                    </span>
+                    <span
+                      title={`About ${formatReadingTime(words)} of reading: ${words.toLocaleString('en-US')} words at ${WORDS_PER_MINUTE} words a minute, the average adult reading speed (Brysbaert, 2019). Working through the code and practice takes longer.`}
+                    >
+                      {/* Inline, and 0.125em below the baseline: an icon as tall as the text then sits centered on the digits. */}
+                      <Clock className="mr-1 inline-block size-3 align-[-0.125em]" aria-hidden />
+                      <span className="sr-only">Reading time: </span>
+                      {formatReadingTime(words)}
+                    </span>
+                  </p>
+                </div>
               </div>
-              <p className="mt-3 text-sm leading-relaxed text-fd-muted-foreground">{about}</p>
               <div className="mt-auto">
                 <TrackProgress pageUrls={pageUrls} trackName={title} />
-                <div className="relative z-10 mt-4 flex items-center justify-between gap-3">
+                <div className="relative z-10 mt-2.5 flex items-center justify-between gap-2">
                   <TrackCardAction
                     lessons={lessons}
                     revisionUrl={lessons.find((lesson) => lesson.url.endsWith('/revision'))?.url}
