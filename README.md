@@ -85,6 +85,9 @@ npm run dev          # http://localhost:3000
 | `npm run lint`        | ESLint                                                          |
 | `npm run progress`    | Rebuilds `PROGRESS.md` from the sidebar and each page's `planned` flag |
 | `npm run revision`    | Rebuilds every track's last-minute revision page                |
+| `npm run diagrams`    | Draws every Mermaid diagram ahead of time, as SVG files in `src/generated/diagrams` |
+
+Diagrams are drawn before the site is built, so readers don't download Mermaid and pages don't jump when a diagram appears. After adding or changing a diagram, run `npm run diagrams` and commit the new files. It uses the Chrome installed on your computer (or `CHROME_PATH`) and needs Node.js 22.18 or newer. A diagram that hasn't been drawn still works: the reader's browser draws it, and the build log names it. `npm run diagrams -- --check` lists any that are missing.
 
 ## Project structure
 
@@ -102,7 +105,8 @@ src/
   app/                the home page, each track's lesson pages, and the drawing boards
   components/         lesson page, Run button and playground, diagrams, progress, search
   lib/                content source, sections, progress, the playground's runner
-scripts/              revision pages, PROGRESS.md, MDX checks
+  generated/diagrams/ every diagram, drawn ahead of time by npm run diagrams
+scripts/              revision pages, PROGRESS.md, diagrams, MDX checks
 docs/screenshots/     the screenshots in this README
 ```
 

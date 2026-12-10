@@ -6,6 +6,7 @@ import { Callout } from 'fumadocs-ui/components/callout';
 import { getMDXComponents } from '@/components/mdx';
 import { MarkAsDone } from '@/components/mark-as-done';
 import { ReadingProgress } from '@/components/reading-progress';
+import { RememberVisit } from '@/components/remember-visit';
 import { getNextLesson, source, type Track } from '@/lib/source';
 import { getSection } from '@/lib/sections';
 
@@ -31,6 +32,7 @@ export function LessonPage({ slugs }: { slugs: string[] }) {
       footer={{ enabled: false }}
       tableOfContent={{ header: <ReadingProgress /> }}
     >
+      <RememberVisit track={page.slugs[0]} pageUrl={page.url} />
       <span
         className={`inline-flex w-fit items-center gap-1.5 rounded-full px-3 py-1 text-xs font-medium ${section.className}`}
       >

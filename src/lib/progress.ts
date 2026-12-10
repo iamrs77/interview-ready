@@ -77,3 +77,46 @@ export function setPageDone(pageUrl: string, done: boolean) {
   }
   window.dispatchEvent(new Event(CHANGE_EVENT));
 }
+
+// The last lesson opened in each track, for "Continue" on the home page. Saved in this browser only too.
+const VISITED_KEY = 'interview-ready:last-visited';
+
+function readVisited(): string {
+  try {
+    return localStorage.getItem(VISITED_KEY) ?? '{}';
+  } catch {
+    return '{}';
+  }
+}
+
+function parseVisited(raw: string): Record<string, string> {
+  try {
+    const value: unknown = JSON.parse(raw);
+    if (!value || typeof value !== 'object' || Array.isArray(value)) return {};
+    return Object.fromEntries(
+      Object.entries(value)
+        .filter((entry): entry is [string, string] => typeof entry[1] === 'string')
+        .map(([track, url]) => [track, MOVED_PAGES[url] ?? url]),
+    );
+  } catch {
+    return {};
+  }
+}
+
+/** The last lesson opened in each track: { 'system-design': '/learn/system-design/caching/redis', ... }. */
+export function useLastVisited(): Record<string, string> {
+  const raw = useSyncExternalStore(subscribe, readVisited, () => '{}');
+  return useMemo(() => parseVisited(raw), [raw]);
+}
+
+export function setLastVisited(track: string, pageUrl: string) {
+  const visited = parseVisited(readVisited());
+  if (visited[track] === pageUrl) return;
+  visited[track] = pageUrl;
+  try {
+    localStorage.setItem(VISITED_KEY, JSON.stringify(visited));
+  } catch {
+    // Storage can be blocked (private mode). Continue just starts from the beginning.
+  }
+  window.dispatchEvent(new Event(CHANGE_EVENT));
+}
