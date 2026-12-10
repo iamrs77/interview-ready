@@ -1,0 +1,194 @@
+---
+title: "Relationships and the ER Model"
+description: "One-to-one, one-to-many and many-to-many, and turning a diagram into tables."
+icon: Network
+---
+
+## The idea
+
+Before building tables, designers draw the data: the **things** to store, the **facts** about each one, and how the things **connect**. That drawing is an **ER diagram** (entity-relationship diagram).
+
+Think of a school. Each student has one ID card: **one-to-one**. One class teacher has many students: **one-to-many**. Students take many subjects, and each subject has many students: **many-to-many**. That last one needs a register that lists every student-subject pair. These three kinds are the relationship's **cardinality**: how many on each side.
+
+Interviews ask you to explain the three kinds with examples, to say how a many-to-many is stored, and sometimes to sketch the tables for a small app.
+
+The examples use the [sample database](../index.mdx#the-sample-database), plus a few new tables made on this page.
+
+## How it works
+
+### Entities and attributes
+
+- An **entity** is a thing you store data about: an employee, a department, a customer, an order. Each becomes a **table**.
+- An **attribute** is a fact about it: a name, a salary, a city. Each becomes a **column**.
+- A **relationship** is how two entities connect: an employee *works in* a department. It becomes a **foreign key** (a column that points to another table's key).
+
+Interviews sometimes ask about the kinds of attributes:
+
+| Kind | Meaning | Example | In the tables |
+| --- | --- | --- | --- |
+| **Key** | Picks out one entity | an employee's `id` | The primary key |
+| **Composite** | Made of smaller parts | an address: street, city, postal code | One column per part |
+| **Multi-valued** | Can have several values | an employee's phone numbers | Its own table, one row per phone |
+| **Derived** | Can be worked out from other attributes | years at the company, from `hire_date` | Not stored: work it out in the query |
+
+### One-to-one
+
+Each employee gets at most one laptop, and each laptop belongs to at most one employee. Store it as a foreign key with `UNIQUE`:
+
+```sql
+CREATE TABLE laptops (
+  id          INTEGER PRIMARY KEY,
+  serial_no   TEXT NOT NULL,
+  employee_id INTEGER UNIQUE REFERENCES employees(id)
+);
+
+INSERT INTO laptops (id, serial_no, employee_id) VALUES
+  (1, 'LT-100', 1),
+  (2, 'LT-200', 2);
+
+INSERT INTO laptops (id, serial_no, employee_id)
+VALUES (3, 'LT-300', 1);   -- a second laptop for Asha
+```
+
+```text
+ERROR:  duplicate key value violates unique constraint "laptops_employee_id_key"
+DETAIL:  Key (employee_id)=(1) already exists.
+```
+
+The `UNIQUE` is what makes it one-to-one. Without it, Asha could have many laptops, and that's one-to-many. One-to-one tables are often used to split off optional or private details, like bank details kept in a separate table that fewer people can read.
+
+### One-to-many: departments and employees
+
+One department has many employees, and each employee is in at most one department. The foreign key goes on the **many** side: `employees.department_id`.
+
+```sql
+SELECT d.name AS department, COUNT(e.id) AS employees
+FROM departments d
+LEFT JOIN employees e ON e.department_id = d.id
+GROUP BY d.id, d.name
+ORDER BY d.id;
+```
+
+| department | employees |
+| --- | --- |
+| Engineering | 4 |
+| Sales | 3 |
+| Marketing | 2 |
+| HR | 0 |
+
+"Many" includes zero: HR has none. The sample has two more one-to-many relationships: customers and their orders (`orders.customer_id`), and managers and their staff (`employees.manager_id`, which points back into the same table).
+
+Never put the list on the "one" side, like a `departments.employee_ids` column holding `'2,3,4'`. The database can't join, index or check a list inside a cell, and it breaks [first normal form](./normalization.mdx).
+
+### Many-to-many: employees and projects
+
+An employee can work on many projects, and a project has many employees. A foreign key on either side can't hold that: an `employees.project_id` column allows only one project per person. The fix is a third table in the middle, the **joining table** (also called a junction or bridge table), with one row per pair:
+
+```sql
+CREATE TABLE projects (
+  id   INTEGER PRIMARY KEY,
+  name TEXT NOT NULL
+);
+
+CREATE TABLE employee_projects (
+  employee_id INTEGER NOT NULL REFERENCES employees(id),
+  project_id  INTEGER NOT NULL REFERENCES projects(id),
+  hours       INTEGER NOT NULL,
+  PRIMARY KEY (employee_id, project_id)
+);
+
+INSERT INTO projects (id, name) VALUES
+  (1, 'Website'),
+  (2, 'Mobile App'),
+  (3, 'Ad Campaign');
+
+INSERT INTO employee_projects (employee_id, project_id, hours) VALUES
+  (2, 1, 10),
+  (3, 1, 20),
+  (3, 2, 15),
+  (4, 2, 25),
+  (7, 3, 5),
+  (8, 3, 30),
+  (9, 3, 20);
+```
+
+Each row says "this employee works on this project, this many hours a week". It has a foreign key to each side, and the pair is its [composite primary key](./keys-and-constraints.mdx), so the same pair can't be added twice. `hours` lives here, not in `employees` or `projects`, because it's a fact about the **pair**.
+
+To read it, join through the middle table:
+
+```sql
+SELECT p.name AS project, e.name AS employee, ep.hours
+FROM employee_projects ep
+JOIN employees e ON e.id = ep.employee_id
+JOIN projects p ON p.id = ep.project_id
+ORDER BY p.name, e.name;
+```
+
+| project | employee | hours |
+| --- | --- | --- |
+| Ad Campaign | Gabe | 5 |
+| Ad Campaign | Hana | 30 |
+| Ad Campaign | Ivan | 20 |
+| Mobile App | Chen | 15 |
+| Mobile App | Divya | 25 |
+| Website | Ben | 10 |
+| Website | Chen | 20 |
+
+Chen is on two projects, and Website has two people: "many" on both sides.
+
+### From an ER diagram to tables
+
+Here is the sample database, with the projects added, as an ER diagram:
+
+```mermaid
+erDiagram
+  DEPARTMENTS |o--o{ EMPLOYEES : "has"
+  EMPLOYEES |o--o{ EMPLOYEES : "manages"
+  EMPLOYEES ||--o{ EMPLOYEE_PROJECTS : "works on"
+  PROJECTS ||--o{ EMPLOYEE_PROJECTS : "has"
+  CUSTOMERS ||--o{ ORDERS : "places"
+```
+
+How to read the line ends: two bars mean **exactly one**, a bar and a circle mean **zero or one**, and a circle with a crow's foot (three prongs) means **zero or more**. So a department has zero or more employees (HR has none), and an employee has zero or one department (Jo has none). Each order has exactly one customer, and a customer has zero or more orders (Vik has none).
+
+To turn a diagram into tables:
+
+| In the diagram | In the tables |
+| --- | --- |
+| An entity | A table |
+| An attribute | A column |
+| The key attribute | The primary key |
+| A multi-valued attribute | Its own table, with a foreign key back |
+| One-to-one | A foreign key with `UNIQUE`, on either side |
+| One-to-many | A foreign key on the "many" side |
+| Many-to-many | A joining table with two foreign keys |
+
+One more term: a **weak entity** can't be identified on its own, like "line 2" of an order. Its key includes its parent's key: `(order_id, line_no)`.
+
+## Common mistakes
+
+- **"A many-to-many can be stored with a foreign key."** A foreign key holds one value. You need a joining table.
+- **"The foreign key goes on the 'one' side."** It goes on the **many** side: each employee stores its one department.
+- **A list in a cell**, like `'2,3,4'`. The database can't join it, index it or check it. Use one row per item.
+- **"One-to-one is just a foreign key."** Without `UNIQUE`, it's one-to-many.
+- **No composite key on the joining table.** Then Chen can be added to Website twice, and every count comes out wrong.
+- **Storing derived values**, like years at the company. They go out of date. Work them out in the query.
+
+## In the interview
+
+When asked to design tables, name the entities first, then each relationship and its kind, then where each key goes.
+
+> "An ER model describes entities, their attributes, and the relationships between them. Each entity becomes a table and each attribute a column. One-to-one is a foreign key with a UNIQUE constraint. One-to-many puts the foreign key on the many side, so each employee row stores its department_id. Many-to-many needs a joining table, like employee_projects, with a foreign key to each side and the pair as its composite primary key. Facts about the pair, like hours on a project, go in that joining table."
+
+**Likely follow-up:** "Why not store a comma-separated list of project IDs in the employee row?"
+
+**Answer:** "Because the database can't work with it: no foreign key check, no index, and no join without string tricks. Finding everyone on project 2 becomes a slow text search, and removing one project means editing text. A joining table keeps one fact per row."
+
+<Callout title="Remember this" type="success">
+  - **Entity** → table, **attribute** → column, **relationship** → foreign key.
+  - **One-to-one**: a foreign key plus **`UNIQUE`**.
+  - **One-to-many**: the foreign key goes on the **many** side (`employees.department_id`).
+  - **Many-to-many**: a **joining table** with two foreign keys and a **composite primary key**.
+  - Facts about a **pair**, like hours on a project, live in the joining table.
+  - **Multi-valued** attribute → its own table. **Derived** attribute → work it out, don't store it.
+</Callout>

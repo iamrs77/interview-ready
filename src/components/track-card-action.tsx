@@ -27,10 +27,11 @@ export function TrackCardAction({
   return (
     <Link
       href={target.lesson.url}
-      className="inline-flex items-center gap-1.5 rounded-lg bg-fd-primary px-2.5 py-1 text-[13px] font-medium text-fd-primary-foreground shadow-sm transition hover:bg-fd-primary/90"
+      className="inline-block rounded-lg bg-fd-primary px-2.5 py-1 text-[13px] font-medium text-fd-primary-foreground shadow-sm transition hover:bg-fd-primary/90"
     >
       {target.label}
-      <ArrowRight className="size-3.5" />
+      {/* Inline, as tall as the text and 0.125em below the baseline: centered on the letters (as the clock on the cards). */}
+      <ArrowRight className="ml-1 inline-block size-[1em] align-[-0.125em]" aria-hidden />
     </Link>
   );
 }

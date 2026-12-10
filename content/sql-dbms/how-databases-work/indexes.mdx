@@ -1,0 +1,211 @@
+---
+title: "Indexes"
+description: "How a B-tree index finds rows fast, clustered vs non-clustered, and when an index hurts."
+icon: ListOrdered
+---
+
+## The idea
+
+A thick textbook has an **index at the back**: "joins, page 214". Without it, you'd turn every page to find one topic. With it, you look up the word, jump to the page, and you're done.
+
+A database **index** works the same way. It's a separate, **sorted** list of the values in one or more columns, and each value points to the row it came from. Without an index, the database must read **every row** to find a match. This is called a **full table scan**.
+
+Indexes are among the most asked interview topics: what they speed up, what they cost, clustered vs non-clustered, and why the column order matters in a multi-column index.
+
+The examples use the [sample database](../index.mdx#the-sample-database). For how indexes work at system scale, see the System Design lesson on [Indexes](../../system-design/databases/indexes.mdx).
+
+## How it works
+
+### Creating an index
+
+```sql
+CREATE INDEX idx_employees_name ON employees (name);
+
+SELECT id, name, salary
+FROM employees
+WHERE name = 'Gabe';
+```
+
+| id | name | salary |
+| --- | --- | --- |
+| 7 | Gabe | 95000 |
+
+The query is the same with or without the index. You never name the index in a query: the database decides by itself whether to use it. It also keeps the index up to date on every `INSERT`, `UPDATE` and `DELETE`.
+
+Some indexes come for free. A `PRIMARY KEY` or `UNIQUE` column gets one automatically. A **foreign key** column ([Keys and Constraints](../dbms-basics/keys-and-constraints.mdx)), like `employees.department_id`, does not in PostgreSQL, so add one yourself. MySQL creates it for you.
+
+### A B-tree in plain words
+
+Almost every SQL database uses a **B-tree** as its normal index: a short, wide, **sorted tree**. The top box (the **root**) says which way to go. The bottom boxes (the **leaves**) hold the sorted values, each with a pointer to its row. Here's the index on `name`, made tiny:
+
+```mermaid
+flowchart TB
+  Root["Root<br/>splits at D and H"]
+  Root -->|"A to C"| L1["Asha, Ben, Chen"]
+  Root -->|"D to G"| L2["Divya, Eli, Fatima, Gabe"]
+  Root -->|"H and later"| L3["Hana, Ivan, Jo"]
+  L2 -->|"pointer"| Row["Row 7<br/>Gabe, salary 95000"]
+```
+
+To find Gabe: the root says "D to G", so go to the middle leaf, find Gabe, and follow the pointer to the row.
+
+In a real index, each box is a **page** (a small block of disk, 8 KB in PostgreSQL) holding hundreds of values. So a tree only 3 or 4 levels deep covers millions of rows, and finding any value takes **a few steps**, not millions.
+
+### B-tree vs B+ tree, and hash indexes
+
+Two close relatives come up in interviews:
+
+- A **B+ tree** keeps **all the values in the leaves**, and each leaf links to the next one, in order. So a range like `salary BETWEEN 80000 AND 100000` finds the first value, then just walks along the leaves. In a plain **B-tree**, values can also sit in the upper boxes, so a range has to climb up and down the tree. Most databases use B+ trees, even when they call them "B-tree indexes".
+- A **hash index** turns each value into a number (a **hash**) and jumps straight to it. It only helps `=`: no ranges and no sorting, because a hash keeps no order.
+
+### What it speeds up, and what it costs
+
+Because the values are sorted, a B-tree helps with:
+
+| Clause | Example | Why the index helps |
+| --- | --- | --- |
+| `WHERE` | `WHERE name = 'Gabe'`, `WHERE salary BETWEEN 80000 AND 100000` | Jumps straight to the value or the start of the range |
+| `JOIN` | `JOIN orders ON orders.customer_id = customers.id` | An index on `orders.customer_id` finds each customer's orders without reading all orders |
+| `ORDER BY` | `ORDER BY hire_date LIMIT 3` | The index is already in order, so there's nothing to sort |
+
+It isn't free:
+
+- **Slower writes.** Every `INSERT` must add to every index, and an `UPDATE` that changes an indexed column must change that index too. A table with five indexes means up to six places to write.
+- **More space.** An index can take nearly as much space as the table itself.
+
+So index the columns your main queries filter, join or sort by. Not every column.
+
+### Clustered vs non-clustered
+
+The two kinds differ in **where the rows live**.
+
+- A **clustered index** *is* the table: the rows themselves are stored inside it, sorted by the key. Think of a dictionary: the entries are the content, already in order. Rows can be stored in only one order, so there's **one clustered index per table**.
+- A **non-clustered index** is a separate structure: sorted keys, each with a pointer to the row. That's the index at the back of a textbook. A table can have **many**.
+
+| | Clustered | Non-clustered |
+| --- | --- | --- |
+| Holds | The rows themselves, sorted by the key | The key, plus a pointer to the row |
+| How many per table | One | Many |
+| Everyday example | A dictionary | The index at the back of a book |
+| Best for | Ranges on the key, like `WHERE id BETWEEN 100 AND 200` | Finding a few rows by another column |
+
+Each database does it differently, and interviewers like to ask:
+
+- **MySQL:** the primary key is always the clustered index.
+- **SQL Server:** the primary key is clustered by default, but you can pick another column.
+- **PostgreSQL:** none; the rows are stored in no order, and every index is separate.
+
+### Multi-column indexes: why the order matters
+
+An index can cover more than one column:
+
+```sql
+CREATE INDEX idx_employees_dept_salary ON employees (department_id, salary);
+```
+
+It's sorted by `department_id` first, then by `salary` **inside** each department, like a phone book sorted by last name, then first name. This query shows the order the index keeps:
+
+```sql
+SELECT department_id, salary, name
+FROM employees
+ORDER BY department_id, salary;
+```
+
+| department_id | salary | name |
+| --- | --- | --- |
+| 1 | 95000 | Chen |
+| 1 | 95000 | Divya |
+| 1 | 120000 | Ben |
+| 1 | 150000 | Asha |
+| 2 | 70000 | Fatima |
+| 2 | 90000 | Eli |
+| 2 | 95000 | Gabe |
+| … | … | … |
+
+(7 of the 10 rows.) Department 2's salaries sit together, in order. So "department 2, earning over 80,000" is one short slice of the index:
+
+```sql
+SELECT name, salary
+FROM employees
+WHERE department_id = 2 AND salary > 80000
+ORDER BY salary;
+```
+
+| name | salary |
+| --- | --- |
+| Eli | 90000 |
+| Gabe | 95000 |
+
+But "salary over 80,000" **on its own** is scattered: four rows in department 1, two in department 2. The index can't jump to them, just as a phone book can't find everyone whose first name is Ravi. This is the **leftmost prefix rule**: an index on `(a, b)` helps queries on `a`, or on `a` and `b`, and usually not on `b` alone.
+
+| Query | Uses the `(department_id, salary)` index? |
+| --- | --- |
+| `WHERE department_id = 2` | Yes |
+| `WHERE department_id = 2 AND salary > 80000` | Yes |
+| `WHERE department_id = 2 ORDER BY salary` | Yes, and no sorting needed |
+| `WHERE salary > 80000` | Usually no: the first column is missing |
+
+Rule of thumb: put the columns you match with `=` first, and the column for a range or `ORDER BY` last.
+
+### Covering indexes
+
+If the index holds **every column a query needs**, the database answers from the index alone, without reading the table. That's a **covering index**. The `(department_id, salary)` index covers this query:
+
+```sql
+SELECT salary
+FROM employees
+WHERE department_id = 2
+ORDER BY salary;
+```
+
+| salary |
+| --- |
+| 70000 |
+| 90000 |
+| 95000 |
+
+To cover `name` too, without making it part of the sort order, PostgreSQL and SQL Server let you carry it along with `INCLUDE`:
+
+```sql
+CREATE INDEX idx_employees_dept_salary_name
+ON employees (department_id, salary) INCLUDE (name);
+```
+
+In a query plan, a covering index shows up as an **Index Only Scan**. See [Reading a Query Plan](./query-plans.mdx).
+
+### When an index hurts or isn't worth it
+
+- **Small tables.** All 10 employees fit in one 8 KB page. Reading that one page beats reading the index and then the page, so PostgreSQL ignores the index. The [next lesson](./query-plans.mdx) shows this.
+- **Columns with few distinct values** (**low cardinality**). `department_id` has only a handful of values (one per department). In a big table, each one matches a big share of the rows, so the index saves little. A yes/no column is worse.
+- **Write-heavy tables.** A log table with thousands of inserts a second, rarely searched, pays on every insert and gains almost nothing.
+- **Indexes nobody uses.** Each one is pure cost. Drop them.
+
+## Common mistakes
+
+- **"More indexes are always better."** Each one slows every write and takes space. Index your main queries.
+- **"An index on `(a, b)` helps a query on `b`."** Leftmost prefix rule: it helps `a`, or `a` and `b`, and usually not `b` alone.
+- **"Foreign keys get an index automatically."** Primary keys and `UNIQUE` columns do. Foreign keys don't in PostgreSQL, so joins on them can be slow.
+- **"A table can have several clustered indexes."** Only one: the rows can be stored in only one order.
+- **"If an index exists, the database uses it."** The **query planner** (the part of the database that picks how to run a query) decides. On small tables, or when many rows match, it reads the whole table.
+
+## In the interview
+
+> "An index is a separate, sorted structure, usually a B-tree, that finds rows in a few steps instead of scanning the whole table. It speeds up WHERE, JOIN and ORDER BY on the indexed columns. The cost is that every insert, update and delete must update it too, and it takes space, so I index the columns my main queries use. A clustered index stores the rows themselves in key order, so there's only one per table: in MySQL it's the primary key, and PostgreSQL has none. A non-clustered index is separate and points to the rows, and a table can have many. In a multi-column index the order matters: an index on department_id, salary helps queries on department_id, or on both, and usually not on salary alone."
+
+**Likely follow-up:** "Why not index every column?"
+
+**Answer:** "Every index slows down every write, because inserts, updates and deletes must change it too, and it uses disk and memory. On small tables, or columns with only a few distinct values, the database often won't use it anyway. I add indexes for the queries that run most, and drop the ones nobody uses."
+
+**Likely follow-up:** "What's a covering index?"
+
+**Answer:** "An index that holds every column a query needs, so the database answers from the index alone without reading the table. In PostgreSQL and SQL Server you can add extra columns with INCLUDE."
+
+<Callout title="Remember this" type="success">
+  - An **index** is a sorted copy of some columns with pointers to rows. No index means a **full table scan**.
+  - A **B-tree** is a short, sorted tree: **a few steps** to find any value, even among millions of rows.
+  - Speeds up **WHERE, JOIN and ORDER BY**. Costs **slower writes** and **space**.
+  - **Clustered** = the rows themselves, in key order, **one per table** (MySQL: the primary key; PostgreSQL: none).
+  - **Non-clustered** = separate, with pointers to rows. **Many** per table.
+  - Multi-column: the **leftmost prefix rule**. `(department_id, salary)` helps `department_id`, or both, and usually not `salary` alone.
+  - **Covering index**: every column the query needs is in the index, so the table doesn't need to be read.
+</Callout>

@@ -1,0 +1,220 @@
+---
+title: "Normalization"
+description: "1NF, 2NF, 3NF and BCNF on one example, the problems they fix, and when to denormalize."
+icon: TableProperties
+---
+
+## The idea
+
+**Normalization** means arranging tables so that **each fact is stored once**. You split one big table into smaller ones, linked by keys, until nothing is repeated.
+
+Think of a class register where the teacher writes the student's full address next to every test score. When a student moves, every line must change, and one missed line means two addresses. Write the address once, on the student's card, and the register only needs the roll number.
+
+Interviews ask this all the time: "What is normalization? Explain 1NF, 2NF, 3NF and BCNF with an example. What are anomalies? When would you denormalize?" One messy table, fixed step by step, answers all of it.
+
+This page uses the [sample database](../index.mdx#the-sample-database) plus the `projects` and `employee_projects` tables from [Relationships and the ER Model](./relationships-and-er.mdx).
+
+## How it works
+
+### One messy table
+
+Join everything about project work, and save the result as one table, the way many spreadsheets look:
+
+```sql
+CREATE TABLE project_sheet AS
+SELECT e.id AS emp_id, e.name AS emp_name,
+       d.id AS dept_id, d.name AS dept_name,
+       p.id AS proj_id, p.name AS proj_name,
+       ep.hours
+FROM employee_projects ep
+JOIN employees e ON e.id = ep.employee_id
+JOIN departments d ON d.id = e.department_id
+JOIN projects p ON p.id = ep.project_id;
+```
+
+`SELECT * FROM project_sheet ORDER BY emp_id, proj_id;` shows:
+
+| emp_id | emp_name | dept_id | dept_name | proj_id | proj_name | hours |
+| --- | --- | --- | --- | --- | --- | --- |
+| 2 | Ben | 1 | Engineering | 1 | Website | 10 |
+| 3 | Chen | 1 | Engineering | 1 | Website | 20 |
+| 3 | Chen | 1 | Engineering | 2 | Mobile App | 15 |
+| 4 | Divya | 1 | Engineering | 2 | Mobile App | 25 |
+| 7 | Gabe | 2 | Sales | 3 | Ad Campaign | 5 |
+| 8 | Hana | 3 | Marketing | 3 | Ad Campaign | 30 |
+| 9 | Ivan | 3 | Marketing | 3 | Ad Campaign | 20 |
+
+There is one row per employee per project, so the key is the pair **(emp_id, proj_id)**. "Engineering" is written 4 times and "Ad Campaign" 3 times. A join's result is fine to **read**. Stored like this, it causes bugs.
+
+### The three anomalies
+
+Repeated facts cause three kinds of bugs, called **anomalies**.
+
+**Update anomaly**: you change a fact in one row and miss the others. Rename the Website project, but only on Ben's row:
+
+```sql
+UPDATE project_sheet SET proj_name = 'Web Store'
+WHERE emp_id = 2 AND proj_id = 1;
+
+SELECT emp_name, proj_id, proj_name
+FROM project_sheet
+WHERE proj_id = 1
+ORDER BY emp_id;
+```
+
+| emp_name | proj_id | proj_name |
+| --- | --- | --- |
+| Ben | 1 | Web Store |
+| Chen | 1 | Website |
+
+Project 1 now has two names. Which one is right?
+
+**Insert anomaly**: you can't store one fact until another exists. A new project, Payroll, has nobody on it yet. Each row is one employee on one project, so there's no row to put Payroll in. And **HR** can't appear at all, because nobody in HR is on a project.
+
+**Delete anomaly**: deleting one fact loses another. Gabe leaves the Ad Campaign. Delete his row, and the sheet forgets that Gabe exists, and that department 2 is called Sales. He was the only Sales person on any project.
+
+### Functional dependency, in plain words
+
+`A → B` ("A decides B") means: rows with the same A always have the same B. If you know A, you know B. This is a **functional dependency**. In `project_sheet`:
+
+| Dependency | In words |
+| --- | --- |
+| `emp_id → emp_name, dept_id` | An employee has one name and one department |
+| `dept_id → dept_name` | A department has one name |
+| `proj_id → proj_name` | A project has one name |
+| `(emp_id, proj_id) → hours` | Hours belong to the pair: Chen works 20 on Website and 15 on Mobile App |
+
+Normalization moves each fact to a table whose key decides it. The **normal forms** are the steps. Each one keeps the rules before it and adds one more.
+
+### 1NF: one value per cell
+
+**First normal form**: every cell holds **one value**, not a list, and each row can be told apart by a key.
+
+Before the sheet, someone might have kept one row per employee:
+
+| emp_name | dept_name | projects |
+| --- | --- | --- |
+| Ben | Engineering | Website |
+| Chen | Engineering | Website, Mobile App |
+| Divya | Engineering | Mobile App |
+| … | … | … |
+
+Chen's cell holds a list. To find everyone on Mobile App, you'd search text with `LIKE '%Mobile App%'`, and you can't join or index a list. Columns like `project1`, `project2` and `project3` break the same rule (a **repeating group**). **The fix:** one row per employee per project. That's `project_sheet`, so it is in 1NF.
+
+### 2NF: nothing depends on part of the key
+
+**Second normal form**: 1NF, and every non-key column depends on the **whole** key. A column that depends on only part of it is a **partial dependency**.
+
+The key is `(emp_id, proj_id)`. But `emp_name`, `dept_id` and `dept_name` depend on `emp_id` alone, and `proj_name` on `proj_id` alone. Only `hours` needs both. That's why "Website" was copied onto every Website row.
+
+**The fix:** move each group into a table keyed by what it depends on:
+
+| Table | Columns | Key |
+| --- | --- | --- |
+| `employees` | emp_id, emp_name, dept_id, dept_name | emp_id |
+| `projects` | proj_id, proj_name | proj_id |
+| `employee_projects` | emp_id, proj_id, hours | (emp_id, proj_id) |
+
+The new `employees` table holds:
+
+```sql
+SELECT DISTINCT emp_id, emp_name, dept_id, dept_name
+FROM project_sheet
+ORDER BY emp_id;
+```
+
+| emp_id | emp_name | dept_id | dept_name |
+| --- | --- | --- | --- |
+| 2 | Ben | 1 | Engineering |
+| 3 | Chen | 1 | Engineering |
+| 4 | Divya | 1 | Engineering |
+| 7 | Gabe | 2 | Sales |
+| 8 | Hana | 3 | Marketing |
+| 9 | Ivan | 3 | Marketing |
+
+Each project name is now stored once. But "Engineering" still appears three times.
+
+If every candidate key is a single column, there's no "part of the key" to depend on. But adding an `id` column to `project_sheet` doesn't fix it: `(emp_id, proj_id)` is still a key, and `proj_name` still depends on half of it.
+
+### 3NF: nothing depends on another non-key column
+
+**Third normal form**: 2NF, and no non-key column depends on **another non-key column**. In `employees`, `emp_id → dept_id → dept_name`: the department's name is a fact about the department, not about the employee. A chain like this is a **transitive dependency**.
+
+**The fix:** give the department its own table:
+
+| Table | Columns | Key |
+| --- | --- | --- |
+| `employees` | emp_id, emp_name, dept_id | emp_id |
+| `departments` | dept_id, dept_name | dept_id |
+
+Now every fact is stored once. The four tables (`employees`, `departments`, `projects`, `employee_projects`) are the sample database plus the tables from Relationships: normalizing the messy sheet gives back the design we started with.
+
+The classic one-liner: every non-key column depends on **"the key, the whole key, and nothing but the key."** A key is 1NF, the whole key is 2NF, and nothing but the key is 3NF.
+
+### BCNF: every decider is a key
+
+**Boyce-Codd normal form** (BCNF) is a stricter 3NF: for every dependency `A → B`, **A must be a key**, meaning A alone picks out one row (formally, a **super key**: see [Keys and Constraints](./keys-and-constraints.mdx)).
+
+Our four tables already pass. The difference shows up in a rarer case. Say each person on a project gets a mentor, each mentor coaches on **one** project only, and a project can have several mentors:
+
+| employee | project | mentor |
+| --- | --- | --- |
+| Ben | Website | Asha |
+| Chen | Website | Asha |
+| Chen | Mobile App | Eli |
+| Divya | Mobile App | Fatima |
+
+The key is `(employee, project)`. But the mentor decides the project: Asha always means Website. So `mentor → project`, and `mentor` is not a key. 3NF lets this pass, because the decided column, `project`, is part of the key. BCNF doesn't: whatever decides another column must be a key. The cost: move Asha to another project, and every row of hers must change.
+
+**The fix:** `mentors (mentor, project)` and `employee_mentors (employee, mentor)`. The catch: after the split, no single table can enforce "one mentor per employee per project", which is why some designs stop at 3NF.
+
+### At a glance
+
+| Form | Rule it adds | Broken in our example by | Fix |
+| --- | --- | --- | --- |
+| **1NF** | One value per cell, and a key | "Website, Mobile App" in one cell | One row per employee per project |
+| **2NF** | Nothing depends on **part** of the key | `proj_id → proj_name` | Split out `employees` and `projects` |
+| **3NF** | Nothing depends on a **non-key** column | `dept_id → dept_name` | Split out `departments` |
+| **BCNF** | Every **decider** is a key | `mentor → project` | Split out `mentors` |
+
+There are higher forms (4NF, 5NF), but interviews almost never go past BCNF.
+
+### When to denormalize
+
+**Denormalizing** means storing a fact more than once **on purpose**, to make reads faster. Normalized data needs joins to read, and on a busy page or a big report those joins can be too slow.
+
+- **Reports and dashboards**: a reporting table that repeats each customer's name and city on every order row, rebuilt every night, so a report reads one table with no joins.
+- **Totals read on every page**, like a `total_spent` column on `customers`, updated with each new order.
+- **Data warehouses**, databases built for analysis (**OLAP**), are denormalized on purpose. The everyday app database that takes many small writes (**OLTP**) stays normalized.
+
+The price: every copy must be kept in step with the original, or it goes out of date. Start normalized, and denormalize one slow read once you've measured it. For counters, caches and keeping copies in sync at scale, see the System Design lesson [Normalization vs Denormalization](../../system-design/databases/normalization.mdx).
+
+## Common mistakes
+
+- **"Normalization makes queries faster."** It makes **changes** safe. Reads usually need **more joins**. Speed is why people denormalize.
+- **"Add an `id` column and the table is in 2NF."** 2NF looks at every candidate key, not only the primary key. `(emp_id, proj_id)` is still a key, and `proj_name` still depends on half of it.
+- **"A comma-separated list in a column is fine."** It breaks 1NF: you can't join it, index it or check it.
+- **Mixing up partial and transitive.** Partial: depends on **part of the key** (2NF). Transitive: depends on **another non-key column** (3NF).
+- **"3NF and BCNF are the same."** Almost. BCNF also catches a non-key column that decides part of the key.
+- **"Normalize as far as you can."** 3NF or BCNF is the usual target. For reports, you denormalize on purpose.
+
+## In the interview
+
+> "Normalization arranges tables so each fact is stored once, which removes update, insert and delete anomalies. 1NF means one value per cell and a key for each row. 2NF means no non-key column depends on only part of a composite key, like a project name stored in an employee-project table. 3NF means no non-key column depends on another non-key column, like a department name stored next to the department ID in each employee row. BCNF tightens 3NF: every column that decides another must be a key. In short: the key, the whole key, and nothing but the key."
+
+**Likely follow-up:** "What's the difference between 3NF and BCNF?"
+
+**Answer:** "3NF only checks non-key columns, so it allows a non-key column to decide part of the key. BCNF doesn't: anything that decides another column must be a key. Most tables in 3NF are already in BCNF."
+
+**Likely follow-up:** "When would you denormalize?"
+
+**Answer:** "When reads matter much more than writes and the joins are measurably too slow: reports, dashboards, totals shown on every page, or a data warehouse. I'd copy only what that read needs, and decide up front how the copy stays in sync."
+
+<Callout title="Remember this" type="success">
+  - **Normalization**: each fact stored **once**, to stop **update, insert and delete anomalies**.
+  - **A → B** (a **functional dependency**): rows with the same A always have the same B.
+  - **1NF**: one value per cell. **2NF**: no **partial** dependency (on part of the key).
+  - **3NF**: no **transitive** dependency (non-key → non-key). **BCNF**: every decider is a **key**.
+  - "The **key**, the **whole key**, and **nothing but the key**."
+  - **Denormalize** on purpose for **reads and reports**, and keep the copies in sync.
+</Callout>

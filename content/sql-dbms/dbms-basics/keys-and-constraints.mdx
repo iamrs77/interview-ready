@@ -1,0 +1,215 @@
+---
+title: "Keys and Constraints"
+description: "Primary, foreign, candidate, super and composite keys, and the rules that keep data correct."
+icon: KeyRound
+---
+
+## The idea
+
+A **key** is a column, or a few columns together, that picks out exactly one row. A **constraint** is a rule the database checks on every insert and update, like "this can't be empty". Break a rule, and the database refuses the row with an error.
+
+Think of a school. Every student has a **roll number**, and no two students share one, so it's a key. A name can't be the key, because two students can both be called Sara. The library card doesn't copy your whole school record. It stores your roll number, and the library looks you up. That stored roll number is a **foreign key**.
+
+Interviews ask for the definitions (primary, foreign, candidate, super, composite), the classic "primary key vs unique key", and "what happens to the orders when you delete the customer?"
+
+The examples use the [sample database](../index.mdx#the-sample-database). The error messages are real ones from PostgreSQL. SQLite's are shorter, like `FOREIGN KEY constraint failed`.
+
+## How it works
+
+### Primary key
+
+The **primary key** is the column that identifies each row. `employees.id` is the primary key of `employees`. It must be **unique** and **never `NULL`**, and a table has **only one**. Try to reuse Asha's `id`:
+
+```sql
+INSERT INTO employees (id, name, department_id, manager_id, salary, hire_date)
+VALUES (1, 'Kim', 1, 1, 50000, '2026-01-01');
+```
+
+```text
+ERROR:  duplicate key value violates unique constraint "employees_pkey"
+DETAIL:  Key (id)=(1) already exists.
+```
+
+### Foreign key
+
+A **foreign key** is a column that points to a key: usually the primary key, or any `UNIQUE` column. That key is usually in another table, but it can be in the same table: `employees.manager_id` points to `employees.id`. `employees.department_id` points to `departments.id` (in the sample, `department_id INTEGER REFERENCES departments(id)`). The table pointed to is the **parent**, and the table that points is the **child**. The database refuses an employee in a department that doesn't exist:
+
+```sql
+INSERT INTO employees (id, name, department_id, manager_id, salary, hire_date)
+VALUES (11, 'Kim', 99, 1, 50000, '2026-01-01');
+```
+
+```text
+ERROR:  insert or update on table "employees" violates foreign key constraint "employees_department_id_fkey"
+DETAIL:  Key (department_id)=(99) is not present in table "departments".
+```
+
+A foreign key **can be `NULL`**, meaning "points to nothing". That's **Jo**, whose `department_id` is `NULL`. Add `NOT NULL` when every row must have a parent, like `orders.customer_id`. (SQLite checks foreign keys only after `PRAGMA foreign_keys = ON;`.)
+
+### Super, candidate, alternate and composite keys
+
+Take `customers`. In a real shop, two columns should each pick out one customer: the `id` and the `email`.
+
+| Key | Meaning | In `customers` |
+| --- | --- | --- |
+| **Super key** | Any set of columns that picks out one row, even with extra columns | `{id}`, `{email}`, `{id, name}`, `{email, city}`, … |
+| **Candidate key** | A super key with nothing extra: remove any column and it stops working | `{id}` and `{email}` |
+| **Primary key** | The one candidate key you choose | `id` |
+| **Alternate key** | A candidate key you didn't choose | `email` |
+
+`{id, name}` is a super key but not a candidate key: `id` alone is enough, so `name` is extra.
+
+Keys come from the **meaning** of the data, not from today's rows. Every employee has a different name today, but `name` is not a key: a second Asha could join tomorrow.
+
+A **composite key** is a key made of two or more columns. The `employee_projects` table in [Relationships and the ER Model](./relationships-and-er.mdx) has `PRIMARY KEY (employee_id, project_id)`. One employee can be on many projects, and one project has many people, but each **pair** appears only once: adding Chen to the Website project a second time fails with `duplicate key value`.
+
+### The duplicate Sara: a missing UNIQUE
+
+`email` should be a candidate key, but the sample's `customers` table never said so. The column is `NOT NULL`, with no `UNIQUE`. So nothing stopped a second customer with the same email:
+
+```sql
+SELECT email, COUNT(*) AS customers
+FROM customers
+GROUP BY email
+HAVING COUNT(*) > 1;
+```
+
+| email | customers |
+| --- | --- |
+| sara@mail.com | 2 |
+
+Adding the rule now fails, because the bad data is already in:
+
+```sql
+ALTER TABLE customers ADD UNIQUE (email);
+```
+
+```text
+ERROR:  could not create unique index "customers_email_key"
+DETAIL:  Key (email)=(sara@mail.com) is duplicated.
+```
+
+You'd have to clean up the duplicate first (see [Duplicates, Streaks and Running Totals](../classic-questions/duplicates-streaks-running-totals.mdx)). Declare the rule on day one.
+
+### NOT NULL, UNIQUE, CHECK and DEFAULT
+
+| Constraint | The rule | Example |
+| --- | --- | --- |
+| `NOT NULL` | The column must have a value | `employees.name` |
+| `UNIQUE` | No two rows share a value | `customers.email` (it should have this) |
+| `CHECK` | A value that fails a test is refused | `CHECK (salary > 0)` |
+| `DEFAULT` | The value used when you leave the column out | `status TEXT DEFAULT 'placed'` |
+
+An employee with no name:
+
+```sql
+INSERT INTO employees (id, name, department_id, manager_id, salary, hire_date)
+VALUES (11, NULL, 1, 1, 50000, '2026-01-01');
+```
+
+```text
+ERROR:  null value in column "name" of relation "employees" violates not-null constraint
+DETAIL:  Failing row contains (11, null, 1, 1, 50000, 2026-01-01).
+```
+
+Add a `CHECK`, then try a negative salary:
+
+```sql
+ALTER TABLE employees ADD CHECK (salary > 0);
+
+INSERT INTO employees (id, name, department_id, manager_id, salary, hire_date)
+VALUES (11, 'Kim', 1, 1, -5, '2026-01-01');
+```
+
+```text
+ERROR:  new row for relation "employees" violates check constraint "employees_salary_check"
+DETAIL:  Failing row contains (11, Kim, 1, 1, -5, 2026-01-01).
+```
+
+The whole statement fails, and nothing is saved. **Older MySQL versions read `CHECK` and silently ignored it.** (SQLite can't add a constraint to an existing table: there, you declare it in `CREATE TABLE`.)
+
+One catch: `CHECK` refuses only a FALSE answer. For a `NULL` salary, `salary > 0` is UNKNOWN, so the row gets in. Add `NOT NULL` when the value is required.
+
+`DEFAULT` doesn't refuse anything: it fills in a value when an `INSERT` leaves the column out. Run `ALTER TABLE orders ADD COLUMN status TEXT NOT NULL DEFAULT 'placed';`, and every old order, and every new one inserted without a status, gets `'placed'`.
+
+### ON DELETE: what happens to the children
+
+Delete a parent that still has children, and by default the database refuses. Sales still has Eli, Fatima and Gabe:
+
+```sql
+DELETE FROM departments WHERE id = 2;
+```
+
+```text
+ERROR:  update or delete on table "departments" violates foreign key constraint "employees_department_id_fkey" on table "employees"
+DETAIL:  Key (id)=(2) is still referenced from table "employees".
+```
+
+You can choose a different action when you declare the foreign key:
+
+| Option | When the parent is deleted, the children… | Example |
+| --- | --- | --- |
+| Nothing written (`NO ACTION`, the default), or `ON DELETE RESTRICT` | Block the delete with an error | Deleting Sales, above |
+| `ON DELETE CASCADE` | Are deleted too | Delete Ravi, and his 4 orders go with him |
+| `ON DELETE SET NULL` | Stay, with the foreign key set to `NULL` | Delete Marketing, and Hana and Ivan end up like Jo, with no department |
+
+With `CASCADE` on `orders.customer_id`:
+
+```sql
+-- customer_id INTEGER NOT NULL REFERENCES customers(id) ON DELETE CASCADE
+DELETE FROM customers WHERE id = 1;   -- Ravi
+
+SELECT COUNT(*) AS orders_left FROM orders;
+```
+
+| orders_left |
+| --- |
+| 6 |
+
+10 orders before, 6 after: Ravi's 4 orders were deleted with him, without a word. Use `CASCADE` only for children that mean nothing without their parent.
+
+`SET NULL` can't work on a `NOT NULL` column: on `orders.customer_id`, the delete fails with a not-null error. `NO ACTION` and `RESTRICT` both refuse the delete.
+
+### Primary key vs unique key
+
+| | Primary key | Unique key |
+| --- | --- | --- |
+| **How many per table** | One | As many as you like |
+| **`NULL` allowed** | No | Yes |
+| **Its job** | The row's identity: other tables point to it | A business rule, like one account per email |
+| **Index** | A unique index (see [Indexes](../how-databases-work/indexes.mdx)) | A unique index too |
+
+Inserting a department with `id` `NULL` fails with `null value in column "id"`. (SQLite fills in the next number for an `INTEGER PRIMARY KEY` instead.)
+
+A unique column can hold `NULL`. In PostgreSQL and MySQL, **many rows** can, because one `NULL` never equals another: `ALTER TABLE customers ADD COLUMN phone TEXT UNIQUE;` works, though all six customers now have a `NULL` phone. **SQL Server allows only one.**
+
+## Common mistakes
+
+- **"A foreign key can't be `NULL`."** It can, unless you add `NOT NULL`. Jo's `department_id` is `NULL`.
+- **"A foreign key must point to the primary key of another table."** It usually does, but it can point to any `UNIQUE` column, and to the same table, like `manager_id`.
+- **"The values are all different, so it's a key."** Keys come from the rules of the business, not from today's rows. A second Asha can join tomorrow.
+- **"The email column is unique, obviously."** Only if you declare `UNIQUE`. The sample didn't, and the duplicate Sara got in.
+- **"A foreign key gets an index by itself."** Not in PostgreSQL: index the foreign key column yourself, or every delete of a parent has to search the whole child table. MySQL makes the index for you. See [Indexes](../how-databases-work/indexes.mdx).
+- **"`ON DELETE CASCADE` is always handy."** One delete can quietly wipe rows in many tables.
+
+## In the interview
+
+> "A primary key uniquely identifies each row: it's unique, never NULL, and a table has only one. A foreign key is a column that points to a key, usually the primary key, in another table or the same table, and the database refuses values that don't exist there, like an employee in department 99. A super key is any set of columns that identifies a row, a candidate key is a super key with nothing extra, the primary key is the candidate key you pick, and the others are alternate keys. A composite key uses two or more columns, like employee and project in a joining table. Constraints such as NOT NULL, UNIQUE, CHECK and DEFAULT keep bad data out, and ON DELETE decides what happens to child rows when a parent is deleted."
+
+**Likely follow-up:** "What's the difference between a primary key and a unique key?"
+
+**Answer:** "A table has one primary key but can have many unique keys. A primary key can't be NULL. A unique column can, and in PostgreSQL and MySQL many rows can hold NULL there, though SQL Server allows only one. The primary key is the row's identity that other tables point to. A unique key enforces a business rule, like one account per email."
+
+**Likely follow-up:** "What happens when you delete a customer who has orders?"
+
+**Answer:** "By default the delete is refused. With ON DELETE CASCADE the orders are deleted too. With SET NULL they stay, with customer_id set to NULL, which only works if that column allows NULL."
+
+<Callout title="Remember this" type="success">
+  - **Primary key**: unique, never `NULL`, **one per table**.
+  - **Foreign key**: points to a key (usually the primary key) in another table or the same one. It **can be `NULL`** unless you add `NOT NULL`.
+  - **Super key**: any columns that identify a row. **Candidate key**: one with nothing extra. **Primary key**: the one you pick. The rest are **alternate keys**.
+  - **Composite key**: two or more columns together, like `(employee_id, project_id)`.
+  - **NOT NULL, UNIQUE, CHECK, DEFAULT**: one bad row makes the **whole statement fail**.
+  - **ON DELETE**: the default **refuses**, **CASCADE** deletes the children, **SET NULL** keeps them with `NULL`.
+  - **Primary vs unique**: one vs many, and unique **allows `NULL`** (only one `NULL` in SQL Server).
+</Callout>

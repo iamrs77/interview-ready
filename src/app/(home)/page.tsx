@@ -8,6 +8,7 @@ import {
   Boxes,
   BrainCircuit,
   Clock,
+  Database,
   FileCode,
   GitBranch,
   Globe,
@@ -85,6 +86,12 @@ const TRACK_CARDS: { track: Track; title: string; icon: LucideIcon; iconClass: s
     icon: AppWindow,
     iconClass: 'bg-fuchsia-500/10 text-fuchsia-700',
   },
+  {
+    track: 'sql-dbms',
+    title: 'SQL and DBMS',
+    icon: Database,
+    iconClass: 'bg-emerald-500/10 text-emerald-700',
+  },
 ];
 
 /** A track's pages in sidebar order. Links to other places (the canvas, NeetCode) are left out. */
@@ -116,7 +123,7 @@ export default function HomePage() {
           </span>
         </h1>
         <p className="mx-auto mt-4 max-w-2xl text-fd-muted-foreground md:text-lg">
-          Ten tracks, from data structures to AI engineering, each written for the interview, with a summary to
+          Eleven tracks, from data structures to AI engineering, each written for the interview, with a summary to
           remember at the end of every lesson. Your progress is saved in this browser, no sign-up needed.
         </p>
       </section>

@@ -1,0 +1,202 @@
+---
+title: "Reading a Query Plan"
+description: "EXPLAIN, a full scan vs an index scan, and why an index isn't used."
+icon: Route
+---
+
+## The idea
+
+When you take a taxi, you give the driver an address, and the driver picks the route. SQL works the same way. You say **what** data you want, and a part of the database called the **query planner** picks **how** to get it: read the whole table, or use an index. The route it picks is the **query plan**.
+
+`EXPLAIN` is asking the driver "which way will you go?" before you set off. Put it in front of a query, and the database shows its plan instead of the rows.
+
+Interviews ask two things here. "This query is slow. What do you do?" The answer starts with `EXPLAIN`. And "I added an index, so why isn't it used?" That one has a short list of classic answers, all below.
+
+The examples run on PostgreSQL with the [sample database](../index.mdx#the-sample-database). The outputs are real, trimmed to the lines that matter. For the steps a query goes through before it runs, see the System Design lesson [How a Query Runs](../../system-design/databases/how-a-query-runs.mdx).
+
+## How it works
+
+### EXPLAIN shows the plan
+
+Add an index on `name` (see [Indexes](./indexes.mdx)), then ask for the plan:
+
+```sql
+CREATE INDEX idx_employees_name ON employees (name);
+ANALYZE employees;
+
+EXPLAIN
+SELECT * FROM employees WHERE name = 'Gabe';
+```
+
+```text
+Seq Scan on employees  (cost=0.00..1.12 rows=1 width=24)
+  Filter: (name = 'Gabe'::text)
+```
+
+How to read it:
+
+- **`Seq Scan on employees`**: read the whole table, row by row. "Seq" is short for **sequential**. It's the full table scan.
+- **`cost=0.00..1.12`**: the planner's **guess** at the work, in its own units, not milliseconds. Lower is cheaper.
+- **`rows=1`**: how many rows it **expects** to find.
+- **`Filter`**: the check applied to every row it reads.
+
+`ANALYZE` on its own line refreshes the table's **statistics**: how many rows it has and how the values are spread. The planner guesses from these. PostgreSQL also refreshes them in the background.
+
+### Why the index was ignored: the table is tiny
+
+We just made an index on `name`, and the plan still reads the whole table. That isn't a bug. All 10 rows fit in **one 8 KB page**. Reading that one page is the cheapest plan. Using the index would mean reading the index **and then** the same page. A two-page leaflet doesn't need an index at the back: you just read it.
+
+### A bigger table switches to an Index Scan
+
+Now let the company grow. `generate_series(11, 100010)` is a PostgreSQL function that makes the numbers 11 to 100,010, one row each, so this adds 100,000 made-up employees. (`%` gives the remainder after dividing. `||` joins text.)
+
+```sql
+INSERT INTO employees (id, name, department_id, manager_id, salary, hire_date)
+SELECT g, 'Emp ' || g, 1 + g % 4, 1, 40000 + (g % 100) * 1000, DATE '2020-01-01' + g % 1000
+FROM generate_series(11, 100010) AS g;
+
+ANALYZE employees;
+
+EXPLAIN ANALYZE
+SELECT * FROM employees WHERE name = 'Gabe';
+```
+
+`EXPLAIN ANALYZE` runs the query and adds what really happened: the actual time and rows.
+
+```text
+Index Scan using idx_employees_name on employees  (cost=0.42..8.44 rows=1 width=29) (actual time=0.015..0.015 rows=1.00 loops=1)
+  Index Cond: (name = 'Gabe'::text)
+  Buffers: shared hit=4
+Execution Time: 0.021 ms
+```
+
+The **second brackets** are the real numbers: the time in milliseconds, and the rows actually found (1). Ignore `width` and `loops`.
+
+Same query, same index. But the table is now **736 pages**, so the planner walks the index and jumps straight to Gabe's row. **`Index Cond`** is the condition the index looks up. `Buffers: shared hit=4` means it read **4 pages**, not 736.
+
+For comparison, here is a full scan of the big table. This query can't use the index on `name` (reason 1 below explains why):
+
+```sql
+EXPLAIN ANALYZE
+SELECT * FROM employees WHERE LOWER(name) = 'gabe';
+```
+
+```text
+Seq Scan on employees  (cost=0.00..2236.15 rows=500 width=29) (actual time=0.011..9.786 rows=1.00 loops=1)
+  Filter: (lower(name) = 'gabe'::text)
+  Rows Removed by Filter: 100009
+  Buffers: shared hit=736
+Execution Time: 9.797 ms
+```
+
+It read all 736 pages and threw away 100,009 rows to find one: about **9.8 ms instead of 0.02 ms**. Notice also that it guessed `rows=500` but found 1: it has no statistics on `LOWER(name)`, so it guessed. A big gap between the guessed and the actual rows is worth a look. It often means old statistics, and it can lead the planner to a bad plan.
+
+### Seq Scan vs Index Scan
+
+| Plan line | In plain words | The planner picks it when |
+| --- | --- | --- |
+| **Seq Scan** | Read the book cover to cover | The table is small, or many rows match |
+| **Index Scan** | Look up the index at the back, then turn to each page | Few rows match |
+| **Index Only Scan** | Answer from the index alone, without reading the table | A [covering index](./indexes.mdx) holds every column needed |
+| **Bitmap Heap Scan** | Collect the matching pages from the index first, then read them in page order | A medium number of rows match |
+
+('Heap' is PostgreSQL's word for the table's rows.)
+
+A Seq Scan is **not always bad**. If a query needs most of the table, reading it straight through is faster than jumping back and forth through an index.
+
+### Why an index isn't used
+
+All of these run on the 100,010-row table.
+
+**1. A function on the column.** That's the `LOWER(name)` full scan above. The index holds `name` values like `Gabe`, not `LOWER(name)` values like `gabe`, so it can't help. The fix is to index the expression itself:
+
+```sql
+CREATE INDEX idx_employees_lower_name ON employees (LOWER(name));
+ANALYZE employees;
+
+EXPLAIN
+SELECT * FROM employees WHERE LOWER(name) = 'gabe';
+```
+
+```text
+Index Scan using idx_employees_lower_name on employees  (cost=0.42..8.44 rows=1 width=29)
+  Index Cond: (lower(name) = 'gabe'::text)
+```
+
+**2. A leading wildcard.** `~~` is PostgreSQL's name for `LIKE`:
+
+```sql
+EXPLAIN
+SELECT * FROM employees WHERE name LIKE '%sha';
+```
+
+```text
+Seq Scan on employees  (cost=0.00..1986.12 rows=10 width=29)
+  Filter: (name ~~ '%sha'::text)
+```
+
+The index is sorted by how names **start**. Names that **end** in "sha" are scattered all over it, like finding every word ending in "-tion" in a dictionary. A fixed start, `LIKE 'Ash%'`, can use a B-tree.
+
+**3. A type mismatch.** `id` is an integer, but `3.0` is a decimal:
+
+```sql
+EXPLAIN
+SELECT * FROM employees WHERE id = 3.0;
+```
+
+```text
+Seq Scan on employees  (cost=0.00..2236.15 rows=500 width=29)
+  Filter: ((id)::numeric = 3.0)
+```
+
+To compare them, PostgreSQL turns **every** `id` into a decimal, which is a function on the column again, so the primary key's index is skipped. `WHERE id = 3` uses it: `Index Scan using employees_pkey`. In MySQL, the classic case is a text column compared with a number, like `WHERE phone = 12345`: MySQL can't use the index on `phone`. PostgreSQL refuses that comparison with an error instead.
+
+**4. Too many matching rows.** With an index on `salary`, compare a rare salary with a common one:
+
+```sql
+CREATE INDEX idx_employees_salary ON employees (salary);
+ANALYZE employees;
+
+EXPLAIN SELECT * FROM employees WHERE salary > 138000;
+EXPLAIN SELECT * FROM employees WHERE salary > 45000;
+```
+
+```text
+Bitmap Heap Scan on employees  (cost=12.07..799.57 rows=1003 width=29)
+  ->  Bitmap Index Scan on idx_employees_salary  (cost=0.00..11.82 rows=1003 width=0)
+
+Seq Scan on employees  (cost=0.00..1986.12 rows=94159 width=29)
+  Filter: (salary > 45000)
+```
+
+The first matches about 1% of the rows (around 1,000), so the index is used, through a Bitmap Heap Scan. The second matches about 94%. Jumping from the index to 94,000 rows would be slower than reading 736 pages straight through, so the planner reads the table.
+
+Two more, in one line each: a **multi-column index without its first column** (an index on `(a, b)` helps `a`, or `a` and `b`, and usually not `b` alone: the [leftmost prefix rule](./indexes.mdx)), and **old statistics** that make the planner guess wrong (run `ANALYZE`).
+
+**MySQL's `EXPLAIN` looks different:** it prints a table with one row per table. `type: ALL` means a full table scan, and the `key` column names the index it chose (`NULL` means none).
+
+## Common mistakes
+
+- **"`EXPLAIN ANALYZE` only shows the plan."** It **runs** the query. On an `UPDATE` or `DELETE`, the change really happens. Wrap it in `BEGIN; … ROLLBACK;`.
+- **"A Seq Scan is always bad."** On a small table, or when most rows match, it's the fastest plan.
+- **"The cost is in milliseconds."** Cost is the planner's guess, in its own units. Real times come from `EXPLAIN ANALYZE`.
+- **"If the index exists, the query uses it."** The planner chooses by cost, and functions, leading wildcards and type mismatches can make the index unusable.
+- **"A plan on my 10-row test table shows what production will do."** With 10 rows, PostgreSQL reads the whole table. Test with realistic row counts and fresh statistics.
+- **"An index on `name` helps `LOWER(name)`."** It doesn't. Index `LOWER(name)` itself.
+
+## In the interview
+
+> "I'd run EXPLAIN ANALYZE on the slow query. EXPLAIN shows the plan the planner picked, and ANALYZE actually runs it and adds the real row counts and times. I look at the type of scan: a Seq Scan reads the whole table, an Index Scan jumps through an index. I also check whether the guessed rows are close to the actual rows. If it's a Seq Scan on a big table that returns only a few rows, I look for a missing index, or one that can't be used: a function on the column, a leading wildcard, or a type mismatch. But a Seq Scan isn't always wrong: on a small table, or when most rows match, it's the cheapest plan."
+
+**Likely follow-up:** "I created an index, but the plan still shows a Seq Scan. Why?"
+
+**Answer:** "Either the index can't be used, because of a function on the column, a leading wildcard, or a type mismatch. A multi-column index usually can't be used without its first column either. Or the planner decided it isn't worth it: the table is small, or the query matches a large part of it. Old statistics can also mislead it, so I'd run ANALYZE and check the plan again."
+
+<Callout title="Remember this" type="success">
+  - **`EXPLAIN`** shows the plan. **`EXPLAIN ANALYZE`** also **runs** the query and shows real rows and times.
+  - **Seq Scan** reads the whole table. **Index Scan** jumps through an index. **Index Only Scan** answers from the index alone.
+  - **Cost** is the planner's guess in its own units, not milliseconds.
+  - On a **tiny table**, PostgreSQL reads the table even when there's an index. That's correct.
+  - An index is skipped for a **function on the column**, a **leading wildcard**, a **type mismatch**, or **too many matching rows**.
+  - A big gap between **guessed and actual rows** often means **old statistics**: run `ANALYZE`.
+</Callout>

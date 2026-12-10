@@ -12,6 +12,7 @@ const TRACKS = [
   'web-fundamentals',
   'react',
   'frontend-system-design',
+  'sql-dbms',
   'git',
   'ai-engineering',
   'ai-interviews',

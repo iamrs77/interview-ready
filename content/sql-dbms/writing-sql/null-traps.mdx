@@ -1,0 +1,217 @@
+---
+title: "NULL and Its Traps"
+description: "Why NULL is not a value, and the classic mistakes it causes."
+icon: CircleSlash
+---
+
+## The idea
+
+`NULL` means **"unknown"** or **"missing"**. It isn't zero, and it isn't empty text (`''`). Tom's city is `NULL`: we don't know where Tom lives. That's not the same as "Tom lives nowhere".
+
+Think of a form where someone left the "age" box blank. Are they older than 30? You can't say. Are they the same age as another person who also left it blank? You can't say that either. Any question about an unknown value gets the answer "don't know".
+
+That's why `NULL` causes quiet bugs: the query runs fine, but rows go missing without any error. Interviewers love three traps in particular: `= NULL`, `COUNT(*)` vs `COUNT(column)`, and `NOT IN` with a `NULL` in the list.
+
+The examples use the [sample database](../index.mdx#the-sample-database). Two rows matter here: **Jo** has no department, and **Tom** has no city.
+
+## How it works
+
+### IS NULL, not = NULL
+
+```sql
+SELECT name FROM employees WHERE department_id = NULL;   -- no rows, not even Jo
+SELECT name FROM employees WHERE department_id IS NULL;  -- Jo
+SELECT name FROM customers WHERE city IS NULL;           -- Tom
+```
+
+`= NULL` finds **nothing**: comparing anything with "unknown" gives "unknown", never "true". To find missing values, use the special test **`IS NULL`**. The opposite is `IS NOT NULL`. Both always answer a plain yes or no.
+
+### TRUE, FALSE and UNKNOWN
+
+In most programming languages, a condition is true or false. SQL has a third answer: **UNKNOWN**. This is called **three-valued logic**. Any comparison with `NULL` gives UNKNOWN, and any math with `NULL` gives `NULL`:
+
+```sql
+SELECT NULL = NULL, NULL <> 1, NULL + 5;
+-- NULL | NULL | NULL
+```
+
+(UNKNOWN shows up as `NULL`.) Even `NULL = NULL` is unknown: two blank age boxes aren't known to hold the same age.
+
+The rule that matters most: **`WHERE` keeps a row only if the condition is TRUE**. FALSE and UNKNOWN are both thrown away. Here's the bug that follows. `<>` means "not equal":
+
+```sql
+SELECT name, city
+FROM customers
+WHERE city <> 'Pune';
+```
+
+| name | city |
+| --- | --- |
+| Sara | Delhi |
+| Vik | Mumbai |
+| Sara K | Delhi |
+
+**Tom is missing.** For him, `NULL <> 'Pune'` is UNKNOWN, so `WHERE` drops him. If "not in Pune" should include Tom, say so:
+
+```sql
+SELECT name, city
+FROM customers
+WHERE city <> 'Pune' OR city IS NULL;
+-- Sara | Delhi,  Tom | NULL,  Vik | Mumbai,  Sara K | Delhi
+```
+
+`AND`, `OR` and `NOT` with UNKNOWN follow common sense:
+
+| Expression | Result | Why |
+| --- | --- | --- |
+| `TRUE AND UNKNOWN` | UNKNOWN | It depends on the unknown part |
+| `FALSE AND UNKNOWN` | FALSE | One FALSE is enough to make `AND` false |
+| `TRUE OR UNKNOWN` | TRUE | One TRUE is enough to make `OR` true |
+| `NOT UNKNOWN` | UNKNOWN | The opposite of "don't know" is still "don't know" |
+
+### COALESCE: show a default instead of NULL
+
+`COALESCE(a, b, ...)` returns the **first value in its list that isn't `NULL`**. Use it to show a default:
+
+```sql
+SELECT name, COALESCE(city, 'Unknown') AS city
+FROM customers;
+-- Ravi | Pune,  Sara | Delhi,  Tom | Unknown,  ... (6 rows)
+```
+
+This only changes what the query shows. Tom's city in the table is still `NULL`.
+
+### COUNT(*) vs COUNT(column)
+
+```sql
+SELECT COUNT(*) AS all_rows,
+       COUNT(department_id) AS with_dept,
+       COUNT(DISTINCT department_id) AS departments
+FROM employees;
+```
+
+| all_rows | with_dept | departments |
+| --- | --- | --- |
+| 10 | 9 | 3 |
+
+- **`COUNT(*)`** counts **rows**: all 10.
+- **`COUNT(department_id)`** counts the values that **aren't `NULL`**: 9, because Jo's is `NULL`.
+- **`COUNT(DISTINCT department_id)`** counts the **different** values that aren't `NULL`: 3 (departments 1, 2 and 3).
+
+The same query on customers' cities gives 6, 5 and 3. Notice that `SELECT DISTINCT city` returns 4 rows, one of them `NULL`, but `COUNT(DISTINCT city)` is 3: it skips the `NULL`.
+
+### SUM, AVG, MIN and MAX skip NULLs
+
+Like `COUNT(column)`, the other **aggregate functions** (functions that turn many rows into one value) skip `NULL`s. Two traps follow.
+
+First, the **sum of no rows is `NULL`, not 0**. Vik (customer 5) has never ordered:
+
+```sql
+SELECT COUNT(*) AS orders,
+       SUM(amount) AS total,
+       COALESCE(SUM(amount), 0) AS total_or_zero
+FROM orders
+WHERE customer_id = 5;
+```
+
+| orders | total | total_or_zero |
+| --- | --- | --- |
+| 0 | NULL | 0 |
+
+There was nothing to add up, so the total is unknown. `COALESCE` turns it into 0.
+
+Second, **`AVG` divides only by the values that aren't `NULL`**. You usually meet `NULL` numbers after a `LEFT JOIN`. Vik and Sara K have no orders, so the join gives each of them one row with `amount` as `NULL` ([Joins](./joins.mdx) explains why):
+
+```sql
+SELECT COUNT(*) AS all_rows,
+       COUNT(o.amount) AS amounts,
+       ROUND(AVG(o.amount), 2) AS avg_amount,
+       ROUND(AVG(COALESCE(o.amount, 0)), 2) AS avg_with_zero
+FROM customers c
+LEFT JOIN orders o ON o.customer_id = c.id;
+```
+
+| all_rows | amounts | avg_amount | avg_with_zero |
+| --- | --- | --- | --- |
+| 12 | 10 | 157.50 | 131.25 |
+
+12 rows, but only 10 amounts. `AVG` divides the total, 1,575, by **10**, not 12. If "no order" should count as 0, say so with `COALESCE`. (`ROUND(..., 2)` just keeps two decimal places.)
+
+### The NOT IN trap
+
+"Which employees are not managers?" A manager is anyone whose `id` appears in someone's `manager_id`. The natural answer uses a **subquery** (a query inside another query, in parentheses):
+
+```sql
+SELECT name
+FROM employees
+WHERE id NOT IN (SELECT manager_id FROM employees);
+```
+
+**No rows.** There should be six: Chen, Divya, Fatima, Gabe, Ivan and Jo.
+
+The subquery returns the managers' ids 1, 2, 5 and 8 (some more than once), **plus a `NULL`**: Asha's, because Asha has no manager. So for Chen (id 3), `NOT IN` checks:
+
+`3 <> 1 AND 3 <> 2 AND 3 <> 5 AND 3 <> 8 AND 3 <> NULL`
+
+The last part is UNKNOWN, so the whole `AND` is UNKNOWN, never TRUE. For managers like Ben, one part is FALSE. Either way, no row is ever TRUE, so `WHERE` drops them all. **One `NULL` in the list, and `NOT IN` returns nothing.** (`IN` is safe: `id IN (...)` still finds Asha, Ben, Eli and Hana, because `TRUE OR UNKNOWN` is TRUE.)
+
+**Fix 1: use `NOT EXISTS`.** This is the usual interview answer:
+
+```sql
+SELECT e.name
+FROM employees e
+WHERE NOT EXISTS (
+  SELECT 1 FROM employees m WHERE m.manager_id = e.id
+);
+```
+
+For each employee, it asks: "Is there any row whose `manager_id` is my `id`?" That's always a plain yes or no, never unknown, so it returns the six non-managers: Chen, Divya, Fatima, Gabe, Ivan and Jo. `SELECT 1` just means "return something": `EXISTS` only cares whether a row is found. More in [Subqueries, CTEs and UNION](./subqueries-ctes-union.mdx).
+
+**Fix 2: keep `NULL`s out of the list.** (The `LEFT JOIN ... WHERE ... IS NULL` pattern from [Joins](./joins.mdx) is also safe.)
+
+```sql
+SELECT name
+FROM employees
+WHERE id NOT IN (
+  SELECT manager_id FROM employees WHERE manager_id IS NOT NULL
+);
+-- Chen, Divya, Fatima, Gabe, Ivan, Jo
+```
+
+### NULLs in ORDER BY
+
+```sql
+SELECT name, city
+FROM customers
+ORDER BY city;
+-- Sara, Sara K (Delhi), Vik (Mumbai), Ravi, Uma (Pune), then Tom (NULL) last
+```
+
+PostgreSQL sorts `NULL`s last, most others first. To be sure, add `NULLS FIRST` or `NULLS LAST` (MySQL and SQL Server don't have it).
+
+## Common mistakes
+
+- **"`NULL` is the same as 0 or empty text."** `NULL` means unknown. `0` and `''` are real, known values.
+- **Writing `= NULL` or `<> NULL`.** The answer is always UNKNOWN, so no rows match. Use `IS NULL` or `IS NOT NULL`.
+- **"`city <> 'Pune'` returns everyone outside Pune."** It also drops Tom, whose city is unknown. Add `OR city IS NULL` if you want him.
+- **"`COUNT(column)` counts rows."** It counts values that aren't `NULL`. `COUNT(*)` counts rows.
+- **"`AVG` treats `NULL` as 0."** It skips `NULL`s and averages only the known values. Use `AVG(COALESCE(x, 0))` if missing should count as 0.
+- **"The `SUM` of nothing is 0."** It's `NULL`. Write `COALESCE(SUM(amount), 0)`.
+- **`NOT IN` with a subquery that can return `NULL`.** It returns no rows. Use `NOT EXISTS`.
+
+## In the interview
+
+> "NULL means the value is unknown or missing, not zero or an empty string. Any comparison with NULL, even NULL = NULL, gives UNKNOWN, and WHERE keeps only the rows where the condition is TRUE, so I test with IS NULL or IS NOT NULL. COUNT(*) counts all rows, while COUNT(column), SUM, AVG, MIN and MAX skip NULLs. The classic trap is NOT IN: if the list or subquery contains a NULL, it returns no rows, so I use NOT EXISTS instead. To show a default in place of NULL, I use COALESCE."
+
+**Likely follow-up:** "Why does NOT IN return nothing when the subquery has a NULL?"
+
+**Answer:** "x NOT IN (1, 2, NULL) means x is not equal to 1, AND not equal to 2, AND not equal to NULL. The last part is UNKNOWN for every row, so the whole AND can never be TRUE, and WHERE keeps only TRUE rows. NOT EXISTS only asks whether a matching row exists, which is always a plain yes or no."
+
+<Callout title="Remember this" type="success">
+  - **NULL means unknown**: not 0, and not empty text.
+  - Test with **`IS NULL` / `IS NOT NULL`**. `= NULL` never matches; even `NULL = NULL` is **UNKNOWN**.
+  - **`WHERE` keeps only TRUE**: FALSE and UNKNOWN rows are dropped, so Tom vanishes from `city <> 'Pune'`.
+  - **`COUNT(*)`** counts rows. **`COUNT(column)`**, **SUM**, **AVG**, **MIN** and **MAX** skip NULLs.
+  - **`NOT IN`** with a NULL in the list returns **no rows**. Use **`NOT EXISTS`**.
+  - **`COALESCE(x, default)`** shows a default; `COALESCE(SUM(x), 0)` for empty totals.
+</Callout>

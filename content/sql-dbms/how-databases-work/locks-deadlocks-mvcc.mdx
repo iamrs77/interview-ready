@@ -1,0 +1,206 @@
+---
+title: "Locks, Deadlocks and MVCC"
+description: "Shared and exclusive locks, how deadlocks happen, and how MVCC lets readers and writers not block each other."
+icon: Lock
+---
+
+## The idea
+
+When two transactions want the same row at the same time, the database needs a rule for who goes first. A **lock** is that rule: a mark on a row, or a whole table, that says "I'm using this. Wait your turn."
+
+Think of a shared document at work. Any number of people can **read** it at once. But while one person is **editing** a paragraph, the others must wait, or they'd overwrite each other. And if two people each hold something the other needs, and neither lets go, both wait forever. In a database, that's a **deadlock**.
+
+Interviews ask three things here: shared vs exclusive locks, what a deadlock is and how to avoid one, and what **MVCC** is: the trick that lets PostgreSQL and MySQL read without most locks.
+
+The examples use the [sample database](../index.mdx#the-sample-database) and two real PostgreSQL **sessions**, A and B: two separate connections, like two people each with their own window open on the database. Both run at the default level, READ COMMITTED.
+
+## How it works
+
+### Shared and exclusive locks
+
+- A **shared lock** (read lock) says "I'm reading this. Nobody change it." Many transactions can hold one on the same row at once.
+- An **exclusive lock** (write lock) says "I'm changing this. Everybody wait." Only one transaction can hold it.
+
+Who can go together on the same row:
+
+| Already held | Another wants a shared lock | Another wants an exclusive lock |
+| --- | --- | --- |
+| **Shared** | Yes, at once | Waits |
+| **Exclusive** | Waits | Waits |
+
+A transaction keeps its locks until it **commits or rolls back**. `UPDATE` and `DELETE` take an exclusive lock on every row they change. In PostgreSQL and MySQL, at their default levels, a plain `SELECT` takes **no row lock** (see MVCC below). To ask for a shared lock, write `SELECT ... FOR SHARE`.
+
+### Two-phase locking
+
+The textbook rule behind this is **two-phase locking (2PL)**: a transaction takes all its locks first, then releases them, and never takes a new lock after it has released one. **Strict 2PL** holds them until commit: the "keeps its locks until it ends" rule above. It's the classic way to make transactions running at the same time give the same result as running one after another.
+
+### Row locks and table locks
+
+| Lock | Covers | Taken by |
+| --- | --- | --- |
+| **Row lock** | One row | `UPDATE`, `DELETE`, `SELECT ... FOR UPDATE` |
+| **Table lock** | The whole table | Many `ALTER TABLE` commands, `LOCK TABLE` |
+
+Row locks are small. When session A updated Chen and session B updated Divya at the same time, neither waited. Table locks are big. In PostgreSQL, adding a column locks the whole table, so even a plain read from another session has to wait. That's why changing a big, busy table can freeze the app for everyone who uses that table.
+
+### SELECT ... FOR UPDATE
+
+`FOR UPDATE` reads rows **and** locks them, as if you were about to update them. Use it when you read a value, decide something in your app, then write. Nobody can change the row in between.
+
+```sql
+-- Session A: read Chen's salary and lock the row
+BEGIN;
+SELECT name, salary FROM employees WHERE id = 3 FOR UPDATE;
+```
+
+| name | salary |
+| --- | --- |
+| Chen | 95000 |
+
+```sql
+-- Session B: also wants to read and lock Chen. It waits.
+BEGIN;
+SELECT name, salary FROM employees WHERE id = 3 FOR UPDATE;
+
+-- Session A: gives the raise and commits
+UPDATE employees SET salary = 100000 WHERE id = 3;
+COMMIT;
+```
+
+Only now does session B get its answer, and it's the **new** value, so B can't build on an old number:
+
+| name | salary |
+| --- | --- |
+| Chen | 100000 |
+
+While A held the lock, a plain `SELECT` from B (no `FOR UPDATE`) did **not** wait: it returned 95000 at once.
+
+### Deadlocks
+
+A **deadlock** is two transactions each holding a lock the other one needs. Neither can go on. The classic way to make one: two sessions update the same two rows in **opposite order**. We ran this:
+
+```sql
+-- Session A
+BEGIN;
+UPDATE employees SET salary = salary + 1000 WHERE id = 3;  -- locks Chen
+
+-- Session B
+BEGIN;
+UPDATE employees SET salary = salary + 1000 WHERE id = 4;  -- locks Divya
+
+-- Session A: wants Divya, held by B. Waits.
+UPDATE employees SET salary = salary + 1000 WHERE id = 4;
+
+-- Session B: wants Chen, held by A. Now each waits for the other.
+UPDATE employees SET salary = salary + 1000 WHERE id = 3;
+```
+
+About one second later, PostgreSQL stopped session A with this error:
+
+```text
+ERROR:  deadlock detected
+```
+
+PostgreSQL rolled back session A's whole transaction, which freed Chen's row, so session B's update went through at once. After B committed, only B's raises were left:
+
+| id | name | salary |
+| --- | --- | --- |
+| 3 | Chen | 96000 |
+| 4 | Divya | 96000 |
+
+### The four conditions for a deadlock
+
+A deadlock can happen only when **all four** of these are true at once:
+
+1. **Mutual exclusion:** only one transaction can hold the lock (an exclusive lock).
+2. **Hold and wait:** a transaction holds one lock while it waits for another.
+3. **No preemption:** nobody can take a lock away. Only its owner lets go of it.
+4. **Circular wait:** A waits for B, and B waits for A: a circle.
+
+Break any one of them, and deadlocks can't happen. Locking rows in the same order, below, breaks the circle.
+
+### How databases find and break deadlocks
+
+- The database tracks **who is waiting for whom** (a **wait-for graph**). A circle in it, like A waits for B and B waits for A, is a deadlock.
+- It picks one transaction as the **victim**, rolls it back with an error, and the others go on. The app should **retry** the victim.
+- PostgreSQL checks after about a second.
+
+**How to avoid them:**
+
+1. **Lock rows in the same order** everywhere, for example lowest `id` first. When both sessions updated Chen first and Divya second, session B simply waited for A to commit, then went on. No circle, no error.
+2. **Keep transactions short.** Fewer locks, held for less time. Never wait for a user or a slow API call inside a transaction.
+3. **Retry** when you get a deadlock error. Under load, one can still happen, and a retry is safe.
+
+### MVCC: readers and writers don't block each other
+
+**MVCC** (Multi-Version Concurrency Control) means the database keeps **old versions** of a row for a while after it changes. A writer makes a new version. A reader reads the version that was committed when its **snapshot** (its picture of the data) was taken. It's like a shared document where everyone keeps seeing the last saved copy until you press save.
+
+```sql
+-- Session A: changes Chen, does not commit yet
+BEGIN;
+UPDATE employees SET salary = 100000 WHERE id = 3;
+
+-- Session B: reads Chen. No waiting, and the old version:
+SELECT name, salary FROM employees WHERE id = 3;
+```
+
+| name | salary |
+| --- | --- |
+| Chen | 95000 |
+
+```sql
+-- Session A
+COMMIT;
+
+-- Session B: now sees the new version
+SELECT name, salary FROM employees WHERE id = 3;
+-- Chen | 100000
+```
+
+It works the other way round too: a writer never waits for a reader. This is how [isolation levels](./isolation-levels.mdx) give each transaction a steady picture without blocking anyone.
+
+- **Writers still block writers.** Two updates of the same row still wait, as above.
+- **Where the old versions go:** **PostgreSQL** writes each new version as a new row in the table, and VACUUM later removes the dead ones. **MySQL** changes the row in place and keeps the old version in an **undo log**. A very long transaction keeps old versions alive, so PostgreSQL tables bloat and MySQL's undo log grows.
+
+### Optimistic vs pessimistic locking
+
+| | Pessimistic | Optimistic |
+| --- | --- | --- |
+| **Idea** | Lock first, then change | Lock nothing; when saving, check nobody changed the row |
+| **How** | `SELECT ... FOR UPDATE` | A `version` column: save only `WHERE id = 3 AND version = 1`, and add 1 to it |
+| **On a clash** | The second one waits | The second save changes 0 rows, and the app retries |
+| **Best when** | Clashes are common and the work is short | Clashes are rare, or a person edits for minutes |
+
+For more on both, with examples, see the System Design lesson on [Locks and Deadlocks](../../system-design/databases/locking.mdx).
+
+## Common mistakes
+
+- **"A plain `SELECT` locks the rows it reads."** Not in PostgreSQL or MySQL: MVCC lets it read without a row lock. Use `FOR UPDATE` or `FOR SHARE` when you need one.
+- **"MVCC means no locks at all."** Writers still lock the rows they change. Two updates of the same row still wait.
+- **"Deadlocks are a database bug."** They come from the app taking locks in different orders. The database breaks them, and the app should retry.
+- **"A deadlock hangs forever."** The database finds it and rolls back one victim. In PostgreSQL that takes about a second by default.
+- **Reading, deciding in app code, then updating, without `FOR UPDATE`.** Another session can change the row in between, and one change gets lost.
+- **Long transactions.** They hold locks longer, make deadlocks more likely, and keep old row versions from being cleaned up.
+- **"`ALTER TABLE` is harmless."** Many forms lock the whole table, and even reads wait.
+
+## In the interview
+
+> "A shared lock is for reading: many transactions can hold it together. An exclusive lock is for writing: only one transaction holds it, and the others wait. Most locks are row locks, so transactions on different rows don't block each other, but commands like ALTER TABLE can lock the whole table. A deadlock is two transactions each waiting for a lock the other holds. The database finds the circle, rolls one back with an error, and the app retries. To avoid them, lock rows in the same order and keep transactions short. PostgreSQL and MySQL also use MVCC: they keep old row versions, so readers see a snapshot and never block writers, or the other way round."
+
+**Likely follow-up:** "Two jobs keep deadlocking on the same rows. What do you do?"
+
+**Answer:** "Make every code path touch the rows in the same order, for example by ID, so one job just waits for the other instead of forming a circle. Keep the transactions short. And catch the deadlock error and retry the whole transaction, because under load it can still happen."
+
+**Likely follow-up:** "What's the downside of MVCC?"
+
+**Answer:** "Old row versions take space. PostgreSQL writes each new version as a new row in the table, and VACUUM later removes the dead ones. MySQL changes the row in place and keeps the old version in an undo log. A very long transaction keeps old versions alive, so PostgreSQL tables bloat and MySQL's undo log grows. And MVCC doesn't stop two writers clashing: they still lock rows."
+
+<Callout title="Remember this" type="success">
+  - **Shared** (read) locks go together. **Exclusive** (write) locks make everyone else wait.
+  - **Row locks** for `UPDATE`, `DELETE` and `FOR UPDATE`. **Table locks** for many `ALTER TABLE`s.
+  - **`SELECT ... FOR UPDATE`** reads and locks a row, so nobody changes it before you write.
+  - **Deadlock**: two transactions wait for each other. The database **rolls one back**, the app **retries**.
+  - Avoid deadlocks: **same lock order**, **short transactions**.
+  - **MVCC**: old row versions, so **readers and writers don't block each other**. Writers still block writers.
+  - **Pessimistic**: lock first. **Optimistic**: check a version when saving.
+</Callout>

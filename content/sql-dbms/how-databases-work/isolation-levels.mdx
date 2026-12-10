@@ -1,0 +1,179 @@
+---
+title: "Isolation Levels and Their Problems"
+description: "Dirty, non-repeatable and phantom reads, lost updates, and the four levels."
+icon: Shield
+---
+
+## The idea
+
+A busy database runs many **transactions** at the same time. (A transaction is a group of statements that succeed or fail together, from `BEGIN` to `COMMIT`. See [Transactions and ACID](./transactions-acid.mdx).) When two of them touch the same rows, one can see the other's work at the wrong moment.
+
+Think of a shared notice board in an office. While you read it, a colleague is pinning up new notes and crossing out old ones. Can you see a note they are still writing? If you read the same note twice, can it change in between? **Isolation** is the set of rules that answers these questions. The **isolation level** is the setting that picks how strict those rules are.
+
+Stricter is safer, but slower: more waiting, or more transactions that fail and must be retried. "What are the isolation levels, and which problems does each one stop?" is one of the most asked DBMS questions.
+
+The stories use the [sample database](../index.mdx#the-sample-database). Two people use it at once: **Asha**, the boss, who reads salaries for a report, and **Ben**, Chen's manager, who gives raises.
+
+## How it works
+
+### The four problems
+
+| Problem | In one line |
+| --- | --- |
+| **Dirty read** | You read a change that is **not committed** yet, and may still be undone |
+| **Non-repeatable read** | You read the **same row twice** and get **two different values** |
+| **Phantom read** | You run the **same search twice** and **new rows** appear (or old ones vanish) |
+| **Lost update** | Two people change the same value, and one change is **silently overwritten** |
+
+**Dirty read.** Ben starts changing Chen's salary from 95,000 to 200,000, a typo. He hasn't committed. Asha's report reads Chen's salary and gets 200,000. Ben spots the typo and rolls back. Asha's report now shows a salary that **never existed**.
+
+**Non-repeatable read.** Asha reads Chen's salary: 95,000. Ben gives Chen a raise to 100,000 and commits. Asha reads Chen's salary again, in the same transaction: 100,000. Ben did nothing wrong. The problem is that Asha can't trust what she read a moment ago.
+
+**Phantom read.** Asha counts the Sales team: 3 people. Eli, the Sales manager, hires Kim into Sales and commits. Asha counts again: 4. A non-repeatable read is a row that **changed**. A phantom is a row that **appeared** or disappeared.
+
+**Lost update.** Asha and Ben both want to give Chen a raise. Both read 95,000. Asha adds 5,000 and saves 100,000. Ben adds 10,000 and saves 105,000. Chen ends with 105,000, not 110,000. **Asha's raise is lost**, and nobody saw an error.
+
+### The four levels
+
+The SQL standard names four levels. Each one stops more problems than the one before it:
+
+| Level | Dirty read | Non-repeatable read | Phantom read |
+| --- | --- | --- | --- |
+| **READ UNCOMMITTED** | Possible | Possible | Possible |
+| **READ COMMITTED** | No | Possible | Possible |
+| **REPEATABLE READ** | No | No | Possible |
+| **SERIALIZABLE** | No | No | No |
+
+Lost updates aren't in the standard's table: see below.
+
+In practice, PostgreSQL's REPEATABLE READ also stops phantoms, and MySQL's stops almost all of them. And PostgreSQL runs READ UNCOMMITTED as READ COMMITTED, so it never shows dirty reads.
+
+- **READ UNCOMMITTED:** you may see other people's unfinished changes. Almost never used.
+- **READ COMMITTED:** each **statement** sees only committed data, as it was when that statement started.
+- **REPEATABLE READ:** the whole **transaction** sees one **snapshot**: a picture of the data taken at its first query.
+- **SERIALIZABLE:** the result is the same as if the transactions ran **one after another**. To get there, the database makes some of them wait, or stops one with an error, and the app must retry it.
+
+### The defaults
+
+| Database | Default level |
+| --- | --- |
+| PostgreSQL | READ COMMITTED |
+| MySQL | REPEATABLE READ |
+| SQL Server | READ COMMITTED |
+
+So the same app code can behave differently on PostgreSQL and MySQL. In PostgreSQL, you pick the level when you start a transaction:
+
+```sql
+BEGIN ISOLATION LEVEL REPEATABLE READ;
+```
+
+In MySQL and SQL Server, run `SET TRANSACTION ISOLATION LEVEL REPEATABLE READ;` **before** the transaction starts.
+
+### Seeing it for real: a non-repeatable read
+
+Two real **sessions** on PostgreSQL (two separate connections, like two people each with their own window open on the database), at the default level, READ COMMITTED. Session A is Asha's report, session B is Ben:
+
+```sql
+-- Session A (Asha)
+BEGIN;
+SELECT salary FROM employees WHERE name = 'Chen';
+-- 95000
+
+-- Session B (Ben): a raise, committed at once
+UPDATE employees SET salary = 100000 WHERE name = 'Chen';
+
+-- Session A: the same query, in the same transaction
+SELECT salary FROM employees WHERE name = 'Chen';
+-- 100000
+COMMIT;
+```
+
+The answer changed inside one transaction. At READ COMMITTED, **each statement** takes a fresh look at the committed data.
+
+Now the same steps, but session A asks for REPEATABLE READ:
+
+```sql
+-- Session A (Asha)
+BEGIN ISOLATION LEVEL REPEATABLE READ;
+SELECT salary FROM employees WHERE name = 'Chen';
+-- 95000
+
+-- Session B (Ben)
+UPDATE employees SET salary = 100000 WHERE name = 'Chen';
+
+-- Session A
+SELECT salary FROM employees WHERE name = 'Chen';
+-- 95000   (still the same)
+COMMIT;
+SELECT salary FROM employees WHERE name = 'Chen';
+-- 100000  (a new transaction sees the raise)
+```
+
+The whole transaction reads from **one snapshot**, so Ben's raise stays hidden until Asha's transaction ends. Ben was never blocked: he didn't wait for Asha at all. The trick behind this is MVCC, in [Locks, Deadlocks and MVCC](./locks-deadlocks-mvcc.mdx).
+
+Phantoms behave the same way. Asha counted the Sales team twice, while session B added Kim to Sales in between:
+
+| Asha's level | First count | Second count |
+| --- | --- | --- |
+| READ COMMITTED | 3 | 4 |
+| REPEATABLE READ | 3 | 3 |
+
+### Lost updates, and how to stop them
+
+The lost update story, run for real at READ COMMITTED. Both sessions read 95000, then each writes back its own sum:
+
+```sql
+-- Session A (Asha) and session B (Ben) each run:
+BEGIN;
+SELECT salary FROM employees WHERE name = 'Chen';
+-- 95000
+
+-- Session A
+UPDATE employees SET salary = 100000 WHERE name = 'Chen';
+COMMIT;
+
+-- Session B
+UPDATE employees SET salary = 105000 WHERE name = 'Chen';
+COMMIT;
+
+SELECT salary FROM employees WHERE name = 'Chen';
+-- 105000  (Asha's 5,000 is gone)
+```
+
+At REPEATABLE READ, PostgreSQL stops this: session B's write fails with an error, and the app retries it (MySQL lets the write through, and the raise is still lost).
+
+The simplest fix: **let the database do the math** (`SET salary = salary + 5000`). At READ COMMITTED the second update just waits, then adds to the new value. At stricter levels in PostgreSQL it gets an error instead, and the app retries.
+
+When we ran it in two sessions at once (one adding 5000, one 10000), Chen ended with 110000. Another fix is to lock the row while you read it, with `SELECT ... FOR UPDATE` (see [Locks, Deadlocks and MVCC](./locks-deadlocks-mvcc.mdx)).
+
+For how snapshots work inside, see the System Design lesson on [Isolation Levels](../../system-design/databases/isolation-levels.mdx).
+
+## Common mistakes
+
+- **"A higher level is always better."** It costs waiting, or errors that the app must retry. Most apps run fine on the default.
+- **"At READ COMMITTED, my transaction sees one steady picture."** Only each **statement** does. Two `SELECT`s in one transaction can disagree.
+- **"REPEATABLE READ stops everything."** The standard still allows phantoms there, and in MySQL lost updates still happen. Only SERIALIZABLE stops them all.
+- **"Every database has the same default."** PostgreSQL and SQL Server use READ COMMITTED. MySQL uses REPEATABLE READ.
+- **Reading a value, changing it in app code, and writing it back.** That's how updates get lost. Write `SET salary = salary + 5000`, or lock the row first.
+- **Adding `WITH (NOLOCK)` in SQL Server to make reads faster.** It means READ UNCOMMITTED for that table: you can read dirty data.
+
+## In the interview
+
+> "Isolation decides how much transactions running at the same time see of each other's work. There are four classic problems: a dirty read sees data that isn't committed yet, a non-repeatable read gets a new value when it reads the same row again, a phantom read finds new rows when it repeats a search, and a lost update is one write silently overwriting another. The standard has four levels. READ UNCOMMITTED allows dirty reads, READ COMMITTED stops them, REPEATABLE READ also stops non-repeatable reads, and SERIALIZABLE stops everything, as if transactions ran one at a time. PostgreSQL and SQL Server default to READ COMMITTED, and MySQL to REPEATABLE READ. A higher level is safer, but costs more waiting or retries."
+
+**Likely follow-up:** "How would you stop a lost update?"
+
+**Answer:** "Do the math inside the UPDATE, like setting salary to salary plus 5,000, so the database applies it to the latest value. If the app must read first and decide, lock the row with SELECT FOR UPDATE, or use a version column and check it when saving. In PostgreSQL, REPEATABLE READ also catches it: the second writer gets an error and retries."
+
+**Likely follow-up:** "Which level would you use?"
+
+**Answer:** "The default, READ COMMITTED, for most apps, with updates that do the math in the database, or row locks at the few risky spots. REPEATABLE READ for a report that must see one moment in time. SERIALIZABLE for rules that span many rows, like no double booking, when the app can retry."
+
+<Callout title="Remember this" type="success">
+  - **Dirty read**: uncommitted data. **Non-repeatable read**: same row, new value. **Phantom**: same search, new rows. **Lost update**: one write overwrites another.
+  - Weakest to strongest: **READ UNCOMMITTED → READ COMMITTED → REPEATABLE READ → SERIALIZABLE**.
+  - Defaults: **READ COMMITTED** in PostgreSQL and SQL Server, **REPEATABLE READ** in MySQL.
+  - READ COMMITTED: a fresh look **per statement**. REPEATABLE READ: one **snapshot per transaction**.
+  - Stop lost updates with **`SET x = x + 1`**, **`FOR UPDATE`**, or a stricter level plus **retry**.
+  - Stricter is **safer but slower**.
+</Callout>

@@ -572,6 +572,44 @@ A page that is not written yet has `planned: true` in its frontmatter (it shows 
 - ✅ Frontend Security: XSS, CSP and Clickjacking
 - ✅ Accessibility Essentials
 
+## SQL and DBMS
+
+**Written: 22 of 22**
+
+### Guide
+- ✅ Start Here
+- ✅ Cheat Sheet
+- ✅ Last-Minute Revision
+
+### 1. DBMS Basics
+- ✅ What a DBMS Is
+- ✅ Keys and Constraints
+- ✅ Relationships and the ER Model
+- ✅ Normalization
+
+### 2. Writing SQL
+- ✅ SELECT Basics
+- ✅ NULL and Its Traps
+- ✅ Joins
+- ✅ GROUP BY and HAVING
+- ✅ Subqueries, CTEs and UNION
+- ✅ Window Functions
+- ✅ Changing Data
+
+### 3. Classic SQL Questions
+- ✅ Ranking and Top N
+- ✅ Duplicates, Streaks and Running Totals
+
+### 4. How Databases Work
+- ✅ Indexes
+- ✅ Reading a Query Plan
+- ✅ Transactions and ACID
+- ✅ Isolation Levels and Their Problems
+- ✅ Locks, Deadlocks and MVCC
+
+### 5. Beyond the Basics
+- ✅ Views, Stored Procedures and Triggers
+
 ## Git
 
 **Written: 10 of 10**

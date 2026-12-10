@@ -1,0 +1,173 @@
+---
+title: "Cheat Sheet"
+description: "SQL syntax, the classic queries and the DBMS concepts on one page, for the night before."
+icon: ScrollText
+---
+
+## Keys and normal forms
+
+| Key | What it is |
+| --- | --- |
+| **Primary key** | Picks out each row. Unique, never `NULL`, one per table |
+| **Foreign key** | A column that points to a key, usually the primary key, in another table or the same table |
+| **Candidate key** | Any column (or set) that could be the primary key |
+| **Super key** | Any set of columns that's unique, even with extra columns |
+| **Composite key** | A key made of two or more columns |
+
+**Primary key vs unique:** a table has one primary key and it can't be `NULL`. It can have many unique columns, and most databases let a unique column hold `NULL`.
+
+| Normal form | Rule, in plain words |
+| --- | --- |
+| **1NF** | One value per cell, no repeating groups |
+| **2NF** | 1NF, and every **non-key** column depends on the **whole** key, not part of it |
+| **3NF** | 2NF, and no **non-key** column depends on another non-key column |
+| **BCNF** | Every column that decides another column is a key |
+
+Normalize to stop **update, insert and delete anomalies**. Denormalize on purpose when reads matter more. See [Normalization](./dbms-basics/normalization.mdx).
+
+## SQL in the order it runs
+
+**FROM / JOIN → WHERE → GROUP BY → HAVING → SELECT → DISTINCT → ORDER BY → LIMIT.** That's why a `SELECT` alias can't be used in `WHERE`, but can in `ORDER BY`. See [SELECT Basics](./writing-sql/select-basics.mdx).
+
+| Join | Keeps |
+| --- | --- |
+| `INNER JOIN` | Only rows that match on both sides |
+| `LEFT JOIN` | All of the left table, `NULL`s where nothing matched |
+| `RIGHT JOIN` | All of the right table (usually written as a `LEFT JOIN`) |
+| `FULL JOIN` | Everything from both sides (not in MySQL) |
+| `CROSS JOIN` | Every pair of rows |
+| Self join | A table matched with itself, with two aliases |
+
+A filter on the right table of a `LEFT JOIN` goes in **`ON`**, not `WHERE`. Joins can **multiply rows**. See [Joins](./writing-sql/joins.mdx).
+
+## NULL rules
+
+- `= NULL` never matches. Use **`IS NULL`**.
+- `WHERE` keeps only TRUE rows: a comparison with `NULL` is UNKNOWN, so the row is dropped.
+- **`COUNT(*)`** counts rows. `COUNT(column)`, `SUM`, `AVG`, `MIN`, `MAX` **skip NULLs**.
+- **`NOT IN`** with a `NULL` in the list returns **nothing**. Use **`NOT EXISTS`**.
+- **`COALESCE(x, 0)`** gives a default.
+
+See [NULL and Its Traps](./writing-sql/null-traps.mdx).
+
+## Grouping, subqueries and windows
+
+| | Use it for |
+| --- | --- |
+| `GROUP BY` | One row per group. Every selected column is grouped or aggregated |
+| `WHERE` vs `HAVING` | `WHERE` filters **rows before** grouping, `HAVING` filters **groups after** |
+| `EXISTS` / `NOT EXISTS` | "Is there a matching row?" Safe with `NULL`s |
+| `WITH` (a CTE) | A named step inside one query. `WITH RECURSIVE` walks a hierarchy |
+| `UNION` / `UNION ALL` | Stack results. `UNION` removes duplicates, `UNION ALL` keeps them and is faster |
+| `OVER (PARTITION BY … ORDER BY …)` | A window function: a calculation across related rows that **keeps every row** |
+| `CASE WHEN … THEN … ELSE … END` | Gives a value by condition, e.g. salary bands, or `SUM(CASE WHEN … THEN 1 ELSE 0 END)` for counting by condition |
+
+The three 95,000 earners, ranked by salary:
+
+| Function | Their numbers | Next person |
+| --- | --- | --- |
+| `ROW_NUMBER` | 3, 4, 5 | 6 |
+| `RANK` | 3, 3, 3 | 6 |
+| `DENSE_RANK` | 3, 3, 3 | 4 |
+
+A window function can't go in `WHERE`: rank in a CTE, then filter outside. See [Window Functions](./writing-sql/window-functions.mdx).
+
+## The classic queries
+
+```sql
+-- Second highest salary (120000)
+SELECT MAX(salary) FROM employees
+WHERE salary < (SELECT MAX(salary) FROM employees);
+
+-- Nth highest salary, here N = 4 (90000, Eli)
+-- DENSE_RANK, not RANK: after the 95000 tie, RANK = 4 finds nobody
+WITH ranked AS (
+  SELECT salary, DENSE_RANK() OVER (ORDER BY salary DESC) AS rnk
+  FROM employees
+)
+SELECT DISTINCT salary FROM ranked WHERE rnk = 4;
+
+-- Top earner in each department (Asha, Gabe, Hana)
+WITH ranked AS (
+  SELECT name, department_id, salary,
+         RANK() OVER (PARTITION BY department_id ORDER BY salary DESC) AS rnk
+  FROM employees
+  WHERE department_id IS NOT NULL
+)
+SELECT name, department_id, salary FROM ranked WHERE rnk = 1;
+
+-- Earns more than their manager (Gabe)
+SELECT e.name
+FROM employees e
+JOIN employees m ON e.manager_id = m.id
+WHERE e.salary > m.salary;
+
+-- Duplicate emails (sara@mail.com, 2 copies)
+SELECT email, COUNT(*) AS copies
+FROM customers
+GROUP BY email
+HAVING COUNT(*) > 1;
+
+-- Customers with no orders (Vik, Sara K)
+SELECT c.name
+FROM customers c
+WHERE NOT EXISTS (SELECT 1 FROM orders o WHERE o.customer_id = c.id);
+
+-- Running total of sales by date (the two Jan 6 orders: 370, then 670)
+-- add id so tied dates count one row at a time
+SELECT order_date, amount,
+       SUM(amount) OVER (ORDER BY order_date, id) AS running_total
+FROM orders
+ORDER BY order_date, id;
+```
+
+Streaks of days in a row use **date minus `ROW_NUMBER`**, and change over time uses **`LAG`**: both are in [Duplicates, Streaks and Running Totals](./classic-questions/duplicates-streaks-running-totals.mdx).
+
+## Changing data
+
+| | `DELETE` | `TRUNCATE` | `DROP` |
+| --- | --- | --- | --- |
+| Removes | The rows you pick | All rows | The whole table |
+| `WHERE`? | Yes | No | No |
+| Kind | DML | DDL | DDL |
+| Undo with `ROLLBACK`? | Yes | PostgreSQL and SQL Server yes, MySQL and Oracle no | PostgreSQL and SQL Server yes, MySQL no |
+| Speed | Slow on big tables | Fast | Fast |
+
+`UPDATE` or `DELETE` with **no `WHERE`** changes **every row**. See [Changing Data](./writing-sql/changing-data.mdx).
+
+## How databases work
+
+- **Index:** a sorted copy of some columns (a **B-tree**) with pointers to rows. Speeds up `WHERE`, `JOIN` and `ORDER BY`. Costs slower writes and space.
+- **Clustered** = the table itself in key order, one per table (MySQL: the primary key). **Non-clustered** = separate, many per table. PostgreSQL has no clustered indexes in this sense.
+- **Leftmost prefix:** an index on `(department_id, salary)` helps `department_id` alone, and usually not `salary` alone. A **covering index** answers the query by itself.
+- An index is skipped for a **function on the column**, a **leading `%` wildcard**, a **type mismatch**, **too many matching rows**, or a **tiny table**. Check with **`EXPLAIN`**.
+
+| Level | Dirty read | Non-repeatable read | Phantom read |
+| --- | --- | --- | --- |
+| READ UNCOMMITTED | Possible | Possible | Possible |
+| READ COMMITTED | No | Possible | Possible |
+| REPEATABLE READ | No | No | Possible |
+| SERIALIZABLE | No | No | No |
+
+In practice, PostgreSQL's REPEATABLE READ also stops phantoms, and MySQL's stops almost all of them.
+
+Defaults: **READ COMMITTED** in PostgreSQL and SQL Server, **REPEATABLE READ** in MySQL. **ACID:** atomicity (all or nothing), consistency (rules hold), isolation (no half-done work seen), durability (committed survives a crash).
+
+- **Locks:** shared (reads) go together, exclusive (writes) wait. **`SELECT … FOR UPDATE`** locks rows you're about to change.
+- **Deadlock:** two transactions wait for each other. The database rolls one back, so the app retries. Avoid it with the **same lock order** and **short transactions**.
+- **MVCC:** old row versions, so **readers and writers don't block each other**.
+- **View** = a saved query. **Materialized view** = saved results, stale until `REFRESH` (PostgreSQL has them; the normal MySQL server doesn't). **Trigger** = runs by itself on `INSERT`, `UPDATE` or `DELETE`.
+
+## One-line answers
+
+| Question | Answer |
+| --- | --- |
+| `WHERE` vs `HAVING`? | `WHERE` filters rows before grouping, `HAVING` filters groups after |
+| `DELETE` vs `TRUNCATE`? | `DELETE` picks rows and is slow. `TRUNCATE` empties the table, fast, and is DDL |
+| `UNION` vs `UNION ALL`? | `UNION` removes duplicates. `UNION ALL` keeps them and is faster |
+| `RANK` vs `DENSE_RANK`? | Both tie. `RANK` skips numbers after a tie, `DENSE_RANK` doesn't |
+| Why `NOT EXISTS` over `NOT IN`? | `NOT IN` returns nothing if the list has a `NULL` |
+| Clustered vs non-clustered index? | Clustered is the table sorted by the key (one). Non-clustered is a separate structure (many) |
+| Why isn't my index used? | A function on the column, a leading `%`, a type mismatch, or most rows match |
+| What is a deadlock? | Two transactions each waiting for the other's lock. The database rolls one back |
+| What is normalization? | Storing each fact once, so changes happen in one place |

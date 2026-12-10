@@ -1,0 +1,225 @@
+---
+title: "Changing Data"
+description: "INSERT, UPDATE and DELETE, and DELETE vs TRUNCATE vs DROP."
+icon: PencilLine
+---
+
+## The idea
+
+So far, every query only **read** data. Three commands change it: **`INSERT`** adds rows, **`UPDATE`** changes values in rows, and **`DELETE`** removes rows. A few more change the **table itself**: `ALTER TABLE`, `TRUNCATE` and `DROP`.
+
+Think of a spreadsheet. `INSERT` adds a line. `UPDATE` edits some cells. `DELETE` removes the lines you pick. `TRUNCATE` clears every line but keeps the sheet and its headings. `DROP` deletes the whole sheet.
+
+Interviews ask two things here. **"DELETE vs TRUNCATE vs DROP?"** is one of the most asked DBMS questions. And the classic trap: an `UPDATE` or `DELETE` **without `WHERE`**, which changes every row.
+
+`DELETE` is **DML**: it works on rows. `TRUNCATE` and `DROP` are **DDL**: they work on the whole table. See [What a DBMS Is](../dbms-basics/what-is-a-dbms.mdx). The examples use the [sample database](../index.mdx#the-sample-database).
+
+## How it works
+
+### INSERT: add rows
+
+One row:
+
+```sql
+INSERT INTO departments (id, name)
+VALUES (5, 'Finance');
+```
+
+Many rows in one statement, separated by commas:
+
+```sql
+INSERT INTO customers (id, name, email, city)
+VALUES
+  (7, 'Wen',  'wen@mail.com',  'Pune'),
+  (8, 'Xavi', 'xavi@mail.com', 'Goa');
+```
+
+The two new rows:
+
+| id | name | email | city |
+| --- | --- | --- | --- |
+| 7 | Wen | wen@mail.com | Pune |
+| 8 | Xavi | xavi@mail.com | Goa |
+
+Always **list the columns**. Then the values can't land in the wrong column, and the query still works if someone adds a column later. A column you leave out gets its default value, or `NULL`.
+
+The database checks the table's rules on every insert. Add a department with an `id` that's taken, like `(1, 'Legal')`, and it refuses: `ERROR:  duplicate key value violates unique constraint "departments_pkey"`. See [Keys and Constraints](../dbms-basics/keys-and-constraints.mdx).
+
+### UPDATE: change rows, with WHERE
+
+Give everyone in Sales a 5,000 raise:
+
+```sql
+UPDATE employees
+SET salary = salary + 5000
+WHERE department_id = 2;
+```
+
+3 rows change. The Sales team afterwards:
+
+| name | salary |
+| --- | --- |
+| Eli | 95000 |
+| Fatima | 75000 |
+| Gabe | 100000 |
+
+`SET` says **what** to change, and `WHERE` says **which rows**. To change several columns at once, separate them with commas: `SET a = 1, b = 2`.
+
+### The classic mistake: UPDATE without WHERE
+
+```sql
+UPDATE employees
+SET salary = 100000;
+-- UPDATE 10
+```
+
+**All 10** employees now earn 100,000. Asha's 150,000 and Jo's 55,000 are gone. The database doesn't ask "are you sure?". It does exactly what you wrote.
+
+The safe habit: write the `WHERE` as a `SELECT` first, check that it returns the right rows, then turn it into the `UPDATE`. Or run the change inside a transaction, so you can undo it (see the end of this page). The same goes for `DELETE`.
+
+### DELETE: remove rows, with WHERE
+
+```sql
+DELETE FROM customers
+WHERE id = 5;
+-- DELETE 1
+```
+
+Vik is gone. Leave out the `WHERE`, and `DELETE` removes **every** row in the table.
+
+Now try to delete Ravi, who has orders:
+
+```sql
+DELETE FROM customers
+WHERE id = 1;
+-- ERROR:  update or delete on table "customers" violates foreign key constraint
+--         "orders_customer_id_fkey" on table "orders"
+```
+
+The **foreign key** protects you: Ravi's orders point to him, and deleting him would leave them pointing at nothing. Delete his orders first, or define the key with `ON DELETE CASCADE` so his orders are deleted with him.
+
+### Upsert: insert, or update if the row exists
+
+An **upsert** inserts a row, or updates it if it's already there. A plain `INSERT` of Tom (id 3) fails, because his `id` is taken. In PostgreSQL:
+
+```sql
+INSERT INTO customers (id, name, email, city)
+VALUES
+  (3, 'Tom',  'tom@mail.com',  'Goa'),
+  (9, 'Zara', 'zara@mail.com', 'Pune')
+ON CONFLICT (id) DO UPDATE
+SET city = EXCLUDED.city;
+```
+
+The two rows afterwards:
+
+| id | name | email | city |
+| --- | --- | --- | --- |
+| 3 | Tom | tom@mail.com | Goa |
+| 9 | Zara | zara@mail.com | Pune |
+
+Zara's `id` is free, so she's inserted. Tom's is taken, so instead of failing, his row is updated: his city goes from `NULL` to Goa. `ON CONFLICT (id)` names the column to check, and `EXCLUDED` means "the row I tried to insert". Write `DO NOTHING` instead to skip rows that already exist. MySQL writes `ON DUPLICATE KEY UPDATE`; SQL Server and Oracle use `MERGE`.
+
+### DELETE vs TRUNCATE vs DROP
+
+`TRUNCATE orders;` removes **every row** at once and keeps the empty table. `DROP TABLE orders;` removes **the table itself**.
+
+| | `DELETE` | `TRUNCATE` | `DROP TABLE` |
+| --- | --- | --- | --- |
+| Removes | The rows you pick with `WHERE` (or all of them) | Every row; the empty table stays | The whole table: rows, columns, indexes |
+| `WHERE` allowed | Yes | No | No |
+| Kind of command | DML | DDL | DDL |
+| Can be rolled back | Yes, inside a transaction | PostgreSQL, SQL Server: yes, inside a transaction. MySQL, Oracle: no | PostgreSQL, SQL Server: yes, inside a transaction. MySQL: no |
+| Speed on a big table | Slow: removes and records rows one at a time | Fast: throws the table's storage away in one go | Fast |
+| Resets the ID counter | No | Usually (PostgreSQL: only with `RESTART IDENTITY`) | The table is gone |
+| Fires `DELETE` triggers | Yes | No | No |
+
+The **ID counter** (auto-increment, or identity) is the number the database gives the next new row's `id`. A **trigger** is code that runs by itself when rows change (see [Views, Stored Procedures and Triggers](../beyond-basics/views-procedures-triggers.mdx)).
+
+**"TRUNCATE can't be rolled back"** is only half true. In MySQL and Oracle, it can't be undone (MySQL commits the transaction as soon as `TRUNCATE` runs). In PostgreSQL and SQL Server, it can be rolled back inside a transaction. Here it is in PostgreSQL:
+
+```sql
+BEGIN;
+TRUNCATE orders;
+SELECT COUNT(*) FROM orders;   -- 0
+ROLLBACK;
+SELECT COUNT(*) FROM orders;   -- 10
+```
+
+All 10 orders are back.
+
+One more difference: `TRUNCATE` refuses a table that another table's foreign key points to, because it doesn't check rows one by one. `TRUNCATE customers;` fails with `ERROR:  cannot truncate a table referenced in a foreign key constraint`. In PostgreSQL, `TRUNCATE customers CASCADE` also empties every table that points to it: here, `orders` too.
+
+### ALTER TABLE: change the table's shape
+
+Add a column for phone numbers:
+
+```sql
+ALTER TABLE customers
+ADD COLUMN phone TEXT;
+```
+
+The customers table now:
+
+| id | name | phone |
+| --- | --- | --- |
+| 1 | Ravi | NULL |
+| 2 | Sara | NULL |
+| 3 | Tom | NULL |
+| … | … | … |
+
+(6 rows.) The existing rows get `NULL` in the new column, or its default if you give one. `ALTER TABLE` can also drop a column, change a column's type, or add a constraint.
+
+### Copying a table
+
+`CREATE TABLE ... AS SELECT` makes a new table from a query's result:
+
+```sql
+CREATE TABLE pune_customers AS
+SELECT id, name, email
+FROM customers
+WHERE city = 'Pune';
+```
+
+| id | name | email |
+| --- | --- | --- |
+| 1 | Ravi | ravi@mail.com |
+| 4 | Uma | uma@mail.com |
+
+It copies the columns and the rows, but **not the rules**: no primary key, no foreign keys, no `NOT NULL`, no indexes. In PostgreSQL, adding a second row with `id` 1 to `pune_customers` just works. To copy only the columns, with no rows, use a `WHERE` that's never true, like `WHERE 1 = 0`. SQL Server writes `SELECT id, name, email INTO pune_customers FROM customers WHERE city = 'Pune'`.
+
+### Undoing changes
+
+To be able to undo a change, run it inside a **transaction**: `BEGIN`, make the change, check it, then `COMMIT` to keep it or `ROLLBACK` to undo it. See [Transactions and ACID](../how-databases-work/transactions-acid.mdx).
+
+## Common mistakes
+
+- **`UPDATE` or `DELETE` without `WHERE`.** It changes every row, with no warning. Run the `WHERE` as a `SELECT` first.
+- **"`TRUNCATE` can never be rolled back."** True in MySQL and Oracle. In PostgreSQL and SQL Server, it can, inside a transaction.
+- **"`TRUNCATE` is just a fast `DELETE`."** It has no `WHERE`, it's DDL, it fires no `DELETE` triggers, it refuses tables that a foreign key points to, and it usually resets the ID counter.
+- **"`TRUNCATE` and `DROP` do the same thing."** `TRUNCATE` empties the table. `DROP` removes it, with its columns and indexes.
+- **`INSERT` without listing the columns.** It breaks when the table changes, and values can land in the wrong column.
+- **Deleting a row that other rows point to.** The foreign key stops it. Delete the child rows first, or use `ON DELETE CASCADE`.
+- **"`CREATE TABLE … AS SELECT` copies the whole table."** It copies the columns and rows, not the primary key, foreign keys or indexes.
+
+## In the interview
+
+> "DELETE removes the rows I pick with WHERE, one at a time. It's DML, fires triggers, and can be rolled back. TRUNCATE removes every row at once and keeps the empty table. It's DDL, much faster, has no WHERE and fires no delete triggers. DROP removes the table itself. Whether TRUNCATE can be rolled back depends on the database: PostgreSQL and SQL Server can inside a transaction, MySQL and Oracle can't. And an UPDATE or DELETE without WHERE changes every row, so I run the WHERE as a SELECT first."
+
+**Likely follow-up:** "When would you use DELETE instead of TRUNCATE?"
+
+**Answer:** "When I only want some rows, so I need a WHERE. Also when triggers must fire, or when another table's foreign key points to this one, because TRUNCATE refuses that. In PostgreSQL, TRUNCATE with CASCADE gets past it, but it empties those other tables too. TRUNCATE is for emptying a whole table fast, like a table of imported data that's reloaded every night."
+
+**Likely follow-up:** "Someone ran an UPDATE without a WHERE. What now?"
+
+**Answer:** "If the transaction is still open, ROLLBACK. If it's already committed, the data has to come back from a backup. That's why I run risky changes inside a transaction, check the number of rows changed, and only then COMMIT."
+
+<Callout title="Remember this" type="success">
+  - **`INSERT`** adds, **`UPDATE`** changes, **`DELETE`** removes. Always **list the columns** in `INSERT`.
+  - **No `WHERE`** on `UPDATE` or `DELETE` means **every row**. Check with a `SELECT` first.
+  - **`DELETE`**: rows you pick, slow, fires triggers. **`TRUNCATE`**: all rows, fast, table stays. **`DROP`**: the table is gone.
+  - `DELETE` is **DML**; `TRUNCATE` and `DROP` are **DDL**.
+  - **Rollback**: `TRUNCATE` can be undone in **PostgreSQL and SQL Server**, not in **MySQL or Oracle**.
+  - A **foreign key** blocks deleting a row that other rows point to, and blocks `TRUNCATE` on that table.
+  - **Upsert**: `INSERT … ON CONFLICT (id) DO UPDATE` in PostgreSQL, `MERGE` or `ON DUPLICATE KEY UPDATE` elsewhere.
+</Callout>

@@ -14,6 +14,7 @@ import {
   Bug,
   CircleQuestionMark,
   ClipboardCheck,
+  Cog,
   Code,
   Coins,
   Compass,
@@ -52,6 +53,7 @@ import {
   Sigma,
   SlidersHorizontal,
   Sparkles,
+  Trophy,
   SquareFunction,
   Table,
   Timer,
@@ -199,6 +201,16 @@ export const frontendSystemDesignSections = {
   questions: { label: 'Interview Questions', icon: PanelsTopLeft, className: 'bg-fuchsia-500/10 text-fuchsia-700' },
 } satisfies Record<string, Section>;
 
+/** The same for SQL and DBMS (folders in content/sql-dbms). */
+export const sqlDbmsSections = {
+  guide: { label: 'Guide', icon: Compass, className: 'bg-violet-500/10 text-violet-700' },
+  'dbms-basics': { label: 'DBMS Basics', icon: Database, className: 'bg-teal-500/10 text-teal-700' },
+  'writing-sql': { label: 'Writing SQL', icon: Code, className: 'bg-sky-500/10 text-sky-700' },
+  'classic-questions': { label: 'Classic SQL Questions', icon: Trophy, className: 'bg-amber-500/10 text-amber-700' },
+  'how-databases-work': { label: 'How Databases Work', icon: Cog, className: 'bg-indigo-500/10 text-indigo-700' },
+  'beyond-basics': { label: 'Beyond the Basics', icon: Sparkles, className: 'bg-rose-500/10 text-rose-700' },
+} satisfies Record<string, Section>;
+
 /** Each track's sections, by track folder name. System Design is the default. */
 const sectionsByTrack: Record<string, Record<string, Section>> = {
   'low-level-design': lldSections,
@@ -207,6 +219,7 @@ const sectionsByTrack: Record<string, Record<string, Section>> = {
   react: reactSections,
   'frontend-system-design': frontendSystemDesignSections,
   'web-fundamentals': webFundamentalsSections,
+  'sql-dbms': sqlDbmsSections,
   git: gitSections,
   'ai-engineering': aiEngineeringSections,
   'ai-interviews': aiInterviewSections,

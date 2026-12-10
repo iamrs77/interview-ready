@@ -1,0 +1,230 @@
+---
+title: "GROUP BY and HAVING"
+description: "Totals per group, and WHERE vs HAVING."
+icon: Group
+---
+
+## The idea
+
+An **aggregate function** turns many rows into one value: `COUNT` counts them, `SUM` adds them up, `AVG` gives the average, and `MIN` and `MAX` give the smallest and largest. **`GROUP BY`** splits the rows into **groups**, one per value, and the aggregate runs once for each group. **`HAVING`** then keeps only the groups you want.
+
+Think of a pile of shop receipts. You sort them into one pile per shop (`GROUP BY`), then add up each pile (`SUM`). `WHERE` throws away single receipts before you sort them. `HAVING` throws away whole piles after you've added them up.
+
+"How many per department?", "total per customer" and "which ones have more than N?" come up in nearly every SQL round. "What's the difference between `WHERE` and `HAVING`?" is one of the most asked concept questions.
+
+The examples use the [sample database](../index.mdx#the-sample-database).
+
+## How it works
+
+### Aggregate functions
+
+Without `GROUP BY`, an aggregate treats the whole table as one group and returns one row:
+
+```sql
+SELECT COUNT(*) AS employees, SUM(salary) AS total, ROUND(AVG(salary)) AS average,
+       MIN(salary) AS lowest, MAX(salary) AS highest
+FROM employees;
+```
+
+| employees | total | average | lowest | highest |
+| --- | --- | --- | --- | --- |
+| 10 | 910000 | 91000 | 55000 | 150000 |
+
+`ROUND` is there because PostgreSQL's `AVG` returns a long decimal (`91000.000000000000`). All of these except `COUNT(*)` skip `NULL`s: see [NULL and Its Traps](./null-traps.mdx).
+
+### GROUP BY: one row per group
+
+"How many employees are in each department?"
+
+```sql
+SELECT department_id, COUNT(*) AS employees
+FROM employees
+GROUP BY department_id
+ORDER BY department_id;
+```
+
+| department_id | employees |
+| --- | --- |
+| 1 | 4 |
+| 2 | 3 |
+| 3 | 2 |
+| NULL | 1 |
+
+The database sorts the 10 rows into piles by `department_id`, then counts each pile. 4 rows come out, one per group. Jo's `NULL` makes a group of its own (more on that below).
+
+"What's the total order amount per customer?" needs a join to show the names:
+
+```sql
+SELECT c.name, SUM(o.amount) AS total
+FROM customers c
+JOIN orders o ON o.customer_id = c.id
+GROUP BY c.id, c.name
+ORDER BY total DESC;
+```
+
+| name | total |
+| --- | --- |
+| Ravi | 540 |
+| Sara | 525 |
+| Uma | 460 |
+| Tom | 50 |
+
+Group by `c.id`, not just `c.name`: two customers can have the same name, and grouping by name alone would add their orders together. Vik and Sara K are missing because they have no orders, and this is an inner join (see [Joins](./joins.mdx)).
+
+### The rule: grouped or aggregated
+
+**Every column in `SELECT` must be in `GROUP BY` or inside an aggregate function.** Here's the classic slip, trying to find the top earner in each department:
+
+```sql
+SELECT department_id, name, MAX(salary)
+FROM employees
+GROUP BY department_id;
+```
+
+```text
+ERROR:  column "employees.name" must appear in the GROUP BY clause or be used in an aggregate function
+```
+
+The department 1 group holds four names: Asha, Ben, Chen and Divya. Which one goes in its single row? The database won't guess. `MAX(salary)` finds the highest salary, not the person who earns it. To get the person, use a window function: see [Window Functions](./window-functions.mdx). (SQLite lets this query slide and picks a name by its own rules. PostgreSQL, and MySQL by default, refuse it. They allow one case: if you group by a table's primary key, like the departments' `id`, you can also select that table's other columns, like its `name`, because the key decides them.)
+
+### HAVING: filtering the groups
+
+"Which departments have more than 2 employees?"
+
+```sql
+SELECT d.name, COUNT(*) AS employees
+FROM departments d
+JOIN employees e ON e.department_id = d.id
+GROUP BY d.id, d.name
+HAVING COUNT(*) > 2
+ORDER BY employees DESC;
+```
+
+| name | employees |
+| --- | --- |
+| Engineering | 4 |
+| Sales | 3 |
+
+Marketing, with 2, is filtered out. "Which customers spent over 400 in total?" works the same way: add `HAVING SUM(o.amount) > 400` to the per-customer query above, and Ravi (540), Sara (525) and Uma (460) are left.
+
+`HAVING` repeats `SUM(o.amount)` instead of using the alias `total`. `HAVING` runs before `SELECT` (see [the order SQL runs a query](./select-basics.mdx#the-order-sql-runs-a-query)), so in PostgreSQL, `HAVING total > 400` fails with `ERROR:  column "total" does not exist`. MySQL allows it, but repeating the aggregate works everywhere.
+
+### WHERE vs HAVING
+
+`WHERE` filters **rows before** grouping. `HAVING` filters **groups after**. Here are both in one query: "Which departments have at least 3 people earning over 80,000?"
+
+```sql
+SELECT department_id, COUNT(*) AS well_paid
+FROM employees
+WHERE salary > 80000
+GROUP BY department_id
+HAVING COUNT(*) >= 3;
+```
+
+| department_id | well_paid |
+| --- | --- |
+| 1 | 4 |
+
+1. `WHERE` drops everyone earning 80,000 or less: Fatima, Hana, Ivan and Jo.
+2. `GROUP BY` makes the groups: department 1 has 4 people left, department 2 has 2 (Eli and Gabe).
+3. `HAVING` keeps the groups with at least 3: only department 1.
+
+Sales had 3 people before `WHERE` and only 2 after. Because `WHERE` removes rows first, it changes what gets counted.
+
+And because `WHERE` runs before the groups exist, it can't use an aggregate. Moving `COUNT(*) > 2` into `WHERE` fails in PostgreSQL with `ERROR:  aggregate functions are not allowed in WHERE`.
+
+| | `WHERE` | `HAVING` |
+| --- | --- | --- |
+| Filters | Single rows | Whole groups |
+| Runs | Before `GROUP BY` | After `GROUP BY` |
+| Can use `COUNT`, `SUM`, … | No | Yes |
+| Example | `WHERE salary > 80000` | `HAVING COUNT(*) > 2` |
+
+A condition on a grouped column, like `department_id IS NOT NULL`, works in either place. Put it in `WHERE`, where it clearly filters rows. A column that isn't grouped, like `HAVING salary > 80000`, fails: `ERROR:  column "employees.salary" must appear in the GROUP BY clause or be used in an aggregate function`.
+
+### NULL forms its own group
+
+`GROUP BY` treats all `NULL`s as one value. That's why Jo, with no department, got a row of their own in the first example: `NULL | 1`. With the department names, that group's name is `NULL`, and `COALESCE` can give it a label:
+
+```sql
+SELECT COALESCE(d.name, 'No department') AS department,
+       COUNT(*) AS employees
+FROM employees e
+LEFT JOIN departments d ON e.department_id = d.id
+GROUP BY d.id, d.name
+ORDER BY employees DESC;
+-- Engineering | 4,  Sales | 3,  Marketing | 2,  No department | 1
+```
+
+### Counting empty groups with a LEFT JOIN
+
+**HR is missing** above. `GROUP BY` only makes groups from rows that exist, and no employee row points to HR. To count employees in **every** department, including empty ones, start from `departments` and `LEFT JOIN` the employees. Now `COUNT(*)` gives a wrong answer:
+
+```sql
+SELECT d.name,
+       COUNT(*) AS count_star,
+       COUNT(e.id) AS employees
+FROM departments d
+LEFT JOIN employees e ON e.department_id = d.id
+GROUP BY d.id, d.name
+ORDER BY d.id;
+```
+
+| name | count_star | employees |
+| --- | --- | --- |
+| Engineering | 4 | 4 |
+| Sales | 3 | 3 |
+| Marketing | 2 | 2 |
+| HR | 1 | 0 |
+
+The left join keeps HR as one row, with `NULL`s on the employee side. `COUNT(*)` counts that row and says 1. `COUNT(e.id)` skips the `NULL` and says 0, the right answer.
+
+### Conditional counts with CASE WHEN
+
+"In each department, how many people earn over 90,000, and how many don't?" Put a `CASE` inside `SUM` (`CASE` itself is in [SELECT Basics](./select-basics.mdx#case-when-if-else-inside-a-query)). It gives 1 for the rows that pass the test and 0 for the rest, so the sum is a count:
+
+```sql
+SELECT d.name,
+       SUM(CASE WHEN e.salary > 90000 THEN 1 ELSE 0 END) AS over_90k,
+       SUM(CASE WHEN e.salary <= 90000 THEN 1 ELSE 0 END) AS the_rest
+FROM departments d
+JOIN employees e ON e.department_id = d.id
+GROUP BY d.id, d.name
+ORDER BY d.id;
+```
+
+| name | over_90k | the_rest |
+| --- | --- | --- |
+| Engineering | 4 | 0 |
+| Sales | 1 | 2 |
+| Marketing | 0 | 2 |
+
+One query, one row per department, and each condition gets its own column. Turning rows into columns like this is called a **pivot**.
+
+## Common mistakes
+
+- **Selecting a column that isn't grouped or aggregated.** PostgreSQL refuses it, and SQLite quietly picks a value. Group by it, aggregate it, or use a window function.
+- **Putting an aggregate in `WHERE`.** `WHERE COUNT(*) > 2` fails. Use `HAVING`.
+- **Putting a row filter in `HAVING`.** It only works on a grouped column, and even then `WHERE` is clearer. On a column that isn't grouped, like `HAVING salary > 80000`, it fails.
+- **`COUNT(*)` after a `LEFT JOIN`.** It counts the empty match as 1, like HR. Count a column from the right table instead: `COUNT(e.id)`.
+- **"Every group shows up, even with no rows."** Groups only come from rows that exist. To list HR with 0, start from `departments` and `LEFT JOIN`.
+- **Grouping by name only.** Two customers can share a name. Group by the id, and the name if you want to show it.
+- **"`GROUP BY` drops `NULL`s."** All `NULL`s form one group, like Jo's.
+
+## In the interview
+
+> "Aggregate functions like COUNT, SUM, AVG, MIN and MAX turn many rows into one value. GROUP BY splits the rows into groups and runs the aggregates once per group, so you get one row per group. Every column in SELECT must be in the GROUP BY or inside an aggregate. WHERE filters rows before grouping, so it can't use aggregates. HAVING filters groups after grouping, so it can, like HAVING COUNT(*) > 2. A condition that doesn't use an aggregate belongs in WHERE."
+
+**Likely follow-up:** "Count the employees in every department, including departments with none."
+
+**Answer:** "I start from departments, LEFT JOIN employees, and GROUP BY the department. I use COUNT(e.id), not COUNT(*). An empty department like HR still gets one row from the left join, full of NULLs, so COUNT(*) would say 1 instead of 0."
+
+<Callout title="Remember this" type="success">
+  - **Aggregates** (`COUNT`, `SUM`, `AVG`, `MIN`, `MAX`) turn many rows into **one value**.
+  - **GROUP BY** gives **one row per group**. Each selected column must be **grouped or aggregated**.
+  - **WHERE** filters **rows before** grouping. **HAVING** filters **groups after**.
+  - Aggregates can't go in `WHERE`: write **`HAVING COUNT(*) > 2`**.
+  - **NULLs form one group**, like Jo's.
+  - To include empty groups, **LEFT JOIN** from the parent table and use **`COUNT(column)`**, not `COUNT(*)`.
+  - **Conditional count**: `SUM(CASE WHEN salary > 90000 THEN 1 ELSE 0 END)` counts only the rows that pass.
+</Callout>

@@ -1,0 +1,279 @@
+---
+title: "Ranking and Top N"
+description: "The Nth highest salary, the top earners in each department, and employees who earn more than their manager."
+icon: Trophy
+---
+
+## The idea
+
+"Find the second highest salary" may be the most asked SQL question of all. Its cousins come right after: the Nth highest salary, the top earner in each department, the top 3 in each department.
+
+Think of a race results board. Who came second is easy, until two runners finish at the same time. If two runners tie for third, is the next runner fourth or fifth? Almost every question on this page is really a question about **ties**, and that's what the interviewer is watching for.
+
+You need three tools: `MAX` with a **subquery** (a query inside another query), `LIMIT` with `OFFSET`, and the **ranking functions** `ROW_NUMBER`, `RANK` and `DENSE_RANK`, which number the rows in order (they're **window functions**: they look at other rows without merging them). They're taught in [Subqueries, CTEs and UNION](../writing-sql/subqueries-ctes-union.mdx) and [Window Functions](../writing-sql/window-functions.mdx). This page puts them to work.
+
+The examples use the [sample database](../index.mdx#the-sample-database). Two rows matter most: **Chen, Divya and Gabe all earn 95,000** (the tie), and **Gabe earns more than his manager, Eli**. Each question starts from the fresh sample data.
+
+## The questions
+
+### 1. The second highest salary
+
+Find the second highest salary in the company.
+
+```sql
+SELECT MAX(salary) AS second_highest
+FROM employees
+WHERE salary < (SELECT MAX(salary) FROM employees);
+```
+
+| second_highest |
+| --- |
+| 120000 |
+
+**How it works:** the inner query finds the top salary, 150,000. The outer query keeps only the salaries below it and takes the biggest of those. It works in every database.
+
+The second way sorts the salaries and skips the first one:
+
+```sql
+SELECT DISTINCT salary
+FROM employees
+ORDER BY salary DESC
+LIMIT 1 OFFSET 1;
+```
+
+| salary |
+| --- |
+| 120000 |
+
+`DISTINCT` keeps each salary once. `OFFSET 1` skips one row, and `LIMIT 1` takes the next one. For the **Nth** highest, use `OFFSET N-1`. SQL Server has no `LIMIT`: write `OFFSET 1 ROWS FETCH NEXT 1 ROWS ONLY` after the `ORDER BY`.
+
+**What if there's no second salary?** Say everyone earns the same (run `UPDATE employees SET salary = 50000;` first to try it). The two queries now behave differently:
+
+| Query | Result |
+| --- | --- |
+| `MAX` with a subquery | One row: `NULL` |
+| `LIMIT 1 OFFSET 1` | No rows at all |
+
+Many interviewers want `NULL`. To get it from the second way, wrap it in `SELECT ( … )`. A subquery that finds no row gives `NULL`. With everyone still at 50,000:
+
+```sql
+SELECT (
+  SELECT DISTINCT salary
+  FROM employees
+  ORDER BY salary DESC
+  LIMIT 1 OFFSET 1
+) AS second_highest;
+```
+
+| second_highest |
+| --- |
+| NULL |
+
+**The usual wrong answer:** leaving out `DISTINCT`. For the second highest, it gives 120,000 here only by luck. Ask for the **4th** highest with `LIMIT 1 OFFSET 3`, and it returns **95,000**, because rows 3, 4 and 5 are all the 95,000 tie. The right answer is **90,000**. And if two people shared the top salary, it would return the top salary as "the second highest".
+
+### 2. The Nth highest salary
+
+Find the Nth highest salary, say the 4th.
+
+First, recall what the three ranking functions do with the 95,000 tie (the full table is in [Window Functions](../writing-sql/window-functions.mdx#row-number-vs-rank-vs-dense-rank)). `ROW_NUMBER` numbers Chen, Divya and Gabe 3, 4, 5. `RANK` gives 3, 3, 3, then 6. `DENSE_RANK` gives 3, 3, 3, then 4.
+
+"The 4th highest salary" means the 4th **different** salary: 150,000, 120,000, 95,000, then **90,000**. Only `DENSE_RANK` counts that way:
+
+```sql
+WITH ranked AS (
+  SELECT salary,
+         DENSE_RANK() OVER (ORDER BY salary DESC) AS rnk
+  FROM employees
+)
+SELECT DISTINCT salary
+FROM ranked
+WHERE rnk = 4;
+```
+
+| salary |
+| --- |
+| 90000 |
+
+**How it works:** the `WITH` part (a **CTE**, a named subquery) ranks every salary. The outer query keeps rank 4. `DISTINCT` is there because a tied rank has several rows: rank 3 has three. For any N, change the 4. If there's no Nth salary, you get no rows. To get `NULL` instead, wrap the last part like in question 1: `SELECT (SELECT DISTINCT salary FROM ranked WHERE rnk = 4) AS nth_highest;`.
+
+**The usual wrong answer:** using `RANK` or `ROW_NUMBER` instead. Here is what `WHERE rnk = 4` returns with each:
+
+| Function | Who has number 4 | Result |
+| --- | --- | --- |
+| `ROW_NUMBER` | One of the three 95,000 rows | 95000 (wrong: that's the 3rd highest) |
+| `RANK` | Nobody: the ranks jump from 3 to 6 | No rows |
+| `DENSE_RANK` | Eli | 90000 |
+
+**Without `LIMIT` or window functions.** Some interviewers ban both, and older MySQL versions have no window functions. Then count: the 4th highest salary has exactly 3 different salaries above it.
+
+```sql
+SELECT DISTINCT salary
+FROM employees e
+WHERE 3 = (
+  SELECT COUNT(DISTINCT x.salary)
+  FROM employees x
+  WHERE x.salary > e.salary
+);
+```
+
+| salary |
+| --- |
+| 90000 |
+
+For each employee, the inner query counts the different salaries higher than theirs. Eli's 90,000 has three: 150,000, 120,000 and 95,000. For the Nth highest, compare with N - 1. It's a [correlated subquery](../writing-sql/subqueries-ctes-union.mdx#a-correlated-subquery-it-uses-the-outer-row), so it can be slow on a big table.
+
+### 3. The highest-paid employee in each department
+
+Show the top earner in each department, with their name.
+
+```sql
+WITH ranked AS (
+  SELECT d.name AS department, e.name, e.salary,
+         RANK() OVER (PARTITION BY e.department_id
+                      ORDER BY e.salary DESC) AS rnk
+  FROM employees e
+  JOIN departments d ON d.id = e.department_id
+)
+SELECT department, name, salary
+FROM ranked
+WHERE rnk = 1
+ORDER BY department;
+```
+
+| department | name | salary |
+| --- | --- | --- |
+| Engineering | Asha | 150000 |
+| Marketing | Hana | 80000 |
+| Sales | Gabe | 95000 |
+
+**How it works:** `PARTITION BY` restarts the ranking for each department, and `ORDER BY salary DESC` puts the top earner at rank 1. It's `RANK`, not `ROW_NUMBER`, so if two people tie for the top, **both** show up. Jo (no department) and HR (no employees) are left out by the inner join.
+
+The second way finds each department's top salary first, then joins back to find who earns it:
+
+```sql
+SELECT d.name AS department, e.name, e.salary
+FROM employees e
+JOIN (
+  SELECT department_id, MAX(salary) AS top_salary
+  FROM employees
+  GROUP BY department_id
+) m ON m.department_id = e.department_id
+   AND m.top_salary = e.salary
+JOIN departments d ON d.id = e.department_id
+ORDER BY department;
+```
+
+Same three rows. Ties are kept here too: everyone whose salary equals the top salary matches. This way needs no window functions.
+
+**The usual wrong answer:** asking `GROUP BY` for the name:
+
+```sql
+SELECT department_id, name, MAX(salary) AS salary
+FROM employees
+GROUP BY department_id;
+```
+
+PostgreSQL refuses it:
+
+```text
+ERROR:  column "employees.name" must appear in the GROUP BY clause or be used in an aggregate function
+```
+
+A department has many names. `GROUP BY` makes one row per department, and `MAX` finds the top **salary**, not the person who earns it. So the database can't know which name you mean. Some databases run it anyway and return any name from the group. Never rely on that. See [GROUP BY and HAVING](../writing-sql/group-by-having.mdx).
+
+### 4. The top 3 earners in each department
+
+Show the top 3 earners in each department.
+
+```sql
+WITH ranked AS (
+  SELECT d.name AS department, e.name, e.salary,
+         DENSE_RANK() OVER (PARTITION BY e.department_id
+                            ORDER BY e.salary DESC) AS rnk
+  FROM employees e
+  JOIN departments d ON d.id = e.department_id
+)
+SELECT department, name, salary, rnk
+FROM ranked
+WHERE rnk <= 3
+ORDER BY department, rnk;
+```
+
+| department | name | salary | rnk |
+| --- | --- | --- | --- |
+| Engineering | Asha | 150000 | 1 |
+| Engineering | Ben | 120000 | 2 |
+| Engineering | Chen | 95000 | 3 |
+| Engineering | Divya | 95000 | 3 |
+| Marketing | Hana | 80000 | 1 |
+| Marketing | Ivan | 60000 | 2 |
+| Sales | Gabe | 95000 | 1 |
+| Sales | Eli | 90000 | 2 |
+| Sales | Fatima | 70000 | 3 |
+
+**How it works:** the same idea as question 3, with `<= 3` instead of `= 1`. Engineering gets **four** rows, because Chen and Divya tie at 95,000 and both are rank 3. Marketing has only two people, so it gets two.
+
+Swap `DENSE_RANK` for `ROW_NUMBER`, and you get 8 rows. Engineering shows only Asha, Ben and Chen. Divya is cut, and which of the two gets cut is up to the database. So the two functions answer different questions:
+
+| Function | Engineering's top 3 | Use it when you want |
+| --- | --- | --- |
+| `ROW_NUMBER` | Asha, Ben, Chen | Exactly 3 people, ties cut |
+| `DENSE_RANK` | Asha, Ben, Chen, Divya | Everyone with one of the top 3 salaries |
+
+Ask the interviewer which one they mean. That question alone shows you know about ties.
+
+**The usual wrong answer:** `ORDER BY salary DESC LIMIT 3`. It gives the top 3 of the **whole company** (Asha, Ben and one of the 95,000 earners), not of each department. `LIMIT` works on the whole result. Only `PARTITION BY` works per group.
+
+### 5. Employees who earn more than their manager
+
+List the employees who earn more than their own manager.
+
+```sql
+SELECT e.name AS employee, e.salary,
+       m.name AS manager, m.salary AS manager_salary
+FROM employees e
+JOIN employees m ON e.manager_id = m.id
+WHERE e.salary > m.salary;
+```
+
+| employee | salary | manager | manager_salary |
+| --- | --- | --- | --- |
+| Gabe | 95000 | Eli | 90000 |
+
+**How it works:** it's a [self join](../writing-sql/joins.mdx): the employees table twice. `e` is the employee and `m` is the manager. `ON e.manager_id = m.id` puts each employee next to their manager, and `WHERE` compares the two salaries. Asha has no manager, so the inner join drops her, which is right: she has nobody to compare with.
+
+**The usual wrong answer:** the join the wrong way round, `ON m.manager_id = e.id`. Now `e` is the manager and `m` is someone on their team, so it lists managers who earn more than a team member:
+
+| employee | salary | manager | manager_salary |
+| --- | --- | --- | --- |
+| Asha | 150000 | Ben | 120000 |
+| Ben | 120000 | Chen | 95000 |
+| Ben | 120000 | Divya | 95000 |
+| … | … | … | … |
+
+(8 rows in all, and Gabe isn't one of them.) Say it out loud as you write it: "the employee's `manager_id` is the manager's `id`."
+
+A close cousin, "Which departments have no employees?", is solved in [Joins](../writing-sql/joins.mdx#finding-rows-with-no-match).
+
+## In the interview
+
+Before you write anything, ask about ties. Then say which tool you'll use and why.
+
+> "For the second highest salary, I take the MAX of the salaries below the overall MAX. It works everywhere, and it returns NULL when there's no second salary. For the Nth highest, I use DENSE_RANK in a CTE and keep rank N. DENSE_RANK gives tied salaries the same rank and doesn't skip, so rank N is the Nth different salary. RANK skips numbers after a tie, and ROW_NUMBER gives tied rows different numbers, so both can give the wrong answer. For per-department questions, I add PARTITION BY department_id, so the ranking restarts in each department."
+
+**Likely follow-up:** "What if two people tie for the top salary in a department?"
+
+**Answer:** "With RANK or DENSE_RANK, both get rank 1, so both are shown. With ROW_NUMBER, only one is shown, and the database picks which one. I'd ask whether you want everyone who ties, or exactly one person per department. If it's one person, I'd add a tie-breaker to the ORDER BY, like the hire date, so the answer is always the same."
+
+**Likely follow-up:** "What if there is no second highest salary?"
+
+**Answer:** "The MAX query returns one row with NULL. LIMIT with OFFSET returns no rows at all, so I'd wrap it in a SELECT with a subquery, which turns 'no row' into NULL."
+
+<Callout title="Remember this" type="success">
+  - Most ranking questions are about **ties**: ask about them before you write anything.
+  - Second highest: **`MAX` below the `MAX`**, or **`DISTINCT`** + `ORDER BY … DESC LIMIT 1 OFFSET 1`.
+  - Nth highest: **`DENSE_RANK`** in a CTE. `RANK` skips after a tie, `ROW_NUMBER` splits it.
+  - Per department: **`PARTITION BY`** restarts the ranking. `LIMIT` works on the whole result.
+  - Top earner per department: never `GROUP BY` with a bare `name`. Use **`RANK`**, or join back to the `MAX`.
+  - Earns more than their manager: **self join** `ON e.manager_id = m.id`, then compare salaries.
+</Callout>

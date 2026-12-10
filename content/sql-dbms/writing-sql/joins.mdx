@@ -1,0 +1,182 @@
+---
+title: "Joins"
+description: "Inner, left, right, full, cross and self joins, and finding rows with no match."
+icon: Merge
+---
+
+## The idea
+
+Data is split across tables. Employees are in one table, departments in another, and each employee row only stores a **department ID**. To show "Ben works in Engineering", you have to **join** the two tables: match each employee's `department_id` to a department's `id`.
+
+Think of two lists at a school event: a list of students, each with a class number, and a list of classes with their teacher's name. To see each student's teacher, you put the lists side by side and match the class numbers.
+
+The kinds of join differ in one thing only: **what happens to rows that have no match**. That's what interviews test.
+
+The examples use the [sample database](../index.mdx#the-sample-database). Two rows matter here: **Jo** has no department (`department_id` is `NULL`), and the **HR** department has no employees.
+
+## How it works
+
+### INNER JOIN: only the matches
+
+```sql
+SELECT e.name, d.name AS department
+FROM employees e
+INNER JOIN departments d ON e.department_id = d.id;
+```
+
+| name | department |
+| --- | --- |
+| Asha | Engineering |
+| Ben | Engineering |
+| Chen | Engineering |
+| Divya | Engineering |
+| Eli | Sales |
+| Fatima | Sales |
+| Gabe | Sales |
+| Hana | Marketing |
+| Ivan | Marketing |
+
+9 rows, not 10. **Jo is missing**, because Jo has no department to match. **HR is missing** too, because no employee points to it. An inner join keeps only rows that match on **both** sides. Writing just `JOIN` means `INNER JOIN`.
+
+`e` and `d` are **aliases**: short names for the tables, so you can write `e.name` instead of `employees.name`.
+
+### LEFT JOIN: everything on the left, matched or not
+
+```sql
+SELECT e.name, d.name AS department
+FROM employees e
+LEFT JOIN departments d ON e.department_id = d.id;
+```
+
+All 10 employees come back. Jo is now there, with `NULL` for the department:
+
+| name | department |
+| --- | --- |
+| … | … |
+| Hana | Marketing |
+| Ivan | Marketing |
+| Jo | NULL |
+
+A **left join** keeps every row from the **left** table (the one after `FROM`). Where there's no match on the right, the right side's columns are `NULL`.
+
+### RIGHT JOIN and FULL JOIN
+
+A **right join** is the mirror image: every row from the **right** table. Here, every department, including HR with no employees:
+
+```sql
+SELECT d.name AS department, e.name
+FROM employees e
+RIGHT JOIN departments d ON e.department_id = d.id;
+-- ...the other departments, then:
+-- HR | NULL
+```
+
+Most people never write `RIGHT JOIN`: they swap the two tables and write a `LEFT JOIN`, which reads more naturally.
+
+A **full join** (`FULL OUTER JOIN`) keeps every row from **both** sides. Here it returns all the matches, plus Jo (no department) **and** HR (no employees):
+
+| name | department |
+| --- | --- |
+| Jo | NULL |
+| NULL | HR |
+
+**MySQL has no `FULL JOIN`.** There, you build it from a `LEFT JOIN`, plus the `RIGHT JOIN` rows that had no match, glued with `UNION ALL`. (Plain `UNION` would also remove real duplicate rows.)
+
+### CROSS JOIN and self join
+
+A **cross join** pairs **every** row with **every** row, with no `ON` at all. 10 employees × 4 departments = **40 rows**. It's useful for making every combination, like every size with every color. Most of the time, a surprise cross join is a bug: a join with a missing `ON`.
+
+A **self join** joins a table to **itself**. Each employee has a `manager_id`, which is another employee's `id`. To show each person's manager, use the employees table twice, with two aliases:
+
+```sql
+SELECT e.name AS employee, m.name AS manager
+FROM employees e
+LEFT JOIN employees m ON e.manager_id = m.id;
+```
+
+| employee | manager |
+| --- | --- |
+| Asha | NULL |
+| Ben | Asha |
+| Chen | Ben |
+| Gabe | Eli |
+
+(4 of the 10 rows.) It's a `LEFT JOIN` so that **Asha**, the boss with no manager, still shows up.
+
+### Finding rows with no match
+
+"Which departments have no employees?" is a classic question. Left-join, then keep only the rows where the right side found nothing:
+
+```sql
+SELECT d.name
+FROM departments d
+LEFT JOIN employees e ON e.department_id = d.id
+WHERE e.id IS NULL;
+```
+
+| name |
+| --- |
+| HR |
+
+This is called an **anti-join**. `NOT EXISTS` does the same job, covered in [Subqueries, CTEs and UNION](./subqueries-ctes-union.mdx).
+
+### The trap: filtering a LEFT JOIN in WHERE
+
+You want **all** employees, with a department name shown only when it's Sales. Put the filter in `WHERE`, and the left join quietly turns into an inner join:
+
+```sql
+SELECT e.name, d.name AS department
+FROM employees e
+LEFT JOIN departments d ON e.department_id = d.id
+WHERE d.name = 'Sales';
+-- Only Eli, Fatima and Gabe come back.
+```
+
+`WHERE` runs **after** the join. For the other employees, `d.name` is Engineering, Marketing or `NULL`, so `WHERE` throws them away. Put the condition in `ON` instead, and it only decides **what to match**:
+
+```sql
+SELECT e.name, d.name AS department
+FROM employees e
+LEFT JOIN departments d ON e.department_id = d.id AND d.name = 'Sales';
+-- Every employee is kept. The department shows only for Sales:
+-- Divya | NULL,  Eli | Sales,  Fatima | Sales,  Gabe | Sales,  Hana | NULL, ...
+```
+
+### At a glance
+
+| Join | Keeps | Use it for |
+| --- | --- | --- |
+| `INNER JOIN` | Only rows that match on both sides | Most queries |
+| `LEFT JOIN` | All of the left table, plus matches | "Show everyone, even without a match" |
+| `RIGHT JOIN` | All of the right table, plus matches | Rarely: swap the tables and use `LEFT` |
+| `FULL JOIN` | All rows of both tables | Comparing two lists (not in MySQL) |
+| `CROSS JOIN` | Every pair of rows | Every combination |
+| Self join | A table matched with itself | Managers, parents, "same city as" |
+
+## Common mistakes
+
+- **"`JOIN` keeps everything."** Plain `JOIN` is an **inner** join: rows with no match disappear, like Jo.
+- **Filtering the right table of a `LEFT JOIN` in `WHERE`.** It drops the unmatched rows. Put that condition in `ON`.
+- **Forgetting that joins can multiply rows.** Ravi has 4 orders, so joining customers to orders gives **4 rows** for Ravi. Counting or summing after such a join can count things more than once.
+- **Using `= NULL` to find missing matches.** Nothing equals `NULL`. Write `IS NULL`. See [NULL and Its Traps](./null-traps.mdx).
+- **A missing or wrong `ON`.** You get every combination (a cross join) or nonsense matches, and the query still runs.
+- **Writing `FULL JOIN` in MySQL.** It doesn't exist there.
+
+## In the interview
+
+Draw two small tables and show which rows each join keeps.
+
+> "A join matches rows from two tables on a condition, usually a foreign key equals a primary key. An inner join keeps only rows that match on both sides. A left join keeps every row from the left table, with NULLs where the right side has no match. A right join is the mirror, and a full join keeps everything from both sides. To find rows with no match, like departments with no employees, I left-join and keep the rows where the right side's ID is NULL. And I watch for one trap: a filter on the right table belongs in ON, not WHERE, or the left join becomes an inner join."
+
+**Likely follow-up:** "What's the difference between a condition in ON and in WHERE?"
+
+**Answer:** "For an inner join, nothing: the result is the same. For a left join, ON decides which rows match, and the left rows stay either way. WHERE runs after the join and removes rows, so it can throw away the unmatched left rows."
+
+<Callout title="Remember this" type="success">
+  - Joins differ in **what happens to rows with no match**.
+  - **INNER**: only matches. **LEFT**: all of the left, `NULL`s where nothing matched. **FULL**: everything from both sides (not in MySQL).
+  - **Self join**: the same table twice, with two aliases, for managers and parents.
+  - **No match**: `LEFT JOIN … WHERE right.id IS NULL` (an **anti-join**).
+  - A filter on the right table of a `LEFT JOIN` goes in **`ON`**, not `WHERE`.
+  - Joins can **multiply rows**: one customer with 4 orders becomes 4 rows.
+</Callout>

@@ -1,0 +1,224 @@
+---
+title: "Subqueries, CTEs and UNION"
+description: "Queries inside queries, WITH, EXISTS, and UNION vs UNION ALL."
+icon: Layers
+---
+
+## The idea
+
+A **subquery** is a query inside another query, in parentheses. The inner query works something out, and the outer query uses the answer. Think of finding "students taller than the class average". You can't do it in one step. First you work out the average, then you check each student against it. The subquery is step one.
+
+A **CTE** (common table expression) is the same idea with a name: you write step one first, with `WITH`, and then use it like a table. **UNION** is different: it stacks the rows of two queries into one result.
+
+Interviews use these in almost every SQL question ("above the average", "customers who never ordered", "everyone under this manager"), and ask the concept questions: **IN vs EXISTS**, what a **correlated subquery** is, and **UNION vs UNION ALL**. The examples use the [sample database](../index.mdx#the-sample-database).
+
+## How it works
+
+### A subquery that returns one value
+
+Who earns more than the average salary?
+
+```sql
+SELECT name, salary
+FROM employees
+WHERE salary > (SELECT AVG(salary) FROM employees);
+```
+
+| name | salary |
+| --- | --- |
+| Asha | 150000 |
+| Ben | 120000 |
+| Chen | 95000 |
+| Divya | 95000 |
+| Gabe | 95000 |
+
+The inner query returns one number, the average: 91,000. The outer query keeps everyone above it. A subquery that returns exactly one value can go anywhere a number can.
+
+### A subquery that returns a list: IN
+
+Which customers placed an order of 300 or more?
+
+```sql
+SELECT name
+FROM customers
+WHERE id IN (SELECT customer_id FROM orders WHERE amount >= 300);
+-- Sara, Uma
+```
+
+The inner query returns a list of customer IDs (2 and 4). `IN` keeps each customer whose `id` is in that list.
+
+### EXISTS and NOT EXISTS: is there at least one?
+
+`EXISTS` asks a yes/no question: "does the inner query find **at least one row**?" Which customers have placed at least one order?
+
+```sql
+SELECT c.name
+FROM customers c
+WHERE EXISTS (
+  SELECT 1
+  FROM orders o
+  WHERE o.customer_id = c.id
+);
+-- Ravi, Sara, Tom, Uma
+```
+
+For each customer, the inner query looks for an order with that customer's ID, and it can stop at the first one. What it selects doesn't matter, only whether a row exists, so people write `SELECT 1`. Change it to `NOT EXISTS` and you get the customers who never ordered: Vik and Sara K. `NOT EXISTS` also answers "which departments have no employees?":
+
+```sql
+SELECT d.name
+FROM departments d
+WHERE NOT EXISTS (
+  SELECT 1
+  FROM employees e
+  WHERE e.department_id = d.id
+);
+-- HR
+```
+
+That's the same answer as the anti-join (`LEFT JOIN … WHERE e.id IS NULL`) in [Joins](./joins.mdx). Both are correct; many people find `NOT EXISTS` easier to read.
+
+### IN vs EXISTS
+
+| | `IN` | `EXISTS` |
+| --- | --- | --- |
+| Asks | "Is this value in the list?" | "Is there at least one matching row?" |
+| The inner query returns | A list of values, one column | Anything: only "found a row or not" matters |
+| Uses the outer row? | Usually not | Usually yes |
+| The `NOT` version | `NOT IN` breaks if the list holds a `NULL` | `NOT EXISTS` is safe |
+
+**Which is faster?** An old rule says "`EXISTS` for big subqueries, `IN` for small ones". Today's databases turn both into the same steps (the same **query plan**). In PostgreSQL, the `IN` and `EXISTS` versions of "customers with an order" both become the same join. So write whichever reads better.
+
+The difference that really matters is with `NOT`:
+
+```sql
+SELECT name
+FROM departments
+WHERE id NOT IN (SELECT department_id FROM employees);
+-- (0 rows)
+```
+
+No rows, not even HR. Jo's `department_id` is `NULL`, so the list contains a `NULL`, and then `NOT IN` can never be true. The reason is in [NULL and Its Traps](./null-traps.mdx). The habit: for "not in another table", write **`NOT EXISTS`**.
+
+### A correlated subquery: it uses the outer row
+
+Who earns more than **their own department's** average?
+
+```sql
+SELECT e.name, e.department_id, e.salary
+FROM employees e
+WHERE e.salary > (
+  SELECT AVG(x.salary)
+  FROM employees x
+  WHERE x.department_id = e.department_id
+);
+-- Asha, Ben, Eli, Gabe, Hana
+```
+
+The inner query uses `e.department_id`, a column from the **outer** query. So its answer depends on the row: for each employee, it works out the average of **that employee's** department. Ben is compared with Engineering's 115,000 and kept; Chen, on 95,000, isn't. (Jo has no department, so there's no average to beat, and Jo isn't in the result.)
+
+A subquery that uses the outer query's columns is called **correlated**. It acts as if it runs once per outer row. The database can often turn it into a join, as it did with `EXISTS` above. When it can't, it's slow on big tables.
+
+### CTEs: give a step a name with WITH
+
+The same question, written as two clear steps:
+
+```sql
+WITH dept_avg AS (
+  SELECT department_id, ROUND(AVG(salary)) AS avg_salary
+  FROM employees
+  GROUP BY department_id
+)
+SELECT e.name, e.salary, a.avg_salary
+FROM employees e
+JOIN dept_avg a ON e.department_id = a.department_id
+WHERE e.salary > a.avg_salary;
+```
+
+| name | salary | avg_salary |
+| --- | --- | --- |
+| Asha | 150000 | 115000 |
+| Ben | 120000 | 115000 |
+| Eli | 90000 | 85000 |
+| Gabe | 95000 | 85000 |
+| Hana | 80000 | 70000 |
+
+The same 5 people. `WITH dept_avg AS (...)` names a temporary result: one row per department, with its average. The main query joins to it like a table. You read it top to bottom: first the averages, then the comparison. Each average is worked out once, and you can show it next to each name.
+
+A CTE isn't saved anywhere. It exists only while this one query runs. For several steps, write several CTEs, separated by commas. Each one can use the ones before it. Older MySQL versions don't have `WITH`.
+
+### A recursive CTE: querying a hierarchy
+
+"How do you query a hierarchy?" A self join finds one level (each person's manager). To find **everyone** under Asha, at any depth, use a **recursive CTE**, a CTE that uses itself:
+
+```sql
+WITH RECURSIVE reports AS (
+  SELECT id, name, 0 AS level
+  FROM employees
+  WHERE name = 'Asha'
+  UNION ALL
+  SELECT e.id, e.name, r.level + 1
+  FROM employees e
+  JOIN reports r ON e.manager_id = r.id
+)
+SELECT name, level
+FROM reports
+ORDER BY level, name;
+```
+
+| name | level |
+| --- | --- |
+| Asha | 0 |
+| Ben | 1 |
+| Eli | 1 |
+| Hana | 1 |
+| Jo | 1 |
+| Chen | 2 |
+| … | … |
+
+(10 rows: everyone.) It has two parts, glued with `UNION ALL`. The **anchor** is the starting row: Asha. The **recursive part** finds the people whose `manager_id` is someone already found, one level deeper. It repeats until a round finds nobody new: Asha, then her 4 direct reports, then their 5, then nobody, so it stops. SQL Server writes just `WITH`, without the word `RECURSIVE`.
+
+### UNION and UNION ALL: stack two results
+
+A thank-you list: customers in Pune, plus customers who placed an order of 300 or more.
+
+```sql
+SELECT name FROM customers WHERE city = 'Pune'
+UNION
+SELECT name FROM customers WHERE id IN (SELECT customer_id FROM orders WHERE amount >= 300)
+ORDER BY name;
+-- Ravi, Sara, Uma
+```
+
+Uma lives in Pune **and** placed a 400 order, so both queries return her. **`UNION` removes duplicate rows**, so she appears once. Change it to **`UNION ALL`** and you get 4 rows: Ravi, Sara, Uma, Uma. `UNION ALL` keeps every row and is **faster**, because it skips the extra work of finding duplicates. Use it when you know there are no duplicates, or you want them.
+
+The rules: both queries return the **same number of columns**, with matching types; the column names come from the first query; one `ORDER BY` at the very end sorts the whole result. Two cousins follow the same rules. **`INTERSECT`** keeps rows that are in both results (here: Uma). **`EXCEPT`** keeps rows in the first result but not the second (here: Ravi). Older MySQL versions don't have `INTERSECT` and `EXCEPT`. Don't mix up `UNION` and `JOIN`: `UNION` puts rows **under** each other (more rows); a join puts columns **side by side** (more columns).
+
+## Common mistakes
+
+- **"`WHERE salary > AVG(salary)` works."** It fails: `ERROR:  aggregate functions are not allowed in WHERE`. Work the average out in a subquery.
+- **Using `=` with a subquery that returns many rows.** `WHERE id = (SELECT customer_id FROM orders)` fails in PostgreSQL: `ERROR:  more than one row returned by a subquery used as an expression`. (SQLite doesn't complain: it quietly uses the first row.) Use `IN`.
+- **"`NOT IN` and `NOT EXISTS` are the same."** Not when the list has a `NULL`: `NOT IN` then returns nothing. Use `NOT EXISTS`.
+- **"`UNION` and `UNION ALL` do the same thing."** `UNION` removes duplicates, which costs time. `UNION ALL` keeps them.
+- **"A CTE is stored like a table."** It lives only for the one query it's attached to.
+- **A recursive CTE that never stops.** Bad data with a loop (A manages B, B manages A) makes it run forever, or until the database stops it with an error.
+
+## In the interview
+
+> "A subquery is a query inside another query. It can return one value, like the average salary to compare against, or a list for IN. EXISTS checks whether the inner query finds at least one row. It's usually correlated: it uses the outer row's columns, so it acts as if it runs once per outer row, though the database can often turn it into a join. For 'rows with no match', I use NOT EXISTS, never NOT IN, because one NULL in the list makes NOT IN return nothing. A CTE is a named step written with WITH: it makes long queries readable, and a recursive CTE walks a hierarchy. UNION stacks two results and removes duplicates; UNION ALL keeps them and is faster."
+
+**Likely follow-up:** "IN or EXISTS: which is faster?"
+
+**Answer:** "Usually neither. Today's databases turn both into the same steps, the same query plan; in PostgreSQL they come out identical. The difference that matters is NOT IN vs NOT EXISTS, and that's about getting the right answer when there are NULLs."
+
+**Likely follow-up:** "How would you find everyone under a manager, at any level?"
+
+**Answer:** "A recursive CTE. The anchor selects the manager. The recursive part joins employees to the rows found so far on manager_id, and it repeats until no new rows come back. I'd add a level column to show the depth."
+
+<Callout title="Remember this" type="success">
+  - A **subquery** returns one value (compare with it) or a list (use **`IN`**).
+  - **`EXISTS`** asks "is there at least one row?". For "no match", use **`NOT EXISTS`**, never `NOT IN`.
+  - **Correlated** subquery: uses the outer row's columns, so it acts as if it runs **once per outer row**.
+  - **CTE** (`WITH`): a named step that lives for one query. **`WITH RECURSIVE`** walks a hierarchy.
+  - **`UNION`** removes duplicates; **`UNION ALL`** keeps them and is **faster**.
+  - **`INTERSECT`**: in both. **`EXCEPT`**: in the first, not the second.
+</Callout>

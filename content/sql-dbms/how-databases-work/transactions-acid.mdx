@@ -1,0 +1,179 @@
+---
+title: "Transactions and ACID"
+description: "BEGIN, COMMIT and ROLLBACK, and what the four letters mean."
+icon: ArrowLeftRight
+---
+
+## The idea
+
+A **transaction** groups several steps into **one unit**: either all of them happen, or none of them do.
+
+Think of a bank transfer. Moving 300 from Ravi to Sara is two steps: take 300 from Ravi, then add 300 to Sara. If the server crashed between the two, 300 would simply vanish. A transaction makes the two steps one deal: both happen, or neither does.
+
+Interviews ask "What is a transaction?" and "Explain ACID" all the time, often followed by "What happens if the server crashes halfway?" This lesson answers all three.
+
+The examples run on PostgreSQL. For the write-ahead log and crash recovery in more depth, see the System Design lesson [Transactions and ACID](../../system-design/databases/transactions-acid.mdx).
+
+## How it works
+
+### The accounts table
+
+Ravi and Sara are two of the shop's customers from the [sample database](../index.mdx#the-sample-database). Give each a wallet in a tiny new table:
+
+```sql
+CREATE TABLE accounts (
+  id      INTEGER PRIMARY KEY,
+  owner   TEXT NOT NULL,
+  balance INTEGER NOT NULL CHECK (balance >= 0)
+);
+
+INSERT INTO accounts (id, owner, balance) VALUES
+  (1, 'Ravi', 1000),
+  (2, 'Sara', 500);
+```
+
+`CHECK (balance >= 0)` is a rule the database enforces: no balance may go below zero.
+
+### BEGIN, COMMIT, ROLLBACK
+
+- **`BEGIN`** starts a transaction.
+- **`COMMIT`** makes all its changes permanent, and visible to everyone else.
+- **`ROLLBACK`** throws away every change since `BEGIN`.
+
+Move 300 from Ravi to Sara:
+
+```sql
+BEGIN;
+UPDATE accounts SET balance = balance - 300 WHERE id = 1;
+UPDATE accounts SET balance = balance + 300 WHERE id = 2;
+COMMIT;
+
+SELECT * FROM accounts;
+```
+
+| id | owner | balance |
+| --- | --- | --- |
+| 1 | Ravi | 700 |
+| 2 | Sara | 800 |
+
+Until the `COMMIT`, other users still see the old balances. They never see the moment when the money has left Ravi but not yet reached Sara.
+
+### A failed step, then ROLLBACK
+
+Now try to move 1,500, though Ravi only has 700. The steps run in the other order this time: first add to Sara, then take from Ravi.
+
+```sql
+BEGIN;
+UPDATE accounts SET balance = balance + 1500 WHERE id = 2;  -- works
+UPDATE accounts SET balance = balance - 1500 WHERE id = 1;  -- fails
+```
+
+```text
+ERROR:  new row for relation "accounts" violates check constraint "accounts_balance_check"
+```
+
+Sara's +1,500 has already run. If it stayed, 1,500 would appear out of nowhere. PostgreSQL now marks the whole transaction as failed, and refuses anything else until you end it:
+
+```sql
+SELECT * FROM accounts;
+```
+
+```text
+ERROR:  current transaction is aborted, commands ignored until end of transaction block
+```
+
+End it with `ROLLBACK`:
+
+```sql
+ROLLBACK;
+
+SELECT * FROM accounts;
+```
+
+| id | owner | balance |
+| --- | --- | --- |
+| 1 | Ravi | 700 |
+| 2 | Sara | 800 |
+
+Nothing changed: Sara's step was undone too.
+
+**MySQL is different.** A failed statement usually undoes only itself, and the transaction stays open. If the app then sends `COMMIT`, Sara keeps the 1,500. So app code must always `ROLLBACK` when any step fails.
+
+### ROLLBACK on purpose
+
+You can also undo by choice. Inside the transaction, you see your own change. After `ROLLBACK`, it's gone:
+
+```sql
+BEGIN;
+UPDATE accounts SET balance = balance - 200 WHERE id = 1;
+SELECT * FROM accounts;  -- Ravi 500, Sara 800
+ROLLBACK;
+SELECT * FROM accounts;  -- Ravi 700, Sara 800: back as before
+```
+
+### Autocommit
+
+Without `BEGIN`, each statement is its own transaction and commits at once. This is called **autocommit**, and it's the default in PostgreSQL and MySQL. So a single `UPDATE` is already all or nothing. You need `BEGIN` only to group several statements.
+
+### SAVEPOINT: undo part of a transaction
+
+A **savepoint** is a bookmark inside a transaction. `ROLLBACK TO SAVEPOINT` undoes only the steps after it, and the transaction carries on:
+
+```sql
+BEGIN;
+UPDATE accounts SET balance = balance - 300 WHERE id = 1;
+UPDATE accounts SET balance = balance + 300 WHERE id = 2;
+SAVEPOINT transfer_done;
+UPDATE accounts SET balance = balance - 2000 WHERE id = 2;  -- a fee: fails the CHECK
+ROLLBACK TO SAVEPOINT transfer_done;
+COMMIT;
+-- Ravi 400, Sara 1100: the transfer is kept, the failed fee is not.
+```
+
+### ACID, letter by letter
+
+A database that supports transactions promises four things, known as **ACID**:
+
+| Letter | Name | In plain words | In the transfer |
+| --- | --- | --- | --- |
+| **A** | **Atomicity** | All or nothing | The failed 1,500 transfer changed neither account |
+| **C** | **Consistency** | Every transaction takes the data from one valid state to another. The rules always hold | `CHECK (balance >= 0)` blocked a negative balance. Ravi plus Sara is always 1,500 |
+| **I** | **Isolation** | Transactions running at the same time don't see each other's half-done work | Nobody sees the 300 gone from Ravi but not yet at Sara |
+| **D** | **Durability** | Once committed, it stays, even after a crash or power cut | The 700 and 800 survive a restart |
+
+A few words on each:
+
+- **Atomicity** is what `ROLLBACK` gives you: a half-done transaction leaves no trace.
+- **Consistency** covers the rules the database knows (`CHECK`, `UNIQUE`, foreign keys) and the ones only your app knows, like "money is never created". The database enforces the first kind. Your transactions must keep the second.
+- **Isolation** comes in levels: stricter is safer, looser is faster. That's the next lesson, [Isolation Levels](./isolation-levels.mdx).
+- **Durability** comes from the **write-ahead log**: before the database says "committed", it writes the change to a log file on disk, so after a crash it can replay the log.
+
+## Common mistakes
+
+- **"After an error, the database undoes the transaction for me."** PostgreSQL blocks further statements, but you still send `ROLLBACK`. MySQL keeps the transaction open with the earlier steps, so a `COMMIT` saves half the transfer.
+- **"A single `UPDATE` needs `BEGIN` to be safe."** With autocommit, each statement is already its own transaction.
+- **"Other users see my changes as soon as I run them."** They see them only after `COMMIT`.
+- **"`ROLLBACK` can undo a committed transaction."** A commit is final. To undo it, run a new transaction that reverses it.
+- **"The C in ACID is the C in CAP."** ACID's C means your rules hold. CAP's C means every copy of the data shows the latest write. See the [CAP Theorem](../../system-design/distributed-systems/cap-theorem.mdx).
+- **"Long transactions are harmless."** An open transaction can hold locks that make other users wait. Keep it short. See [Locks, Deadlocks and MVCC](./locks-deadlocks-mvcc.mdx).
+
+## In the interview
+
+> "A transaction groups several statements into one unit: either all of them take effect, or none do. The classic example is a bank transfer: take money from one account, add it to another. I start with BEGIN, then COMMIT to make the changes permanent, or ROLLBACK to throw them all away. ACID: Atomicity, all or nothing. Consistency, the data always follows its rules. Isolation, transactions running at the same time don't see each other's half-done work. Durability, once committed, the data survives a crash, because it's written to the write-ahead log on disk first."
+
+**Likely follow-up:** "What happens if the server crashes after the first UPDATE, before COMMIT?"
+
+**Answer:** "The transaction never committed, so after the restart it's as if it never happened: Ravi still has his money, and Sara never got it. If the crash comes after COMMIT has returned, the change is safe in the write-ahead log, and the database replays it on restart."
+
+**Likely follow-up:** "Is a single UPDATE a transaction?"
+
+**Answer:** "Yes. With autocommit, the default in PostgreSQL and MySQL, every statement runs as its own transaction. I only need BEGIN and COMMIT to group several statements into one unit."
+
+<Callout title="Remember this" type="success">
+  - A **transaction** makes several steps **all or nothing**.
+  - **`BEGIN`** starts it, **`COMMIT`** makes it permanent, **`ROLLBACK`** throws it all away.
+  - After an error, **always `ROLLBACK`**. MySQL keeps the earlier steps if you commit anyway.
+  - **Autocommit**: without `BEGIN`, every statement is its own transaction.
+  - **ACID**: **Atomicity** (all or nothing), **Consistency** (rules hold), **Isolation** (no half-done work seen), **Durability** (committed survives a crash).
+  - Durability comes from the **write-ahead log** on disk.
+</Callout>

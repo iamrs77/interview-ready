@@ -1,0 +1,284 @@
+---
+title: "Duplicates, Streaks and Running Totals"
+description: "Finding and deleting duplicates, customers with no orders, consecutive days, and change over time."
+icon: Copy
+---
+
+## The idea
+
+Picture a shop owner going through the order book with a few questions. Who signed up twice? Who never bought anything? Who came in three days in a row? How much have we sold so far, and is this month better than last month? Those are the questions on this page, and they come up in SQL rounds again and again.
+
+Each one uses a pattern you'll reuse: `GROUP BY` with `HAVING` ([GROUP BY and HAVING](../writing-sql/group-by-having.mdx)), `NOT EXISTS` ([Subqueries, CTEs and UNION](../writing-sql/subqueries-ctes-union.mdx)), and the **window functions** `ROW_NUMBER`, `SUM … OVER` and `LAG`, which look at other rows without merging them ([Window Functions](../writing-sql/window-functions.mdx)). This page shows how to put them together.
+
+The examples use the [sample database](../index.mdx#the-sample-database). The rows that matter: **Sara** and **Sara K** share an email, **Vik** never ordered, and **Ravi** ordered on January 5, 6 and 7. Date math is different in every database, so the date queries here are **PostgreSQL**, with a one-line note for the others. Each question starts from the fresh sample data.
+
+## The questions
+
+### 1. Find duplicate emails
+
+Which emails are used by more than one customer?
+
+```sql
+SELECT email, COUNT(*) AS how_many
+FROM customers
+GROUP BY email
+HAVING COUNT(*) > 1;
+```
+
+| email | how_many |
+| --- | --- |
+| sara@mail.com | 2 |
+
+**How it works:** `GROUP BY email` puts the rows with the same email into one group. `COUNT(*)` counts the rows in each group, and `HAVING` keeps only the groups with more than one.
+
+**The usual wrong answer:** `WHERE COUNT(*) > 1`. `WHERE` runs **before** the rows are grouped, so there's nothing to count yet. PostgreSQL says `ERROR:  aggregate functions are not allowed in WHERE` (`COUNT` is an aggregate function: it turns many rows into one value). `WHERE` filters rows, `HAVING` filters groups.
+
+### 2. Show the full duplicate rows
+
+Show every customer whose email is used more than once, with all their columns.
+
+```sql
+SELECT id, name, email, city
+FROM customers
+WHERE email IN (
+  SELECT email
+  FROM customers
+  GROUP BY email
+  HAVING COUNT(*) > 1
+)
+ORDER BY id;
+```
+
+| id | name | email | city |
+| --- | --- | --- | --- |
+| 2 | Sara | sara@mail.com | Delhi |
+| 6 | Sara K | sara@mail.com | Delhi |
+
+**How it works:** question 1 becomes a subquery that lists the duplicate emails. The outer query fetches every row with one of those emails.
+
+**The usual wrong answer:** adding the other columns to the `GROUP BY` to see them, like `GROUP BY id, name, email HAVING COUNT(*) > 1`. It returns **no rows**. Every `id` is different, so every group now has exactly one row.
+
+### 3. Delete duplicates but keep one
+
+Delete the duplicate customers, keeping the one with the lowest `id`.
+
+```sql
+DELETE FROM customers
+WHERE id NOT IN (
+  SELECT MIN(id)
+  FROM customers
+  GROUP BY email
+);
+
+SELECT * FROM customers;
+```
+
+One row is deleted. The table after:
+
+| id | name | email | city |
+| --- | --- | --- | --- |
+| 1 | Ravi | ravi@mail.com | Pune |
+| 2 | Sara | sara@mail.com | Delhi |
+| 3 | Tom | tom@mail.com | NULL |
+| 4 | Uma | uma@mail.com | Pune |
+| 5 | Vik | vik@mail.com | Mumbai |
+
+**How it works:** the subquery finds the lowest `id` for each email: 1, 2, 3, 4 and 5. Every row that isn't on that list is a spare copy, so it goes. Sara K (id 6) is deleted and Sara (id 2) stays. A good habit to mention: before any `DELETE`, run the same `WHERE` as a `SELECT` to see what will go.
+
+`NOT IN` is safe here. The list holds `MIN(id)` values, and `id` is the primary key, so it can never be `NULL`.
+
+Many interviewers expect a second way, with `ROW_NUMBER`: number the rows inside each email group, then delete every row numbered 2 or more.
+
+```sql
+WITH numbered AS (
+  SELECT id,
+         ROW_NUMBER() OVER (PARTITION BY email ORDER BY id) AS rn
+  FROM customers
+)
+DELETE FROM customers
+WHERE id IN (SELECT id FROM numbered WHERE rn > 1);
+-- DELETE 1
+```
+
+`PARTITION BY email` restarts the numbering for each email, and `ORDER BY id` gives the lowest `id` number 1. Sara gets 1 and Sara K gets 2, so only Sara K goes, and the table ends up the same as above.
+
+**The usual wrong answer:** `DELETE FROM customers WHERE email IN (…the duplicate emails…)`. That deletes **every** copy, including the one you meant to keep. Here the database refuses, because Sara (id 2) has orders, and the **foreign key** (the rule that every order must point to a real customer) protects them:
+
+```text
+ERROR:  update or delete on table "customers" violates foreign key constraint "orders_customer_id_fkey" on table "orders"
+```
+
+On a table with no foreign key, both Saras would be gone.
+
+### 4. Customers with no orders
+
+Which customers have never placed an order?
+
+```sql
+SELECT c.name
+FROM customers c
+LEFT JOIN orders o ON o.customer_id = c.id
+WHERE o.id IS NULL;
+```
+
+| name |
+| --- |
+| Vik |
+| Sara K |
+
+**How it works:** the left join keeps every customer. A customer with no orders gets `NULL` in all the order columns, and `WHERE o.id IS NULL` keeps just those. This is called an **anti-join**.
+
+The second way reads just like the question, "customers for whom no order exists":
+
+```sql
+SELECT c.name
+FROM customers c
+WHERE NOT EXISTS (
+  SELECT 1
+  FROM orders o
+  WHERE o.customer_id = c.id
+);
+```
+
+Same two rows. `SELECT 1` is there because `EXISTS` only checks whether a row exists, not what's in it.
+
+**The usual wrong answer:** `WHERE c.id NOT IN (SELECT customer_id FROM orders)`. It works here, because `customer_id` can never be `NULL`. But if the subquery returns even **one** `NULL`, `NOT IN` returns **no rows at all**. `NOT EXISTS` doesn't have this trap. See [NULL and Its Traps](../writing-sql/null-traps.mdx).
+
+### 5. Customers who ordered on 3 days in a row
+
+Find the customers who placed orders on at least 3 consecutive days.
+
+The trick: number each customer's order days 1, 2, 3… in date order, then **subtract the number from the date**. On days in a row, the date goes up by 1 and the number goes up by 1, so the result stays the **same**. After a gap, the date jumps more than the number, so the result changes. Here are Ravi's days:
+
+| order_date | rn | order_date − rn |
+| --- | --- | --- |
+| 2026-01-05 | 1 | 2026-01-04 |
+| 2026-01-06 | 2 | 2026-01-04 |
+| 2026-01-07 | 3 | 2026-01-04 |
+| 2026-02-20 | 4 | 2026-02-16 |
+
+The first three days all give 2026-01-04, so they belong together. That date means nothing by itself. It's just a **label** shared by the days of one streak. So: group by customer and label, and count.
+
+```sql
+WITH days AS (
+  SELECT DISTINCT customer_id, order_date
+  FROM orders
+),
+numbered AS (
+  SELECT customer_id, order_date,
+         CAST(ROW_NUMBER() OVER (PARTITION BY customer_id
+                                 ORDER BY order_date) AS INTEGER) AS rn
+  FROM days
+)
+SELECT c.name,
+       MIN(n.order_date) AS first_day,
+       MAX(n.order_date) AS last_day,
+       COUNT(*) AS days_in_a_row
+FROM numbered n
+JOIN customers c ON c.id = n.customer_id
+GROUP BY c.name, n.customer_id, n.order_date - n.rn
+HAVING COUNT(*) >= 3;
+```
+
+| name | first_day | last_day | days_in_a_row |
+| --- | --- | --- | --- |
+| Ravi | 2026-01-05 | 2026-01-07 | 3 |
+
+**How it works:** `days` keeps each customer's order days once. `numbered` numbers them per customer. The last part groups by customer and `order_date - rn`, so each streak becomes one group, and `HAVING` keeps streaks of 3 or more days.
+
+In PostgreSQL, a date minus a whole number is an earlier date. `ROW_NUMBER` returns a big integer (`bigint`), and without the `CAST` you get `ERROR:  operator does not exist: date - bigint`. In SQLite, write `DATE(order_date, '-' || rn || ' days')`. In MySQL, `DATE_SUB(order_date, INTERVAL rn DAY)`.
+
+**The usual wrong answer:** numbering the **orders** instead of the **days** (no `DISTINCT`). Say Ravi placed a second order on January 6. His rows get numbers 1, 2, 3, 4 for January 5, 6, 6 and 7, and the labels come out as 01-04, 01-04, 01-03, 01-03. That's two groups of two, so the query finds **no** streak, though he ordered three days in a row.
+
+### 6. Running total of sales by date
+
+For each date, show what was sold that day and the total so far.
+
+```sql
+WITH daily AS (
+  SELECT order_date, SUM(amount) AS day_total
+  FROM orders
+  GROUP BY order_date
+)
+SELECT order_date, day_total,
+       SUM(day_total) OVER (ORDER BY order_date) AS running_total
+FROM daily
+ORDER BY order_date;
+```
+
+| order_date | day_total | running_total |
+| --- | --- | --- |
+| 2026-01-05 | 250 | 250 |
+| 2026-01-06 | 420 | 670 |
+| 2026-01-07 | 80 | 750 |
+| 2026-01-15 | 50 | 800 |
+| 2026-02-02 | 150 | 950 |
+| 2026-02-10 | 400 | 1350 |
+| 2026-02-20 | 90 | 1440 |
+| 2026-03-03 | 75 | 1515 |
+| 2026-03-18 | 60 | 1575 |
+
+**How it works:** `daily` adds up each day's orders. January 6 had two (120 + 300 = 420). Then `SUM(day_total) OVER (ORDER BY order_date)` adds up every row from the first date to the current one. For a running total per customer, add `PARTITION BY customer_id` inside the `OVER`.
+
+**The usual wrong answer:** the same window sum straight on the orders table, `SUM(amount) OVER (ORDER BY order_date)`:
+
+| order_date | amount | running_total |
+| --- | --- | --- |
+| 2026-01-05 | 250 | 250 |
+| 2026-01-06 | 120 | 670 |
+| 2026-01-06 | 300 | 670 |
+| … | … | … |
+
+Both January 6 orders show 670, not 370 and then 670. By default, rows with the **same** `ORDER BY` value are added in together. Total per day first, like above. If you want one total per order, add a tie-breaker: `OVER (ORDER BY order_date, id)`. Then the January 6 rows show 370 and 670. See [Window Functions](../writing-sql/window-functions.mdx#running-totals-and-the-frame).
+
+### 7. Month-over-month change in sales
+
+Show each month's total sales, and how much it changed from the month before, in amount and in percent.
+
+```sql
+WITH monthly AS (
+  SELECT TO_CHAR(order_date, 'YYYY-MM') AS month,
+         SUM(amount) AS total
+  FROM orders
+  GROUP BY TO_CHAR(order_date, 'YYYY-MM')
+),
+with_previous AS (
+  SELECT month, total,
+         LAG(total) OVER (ORDER BY month) AS previous
+  FROM monthly
+)
+SELECT month, total, previous,
+       total - previous AS change,
+       ROUND(100.0 * (total - previous) / previous, 1) AS pct_change
+FROM with_previous
+ORDER BY month;
+```
+
+| month | total | previous | change | pct_change |
+| --- | --- | --- | --- | --- |
+| 2026-01 | 800 | NULL | NULL | NULL |
+| 2026-02 | 640 | 800 | -160 | -20.0 |
+| 2026-03 | 135 | 640 | -505 | -78.9 |
+
+**How it works:** `monthly` adds up each month. `LAG(total)` reads `total` from the **row before**, here the month before. January has no month before it, so `previous` is `NULL`, and so is everything worked out from it. `TO_CHAR` is PostgreSQL. In SQLite, write `strftime('%Y-%m', order_date)`. In MySQL, `DATE_FORMAT(order_date, '%Y-%m')`.
+
+**The usual wrong answer:** `(total - previous) / previous * 100`. It gives **0** for both February and March. Both numbers are whole numbers, so PostgreSQL does whole-number division: -160 / 800 is -0.2, and the decimals are cut off, leaving 0. Multiplying by `100.0` **first** makes it a decimal division. MySQL's `/` keeps the decimals, but PostgreSQL, SQL Server and SQLite all cut them off.
+
+## In the interview
+
+Say the pattern before you write the query: "this is a GROUP BY with HAVING", "this is an anti-join", "this is a window function".
+
+> "For duplicates, I group by the column and keep the groups with HAVING COUNT(*) > 1. To delete them but keep one, I keep the MIN(id) of each group, or number each group's rows with ROW_NUMBER and delete the ones above 1, after running the same condition as a SELECT first. For customers with no orders, I use NOT EXISTS or a LEFT JOIN with IS NULL, never NOT IN, because one NULL breaks it. For streaks, I number each customer's days with ROW_NUMBER and subtract that from the date: days in a row get the same result, so I group by it. For totals over time, I add up per day or month first, then use SUM OVER for the running total and LAG for the month before."
+
+**Likely follow-up:** "What if a month had no sales at all?"
+
+**Answer:** "LAG looks at the previous row, not the previous calendar month. The empty month would be missing from the list, so March would be compared with January. I'd first build the full list of months, with a calendar table, or generate_series in PostgreSQL, which makes a list of dates. Then I'd left-join the sales to it and use COALESCE to turn a missing total into 0."
+
+<Callout title="Remember this" type="success">
+  - Duplicates: **`GROUP BY` + `HAVING COUNT(*) > 1`**. `WHERE` can't count, because it runs before grouping.
+  - Delete duplicates: keep the **`MIN(id)`** of each group (or **`ROW_NUMBER` = 1**), delete the rest. Run it as a `SELECT` first.
+  - No orders: **`NOT EXISTS`** or `LEFT JOIN … IS NULL`. `NOT IN` returns nothing if the list has a `NULL`.
+  - Streaks: **date minus `ROW_NUMBER`** is the same for days in a row. Number the **days**, not the orders.
+  - Running total: **`SUM(…) OVER (ORDER BY date)`**. Same-date rows are added in together: add a **tie-breaker** like `id`.
+  - Change over time: **`LAG`** reads the row before. Multiply by **`100.0`** to avoid whole-number division.
+</Callout>

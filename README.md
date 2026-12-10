@@ -1,6 +1,6 @@
 # Interview Ready
 
-Get ready for tech interviews in one place. Short lessons in simple English on **System Design**, **Low-Level Design**, **React**, **Frontend System Design**, **DSA**, **JavaScript**, **Web Fundamentals**, **Git** and **AI**. Each lesson has clear diagrams, code you can run on the page, and what to say in the interview.
+Get ready for tech interviews in one place. Short lessons in simple English on **System Design**, **Low-Level Design**, **React**, **Frontend System Design**, **DSA**, **JavaScript**, **Web Fundamentals**, **SQL and DBMS**, **Git** and **AI**. Each lesson has clear diagrams, code you can run on the page, and what to say in the interview.
 
 **Live:** [interview-ready-two.vercel.app](https://interview-ready-two.vercel.app)
 
@@ -17,6 +17,7 @@ Preparing for interviews means jumping between books, blogs, paid courses and pr
 - **DSA.** Ordered by interview pattern, from two pointers to dynamic programming, with classic problems solved step by step.
 - **JavaScript.** The language from closures and the event loop to promises, OOP, TypeScript and guess-the-output puzzles.
 - **Web Fundamentals.** How a browser draws a page, the DOM and events, CSS layout, and the performance, security and accessibility questions frontend interviews ask.
+- **SQL and DBMS.** Database concepts (keys, normalization, indexes, transactions, isolation, locks) and the SQL query round: joins, GROUP BY, window functions, and classic questions like the Nth highest salary, every query run on one small sample database.
 - **Git.** The commands interviews ask about: branches, merge and rebase, undoing changes, stash and cherry-pick.
 - **AI Interviews.** The questions AI engineer interviews ask: LLM basics, RAG, agents, MCP, evals and AI security, plus AI system design questions and coding rounds. Code comes in JavaScript and Python.
 - **AI Engineering.** A deep dive from how LLMs work to building and shipping AI apps, explained from scratch.
@@ -102,6 +103,7 @@ content/
   dsa/
   javascript/
   web-fundamentals/
+  sql-dbms/
   git/
   ai-engineering/
   ai-interviews/

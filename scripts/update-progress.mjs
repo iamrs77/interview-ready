@@ -12,6 +12,7 @@ const TRACKS = [
   { dir: 'dsa', title: 'DSA' },
   { dir: 'javascript', title: 'JavaScript' },
   { dir: 'web-fundamentals', title: 'Web Fundamentals' },
+  { dir: 'sql-dbms', title: 'SQL and DBMS' },
   { dir: 'git', title: 'Git' },
   { dir: 'ai-engineering', title: 'AI Engineering' },
   { dir: 'ai-interviews', title: 'AI Interviews' },

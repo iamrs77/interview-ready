@@ -1,0 +1,231 @@
+---
+title: "Window Functions"
+description: "ROW_NUMBER, RANK and DENSE_RANK, PARTITION BY, running totals, LAG and LEAD."
+icon: Rows3
+---
+
+## The idea
+
+A **window function** does a calculation across a set of related rows (the "window"), but **keeps every row**. `GROUP BY` squashes each group into one row. A window function leaves all the rows there and adds the answer as a new column on each one.
+
+Think of exam results. A `GROUP BY` report gives one line per class: "Class A, average 72". A window function gives every student their own paper back, with "3rd in your class" written in the corner. Nobody disappears; each row just learns where it stands among the others.
+
+Interviews love them: "the second highest salary", "the top earner in each department", "a running total", "compare each order with the one before". And the most asked question of all: **ROW_NUMBER vs RANK vs DENSE_RANK**. The examples use the [sample database](../index.mdx#the-sample-database).
+
+## How it works
+
+### GROUP BY vs a window function
+
+Finding the top salary in each department with `GROUP BY department_id` and `MAX(salary)` gives 4 rows, one per department (1: 150000, 2: 95000, 3: 80000, NULL: 55000). The employees are gone. The same numbers as a window function:
+
+```sql
+SELECT name, department_id, salary,
+       MAX(salary) OVER (PARTITION BY department_id) AS top_salary
+FROM employees
+ORDER BY department_id, salary DESC;
+```
+
+| name | department_id | salary | top_salary |
+| --- | --- | --- | --- |
+| Asha | 1 | 150000 | 150000 |
+| Ben | 1 | 120000 | 150000 |
+| Chen | 1 | 95000 | 150000 |
+| Divya | 1 | 95000 | 150000 |
+| Gabe | 2 | 95000 | 95000 |
+| … | … | … | … |
+
+All 10 employees are still there, each with their department's top salary next to them. The word **`OVER`** is what makes it a window function.
+
+### The parts of OVER
+
+| Part | What it does | Example |
+| --- | --- | --- |
+| `OVER ()` | The window is every row of the result | The company's top salary on every row |
+| `PARTITION BY` | Splits the rows into groups; the calculation starts again for each group | One window per department |
+| `ORDER BY` inside `OVER` | Sets the order inside each group | Needed for ranking, running totals, `LAG` and `LEAD` |
+
+The `ORDER BY` inside `OVER` only controls the calculation. The `ORDER BY` at the end of the query still decides how the rows are shown.
+
+### ROW_NUMBER vs RANK vs DENSE_RANK [#row-number-vs-rank-vs-dense-rank]
+
+Chen, Divya and Gabe all earn 95,000. Here are all three functions side by side, for all 10 employees:
+
+```sql
+SELECT name, salary,
+       ROW_NUMBER() OVER (ORDER BY salary DESC) AS row_num,
+       RANK()       OVER (ORDER BY salary DESC) AS rnk,
+       DENSE_RANK() OVER (ORDER BY salary DESC) AS dense_rnk
+FROM employees
+ORDER BY salary DESC;
+```
+
+| name | salary | row_num | rnk | dense_rnk |
+| --- | --- | --- | --- | --- |
+| Asha | 150000 | 1 | 1 | 1 |
+| Ben | 120000 | 2 | 2 | 2 |
+| Divya | 95000 | 3 | 3 | 3 |
+| Chen | 95000 | 4 | 3 | 3 |
+| Gabe | 95000 | 5 | 3 | 3 |
+| Eli | 90000 | 6 | 6 | 4 |
+| Hana | 80000 | 7 | 7 | 5 |
+| … | … | … | … | … |
+
+- **`ROW_NUMBER`** gives every row a different number: 1, 2, 3, 4, 5. Tied rows get numbers in no fixed order (here Divya got 3, Chen 4). Add a tie-breaker, like `ORDER BY salary DESC, name`, if the order matters.
+- **`RANK`** gives ties the same number, then **skips**: 3, 3, 3, then **6**. Like a race where three runners tie for third: the next runner is sixth.
+- **`DENSE_RANK`** gives ties the same number, with **no gaps**: 3, 3, 3, then **4**.
+
+| Function | Ties get | After a tie | Use it for |
+| --- | --- | --- | --- |
+| `ROW_NUMBER` | Different numbers | Just counts on | Exactly N rows; keeping one row per group |
+| `RANK` | The same number | Skips (3, 3, 3, 6) | Competition places |
+| `DENSE_RANK` | The same number | No gap (3, 3, 3, 4) | "The Nth highest salary" |
+
+For the 4th highest salary, `DENSE_RANK = 4` gives 90,000 (Eli). `ROW_NUMBER = 4` gives 95,000, which is really the 3rd highest. `RANK = 4` finds nobody, because the ranks jump from 3 to 6.
+
+### Ranking within each department: PARTITION BY
+
+Add `PARTITION BY`, and the numbering starts again at 1 in each department:
+
+```sql
+SELECT d.name AS department, e.name, e.salary,
+       RANK() OVER (PARTITION BY e.department_id ORDER BY e.salary DESC) AS rank_in_dept
+FROM employees e
+JOIN departments d ON e.department_id = d.id;
+```
+
+| department | name | salary | rank_in_dept |
+| --- | --- | --- | --- |
+| Engineering | Asha | 150000 | 1 |
+| Engineering | Ben | 120000 | 2 |
+| Engineering | Chen | 95000 | 3 |
+| Engineering | Divya | 95000 | 3 |
+| Sales | Gabe | 95000 | 1 |
+| Sales | Eli | 90000 | 2 |
+| Sales | Fatima | 70000 | 3 |
+| Marketing | Hana | 80000 | 1 |
+| Marketing | Ivan | 60000 | 2 |
+
+Gabe is 1st in Sales, even though he's tied for 3rd in the company. (Jo has no department, so the inner join leaves Jo out.)
+
+### Running totals and the frame
+
+With `ORDER BY` inside `OVER`, `SUM` adds up the rows from the first one to the current one. The second column adds a tie-breaker:
+
+```sql
+SELECT id, order_date, amount,
+       SUM(amount) OVER (ORDER BY order_date)     AS running_total,
+       SUM(amount) OVER (ORDER BY order_date, id) AS with_tie_breaker
+FROM orders;
+```
+
+| id | order_date | amount | running_total | with_tie_breaker |
+| --- | --- | --- | --- | --- |
+| 1 | 2026-01-05 | 250 | 250 | 250 |
+| 2 | 2026-01-06 | 120 | 670 | 370 |
+| 3 | 2026-01-06 | 300 | 670 | 670 |
+| 4 | 2026-01-07 | 80 | 750 | 750 |
+| … | … | … | … | … |
+
+(10 rows.) Look at January 6 in `running_total`: two orders, and **both** show 670. The rows the window adds up for each row are called its **frame**. By default, the frame runs from the first row to the current one, and rows with the **same order value** are added in together. Both orders have the same date, so each one includes the other.
+
+The fix is a tie-breaker: `OVER (ORDER BY order_date, id)`. No two rows share an order value now, so the total grows one row at a time: 370, then 670.
+
+### A moving average: ROWS BETWEEN
+
+You can also set the frame yourself. `ROWS BETWEEN 2 PRECEDING AND CURRENT ROW` means "this row and the 2 rows before it". With `AVG`, that's a 3-order moving average:
+
+```sql
+SELECT id, order_date, amount,
+       ROUND(AVG(amount) OVER (ORDER BY order_date, id
+                               ROWS BETWEEN 2 PRECEDING AND CURRENT ROW)) AS moving_avg
+FROM orders;
+```
+
+| id | order_date | amount | moving_avg |
+| --- | --- | --- | --- |
+| 1 | 2026-01-05 | 250 | 250 |
+| 2 | 2026-01-06 | 120 | 185 |
+| 3 | 2026-01-06 | 300 | 223 |
+| 4 | 2026-01-07 | 80 | 167 |
+| … | … | … | … |
+
+(10 rows.) Order 4 averages orders 2, 3 and 4: (120 + 300 + 80) / 3 = 166.7, rounded to 167. The first two orders don't have 2 rows before them, so they average what there is. A sales chart's "7-day average" is the same idea.
+
+### LAG and LEAD: the row before and the row after
+
+`LAG(amount)` reads `amount` from the **previous** row in the window, and `LEAD(amount)` from the **next** one. Each order, next to the same customer's previous and next order:
+
+```sql
+SELECT c.name, o.order_date, o.amount,
+       LAG(o.amount)  OVER (PARTITION BY o.customer_id ORDER BY o.order_date) AS previous_amount,
+       LEAD(o.amount) OVER (PARTITION BY o.customer_id ORDER BY o.order_date) AS next_amount
+FROM orders o
+JOIN customers c ON c.id = o.customer_id;
+```
+
+| name | order_date | amount | previous_amount | next_amount |
+| --- | --- | --- | --- | --- |
+| Ravi | 2026-01-05 | 250 | NULL | 120 |
+| Ravi | 2026-01-06 | 120 | 250 | 80 |
+| Ravi | 2026-01-07 | 80 | 120 | 90 |
+| Ravi | 2026-02-20 | 90 | 80 | NULL |
+| … | … | … | … | … |
+
+(10 rows.) A customer's first order has no previous one, so `LAG` gives `NULL`; the last has no next one. `amount - LAG(amount) OVER (...)` gives the change from the previous order: -130 for Ravi's second order. The same idea on monthly totals gives "this month vs last month".
+
+### You can't use a window function in WHERE
+
+To get the second highest salary, you might try this:
+
+```sql
+SELECT name, salary
+FROM employees
+WHERE DENSE_RANK() OVER (ORDER BY salary DESC) = 2;
+-- ERROR:  window functions are not allowed in WHERE
+```
+
+Window functions are worked out near the end, after `WHERE`, `GROUP BY` and `HAVING`, so `WHERE` can't see them. Using the name you gave it with `AS`, `WHERE rnk = 2`, fails too: `column "rnk" does not exist`. The fix: rank in a CTE (or subquery), then filter outside it:
+
+```sql
+WITH ranked AS (
+  SELECT name, salary,
+         DENSE_RANK() OVER (ORDER BY salary DESC) AS rnk
+  FROM employees
+)
+SELECT name, salary
+FROM ranked
+WHERE rnk = 2;
+-- Ben | 120000
+```
+
+With `PARTITION BY` inside the CTE, the same pattern gives the top earner in each department. The full problems are in [Ranking and Top N](../classic-questions/ranking-and-top-n.mdx) and [Duplicates, Streaks and Running Totals](../classic-questions/duplicates-streaks-running-totals.mdx). Older MySQL versions don't have window functions.
+
+## Common mistakes
+
+- **"`ROW_NUMBER`, `RANK` and `DENSE_RANK` are the same."** Only when there are no ties. With the 95,000 tie: 3, 4, 5 vs 3, 3, 3 then 6 vs 3, 3, 3 then 4.
+- **Using `ROW_NUMBER` for "the Nth highest salary".** With ties, it picks just one of the tied people, in no fixed order. Use `DENSE_RANK`.
+- **Putting a window function in `WHERE`.** It's not allowed. Rank in a CTE or subquery, then filter outside.
+- **Forgetting `ORDER BY` or `PARTITION BY` inside `OVER`.** `RANK() OVER ()` gives every row rank 1, because nothing tells it what to rank by. Without `PARTITION BY`, you get one ranking for the whole company instead of one per department.
+- **A running total with ties in the `ORDER BY`.** Rows with the same date get the same total. Add a tie-breaker: `OVER (ORDER BY order_date, id)`.
+
+## In the interview
+
+> "A window function calculates across a set of related rows but, unlike GROUP BY, it keeps every row. You write it with OVER: PARTITION BY splits the rows into groups, and ORDER BY sets the order inside each group. ROW_NUMBER gives every row a different number. RANK gives ties the same number and then skips, and DENSE_RANK gives ties the same number with no gap: with three people tied for third, RANK goes 3, 3, 3, 6 and DENSE_RANK goes 3, 3, 3, 4. SUM OVER, ordered by date with the id as a tie-breaker, gives a running total, and LAG and LEAD read the previous and next row. For 'top N per group', I rank in a CTE and filter outside it, because WHERE can't use window functions."
+
+**Likely follow-up:** "Which one would you use for the second highest salary?"
+
+**Answer:** "DENSE_RANK, filtered to 2 in an outer query. Ties share a rank with no gap, so rank 2 is always the second-highest distinct salary. ROW_NUMBER would give a wrong answer if two people shared the top salary, and RANK might skip 2 completely."
+
+**Likely follow-up:** "How do you compare each row with the previous one?"
+
+**Answer:** "LAG, with PARTITION BY for the group and ORDER BY for the time order: the amount minus LAG of the amount, partitioned by customer and ordered by date. The first row in each group gets NULL, because there's nothing before it."
+
+<Callout title="Remember this" type="success">
+  - A **window function** calculates across related rows and **keeps every row** (`GROUP BY` squashes them).
+  - **`OVER (PARTITION BY … ORDER BY …)`**: groups, then the order inside each group.
+  - Ties at 95,000: **`ROW_NUMBER`** 3, 4, 5; **`RANK`** 3, 3, 3, 6; **`DENSE_RANK`** 3, 3, 3, 4.
+  - **Nth highest salary**: `DENSE_RANK`. Exactly N rows: `ROW_NUMBER`.
+  - **Running total**: `SUM(amount) OVER (ORDER BY order_date, id)`. The `id` is a **tie-breaker**.
+  - The **frame** is the rows the window adds up. `ROWS BETWEEN 2 PRECEDING AND CURRENT ROW`: a **moving average**.
+  - Previous / next row: **`LAG` / `LEAD`**. **Not allowed in `WHERE`**: rank in a CTE, then filter outside.
+</Callout>
