@@ -27,10 +27,14 @@ export function TrackCardAction({
   return (
     <Link
       href={target.lesson.url}
-      className="inline-block rounded-lg bg-fd-primary px-2.5 py-1 text-[13px] font-medium text-fd-primary-foreground shadow-sm transition hover:bg-fd-primary/90"
+      className="inline-block rounded-lg bg-fd-primary px-2.5 pt-[7px] pb-[5px] text-[13px] font-medium leading-none text-fd-primary-foreground shadow-sm transition hover:bg-fd-primary/90"
     >
       {target.label}
-      {/* Inline, as tall as the text and 0.125em below the baseline: centered on the letters (as the clock on the cards). */}
+      {/*
+        leading-none: the line is exactly as tall as the font. The padding is 1px heavier on top (7px over 5px), at the
+        owner's request. The arrow: inline, as tall as the text and 0.125em below the baseline, so it
+        sits centered on the letters (like the clock on the cards).
+      */}
       <ArrowRight className="ml-1 inline-block size-[1em] align-[-0.125em]" aria-hidden />
     </Link>
   );
