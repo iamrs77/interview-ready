@@ -1,0 +1,255 @@
+---
+title: "Express Basics"
+description: "Routes, req and res, params, query strings and request bodies, and the Router."
+icon: Route
+---
+
+## The idea
+
+**Express** is a small library for building web servers in Node. Node can answer web requests on its own, but you'd have to read every URL and build every response by hand. With Express you just say "when a GET comes to `/todos`, run this function".
+
+Think of the front desk in an office building. A visitor says **what** they want and **where** ("I'm here to **pick up** a parcel from **room 2**"), and the desk sends them to the right person. In Express, the "what" is the HTTP **method** (GET, POST, …) and the "where" is the **path** (`/todos/2`). A **route** is one method and path, plus the function that answers.
+
+Interviews test this in two ways: concept questions ("`req.params` or `req.query`?") and the coding round, where you build a small API live. The classic traps are small ones: an id that's a string, routes in the wrong order, a status code that's set but never sent. The examples use the [to-do list API](../index.mdx#the-example-app).
+
+## How it works
+
+### A first server
+
+```js
+const express = require('express');
+
+const app = express(); // the app: it holds your routes
+
+app.get('/hello', (req, res) => { // a route: a method, a path and a function
+  res.send('Hello from Express');
+});
+
+app.listen(3000, () => console.log('Listening on http://localhost:3000'));
+```
+
+```text
+GET /hello → 200 Hello from Express
+POST /hello → 404 (an HTML page: Cannot POST /hello)
+```
+
+`express()` makes the app, `app.get(path, function)` adds a route, and `app.listen(3000)` starts the server on port 3000. The function gets two objects: **`req`**, the request (what the client sent), and **`res`**, the response (what you send back). The POST got a 404 because this route is for GET only.
+
+### Routes and methods
+
+| Method | Means | In the to-do app |
+| --- | --- | --- |
+| `app.get` | Read | `GET /todos`, `GET /todos/:id` |
+| `app.post` | Create | `POST /todos` |
+| `app.put` | Replace a whole item | `PUT /todos/:id` |
+| `app.patch` | Change part of an item | `PATCH /todos/:id` |
+| `app.delete` | Delete | `DELETE /todos/:id` |
+
+`:id` is a **route parameter**: a placeholder for one part of the path. `/todos/:id` matches `/todos/2` and `/todos/abc`. ([Building a REST API](./rest-api.mdx) adds the PUT, PATCH and DELETE routes.)
+
+Express checks routes **in the order you add them** and uses the **first** one that matches. That causes a classic bug. Here's a stats route, added **after** `/todos/:id`:
+
+```js
+// the example app, plus:
+app.get('/todos/stats', (req, res) => {
+  res.json({ total: todos.length, done: todos.filter((t) => t.done).length });
+});
+```
+
+```text
+GET /todos/stats → 404 {"error":"To-do not found"}
+```
+
+`/todos/:id` came first, so it matched `/todos/stats` with `id` set to `"stats"`. No to-do has that id, so it sent a 404, and the stats route never ran. Add the fixed path **before** the one with a parameter, and both work:
+
+```text
+GET /todos/stats → 200 {"total":3,"done":1}
+GET /todos/2 → 200 {"id":2,"title":"Book a dentist visit","done":true}
+```
+
+A method with no route gets a 404 as well: `PUT /todos/1` on the example app got `404 (an HTML page: Cannot PUT /todos/1)`.
+
+### Three places a request brings data
+
+| | Where it is | Example | Use it for |
+| --- | --- | --- | --- |
+| `req.params` | Inside the path | `/todos/7` → `{ id: '7' }` | Which item: an id |
+| `req.query` | After the `?` | `/todos?page=2` → `{ page: '2' }` | Options: filter, sort, page |
+| `req.body` | The body of a POST, PUT or PATCH | `{"title":"Walk the dog"}` | The data to save |
+
+`express.json()` below is **middleware**: a function that runs before your route ([the next lesson](./middleware.mdx)). This one reads a JSON body into `req.body`.
+
+One route that sends all three back. The request sent the body `{"title":"Walk the dog"}`:
+
+```js
+app.use(express.json()); // middleware: reads a JSON body into req.body
+
+app.post('/lists/:listId/todos', (req, res) => {
+  res.json({ params: req.params, query: req.query, body: req.body });
+});
+```
+
+```text
+POST /lists/7/todos?sort=title&page=2 → 200 {"params":{"listId":"7"},"query":{"sort":"title","page":"2"},"body":{"title":"Walk the dog"}}
+```
+
+Look at `"7"` and `"2"`: they're in quotes. **Params and query values are always strings**, because a URL is just text. The body keeps its JSON types: a number in the body stays a number.
+
+A missing query value is `undefined`, so give it a default: `Number(req.query.page ?? 1)`. A key sent twice becomes an array: `GET /search?tag=home&tag=urgent` gave `{"tag":["home","urgent"]}`.
+
+### The classic bug: an id that's a string
+
+The ids in the array are numbers, and `req.params.id` is a string. So this never finds anything:
+
+```js
+app.get('/todos/:id', (req, res) => {
+  console.log('[server] req.params.id is a', typeof req.params.id);
+  const todo = todos.find((t) => t.id === req.params.id); // 1 === '1' is false
+  if (!todo) {
+    return res.status(404).json({ error: 'To-do not found' });
+  }
+  res.json(todo);
+});
+```
+
+```text
+[server] req.params.id is a string
+GET /todos/1 → 404 {"error":"To-do not found"}
+```
+
+To-do 1 exists, but `===` compares the type too, and a number never equals a string. Turn the id into a number first, as the example app does:
+
+```js
+const todo = todos.find((t) => t.id === Number(req.params.id));
+```
+
+```text
+GET /todos/1 → 200 {"id":1,"title":"Buy milk","done":false}
+GET /todos/abc → 404 {"error":"To-do not found"}
+```
+
+`Number('abc')` is `NaN` ("not a number"), which matches no to-do, so a bad id gets a 404 too.
+
+### `req.body` needs a body parser
+
+`req.body` is filled in by the `express.json()` [middleware](./middleware.mdx), the function that runs before your route. If the request has no JSON body, `req.body` is `undefined` in Express 5. Here's the example app's `POST /todos`, sent with no body:
+
+```text
+POST /todos → 500 (an HTML page: TypeError: Cannot read properties of undefined (reading 'title'))
+```
+
+**Express 4** gives `{}` instead, so the same request "worked" there and saved a to-do with no title: `201 {"id":4,"done":false}`. Either way, check the body before you use it: [Building a REST API](./rest-api.mdx) shows how.
+
+### Sending a response
+
+Each line is a real run. **Content-Type** is the header that tells the client what kind of body it got:
+
+| You write | Status | Content-Type | Body |
+| --- | --- | --- | --- |
+| `res.json({ id: 1 })` | 200 | `application/json; charset=utf-8` | `{"id":1}` |
+| `res.send({ id: 1 })` | 200 | `application/json; charset=utf-8` | `{"id":1}` |
+| `res.send('<p>Hello</p>')` | 200 | `text/html; charset=utf-8` | `<p>Hello</p>` |
+| `res.status(201).json({ id: 4 })` | 201 | `application/json; charset=utf-8` | `{"id":4}` |
+| `res.sendStatus(404)` | 404 | `text/plain; charset=utf-8` | `Not Found` |
+| `res.sendStatus(204)` | 204 | (none) | (empty) |
+| `res.status(404)` and nothing else | Nothing is sent: the request hangs | | |
+
+- **`res.json`** always sends JSON. **`res.send`** decides from what you give it: an object becomes JSON, a string is sent as HTML. For an API, use `res.json`.
+- **`res.status(code)`** only **sets** the code. It sends nothing, so add a sender after it: `res.status(201).json(todo)`.
+- **`res.sendStatus(code)`** sets the code **and** sends its name as the body. It's handy for a 204 ("done, nothing to send back").
+- **Express 5 trap:** `res.send(404)` sent **200** with the body `404` (Express 4 sent a 404). Use `res.sendStatus(404)`.
+
+### The status codes to know
+
+| Code | Name | When | In the to-do app |
+| --- | --- | --- | --- |
+| 200 | OK | It worked, here's the data | `GET /todos/1` |
+| 201 | Created | A new item was made | `POST /todos` |
+| 204 | No Content | It worked, nothing to send back | `DELETE /todos/1` |
+| 400 | Bad Request | The input is wrong | `POST /todos` with no title |
+| 401 | Unauthorized | Not logged in, or a bad token | No login token sent |
+| 403 | Forbidden | Logged in, but not allowed | Deleting someone else's to-do |
+| 404 | Not Found | No such item or route | `GET /todos/9` |
+| 409 | Conflict | Clashes with data already there | Signing up with an email that's taken |
+| 500 | Internal Server Error | A bug or crash on the server | The database is down |
+
+The rule of thumb: **4xx means the client did something wrong**, and fixing the request helps. **5xx means the server failed**, and the same request may work later. For more, see [HTTP methods, status codes and headers](../../system-design/foundations/http-methods-status-codes-headers.mdx).
+
+### express.Router: one file per group of routes
+
+With every route in one file, `server.js` gets long fast. A **Router** is a mini app: you add routes to it in its own file, then attach it to the app under a path.
+
+```js
+// routes/todos.js
+const express = require('express');
+
+const router = express.Router();
+const todos = [/* the three to-dos from the example app */];
+
+// '/' here means /todos, because server.js mounts this router at /todos
+router.get('/', (req, res) => {
+  res.json(todos);
+});
+
+router.get('/:id', (req, res) => {
+  const todo = todos.find((t) => t.id === Number(req.params.id));
+  if (!todo) {
+    return res.status(404).json({ error: 'To-do not found' });
+  }
+  res.json(todo);
+});
+
+module.exports = router;
+```
+
+```js
+// server.js
+const express = require('express');
+const todosRouter = require('./routes/todos');
+
+const app = express();
+app.use(express.json());
+app.use('/todos', todosRouter); // every path that starts with /todos
+
+app.listen(3000);
+```
+
+```text
+GET /todos → 200 [{"id":1,"title":"Buy milk","done":false},{"id":2,"title":"Book a dentist visit","done":true},{"id":3,"title":"Pay rent","done":false}]
+GET /todos/2 → 200 {"id":2,"title":"Book a dentist visit","done":true}
+GET /todos/9 → 404 {"error":"To-do not found"}
+```
+
+Inside the router, paths **don't** repeat `/todos`. A common slip is `router.get('/todos/:id')`: mounted at `/todos`, it answered `/todos/todos/2`, and `/todos/2` got a 404. [Building a REST API](./rest-api.mdx) splits the app into more files.
+
+**Express 5 changed wildcards.** The Express 4 catch-all `app.get('*', …)` now throws at startup (`TypeError: Missing parameter name at index 1: *; visit https://git.new/pathToRegexpError for info`). Write `app.get('/{*splat}', …)`: it caught both `GET /` and `GET /a/b/c`.
+
+## Common mistakes
+
+- **"`req.params.id` is a number."** It's always a **string**. `t.id === req.params.id` compares `1` with `'1'`, never matches, and every lookup gets a 404. Use `Number(req.params.id)`.
+- **"Route order doesn't matter."** Express uses the **first** route that matches. `/todos/:id` added before `/todos/stats` catches `/todos/stats` too. Put fixed paths first.
+- **"`res.status(404)` sends a 404."** It only sets the code. With nothing after it, the request **hangs**. Write `res.status(404).json(…)` or `res.sendStatus(404)`.
+- **"`req.body` is always there."** It's `undefined` without `express.json()`, or when the client sends no JSON body. Check it before you read `req.body.title`.
+- **"`res.send(404)` sends a 404."** Not in Express 5: it sends a **200** with the body `404`.
+- **"Send 200 with an error message when something fails."** Clients and tools read the **status code** first. A missing to-do is a **404**, bad input a **400**.
+
+## In the interview
+
+> "Express is a small library on top of Node's built-in http module. I create an app and add routes, each one a method and a path, like app.get for slash todos, and each route gets the request and the response. Data comes in three places: req.params for parts of the path, like an id; req.query for options after the question mark, like the page; and req.body for the JSON the client sends, which needs the express.json middleware. Params and query values are always strings, so I convert ids with Number. To answer, I set the status and send JSON, for example 201 for a new item and 404 when it's missing. In bigger apps I put each group of routes in an express.Router file and mount it with app.use."
+
+**Likely follow-up:** "When do you use a route parameter, and when a query string?"
+
+**Answer:** "A route parameter says which item: slash todos slash 7 is to-do 7. A query string holds options for the same list, like filtering, sorting or the page number. If you need the value to find the thing, it goes in the path. If it's optional, it goes in the query."
+
+**Likely follow-up:** "What's the difference between res.send and res.json?"
+
+**Answer:** "res.json always sends JSON, with the JSON content type. res.send decides from what you give it: an object becomes JSON, but a string goes out as HTML. For an API I use res.json, so every answer is JSON. Neither one sets the status, so I write res.status first, like res.status 201 then json."
+
+<Callout title="Remember this" type="success">
+  - A **route** = a **method** + a **path** + a function `(req, res)`. Express uses the **first** route that matches.
+  - **`req.params`** is in the path, **`req.query`** is after the `?`, **`req.body`** needs **`express.json()`**.
+  - Params and query values are **always strings**: use **`Number(req.params.id)`**.
+  - **`res.status()` only sets** the code: follow it with **`.json()`**, or use **`res.sendStatus()`**.
+  - **2xx** it worked, **4xx** the client's mistake, **5xx** the server's fault.
+  - **`express.Router()`** puts a group of routes in its own file. Mount it with **`app.use('/todos', router)`**.
+</Callout>

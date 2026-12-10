@@ -1,0 +1,259 @@
+---
+title: "Asynchronous Node"
+description: "Error-first callbacks, promises, async/await with fs/promises, and EventEmitter."
+icon: Workflow
+---
+
+## The idea
+
+Node never waits for a slow job (see [What Node.js Is](./what-is-node.mdx)). So it needs a way to tell your code "it's done". There are three, and you'll meet all of them: **callbacks**, **promises** (with `async`/`await`), and **events**.
+
+Think of a busy café. With a **callback**, you leave your phone number and they call you when the coffee is ready. With a **promise**, you get a buzzer that will light up: you can hold it, wait on it, or wait on three buzzers at once. With **events**, the barista calls out over the speaker, "Order 42 is ready!", and anyone who's listening can react, as many times as it happens.
+
+Interviews ask: "What is an error-first callback?", "What is callback hell, and how do you fix it?", "How do you run things in parallel?" and "What happens when an EventEmitter emits 'error' and nobody listens?" How promises work inside is in the JavaScript track: [Callbacks and Promises](../../javascript/async/promises.mdx) and [async and await](../../javascript/async/async-await.mdx).
+
+## How it works
+
+### Error-first callbacks
+
+Node's older functions take a **callback as the last argument**. When the job is done, Node calls it with the **error first** (or `null` if all went well), then the result. That's the **error-first callback** pattern:
+
+```js
+const fs = require('node:fs');
+
+function countTodos(file) {
+  fs.readFile(file, 'utf8', (err, text) => {
+    if (err) {
+      console.log(`[error] ${err.message}`);
+      return; // stop here: there is no data
+    }
+    console.log(`[ok] ${file} has ${JSON.parse(text).length} to-dos`);
+  });
+}
+
+countTodos('nope.json');
+countTodos('todos.json');
+```
+
+```text
+[error] ENOENT: no such file or directory, open 'nope.json'
+[ok] todos.json has 3 to-dos
+```
+
+`todos.json` holds the three to-dos from [the example app](../index.mdx#the-example-app). `ENOENT` is Node's error code for "no such file". The two reads run at the same time, so which line prints first isn't promised.
+
+Always **check `err` first**, and **`return`** after handling it. Without the `return`, the code goes on with `text` as `undefined`, and the missing file became a crash: `SyntaxError: "undefined" is not valid JSON`.
+
+### Callback hell
+
+When each step needs the one before it, the callbacks nest. This backs up the to-do file: read a config file, read the file it names, then write a copy:
+
+```js
+const fs = require('node:fs');
+
+fs.readFile('config.json', 'utf8', (err, text) => {
+  if (err) return console.log(`[error] ${err.message}`);
+  const { dataFile } = JSON.parse(text);
+
+  fs.readFile(dataFile, 'utf8', (err, data) => {
+    if (err) return console.log(`[error] ${err.message}`);
+
+    fs.writeFile('backup.json', data, (err) => {
+      if (err) return console.log(`[error] ${err.message}`);
+      console.log(`[ok] backed up ${dataFile}`);
+    });
+  });
+});
+```
+
+It printed `[ok] backed up todos.json`. It works, but every step pushes the code further right (people call it the **pyramid of doom**), and the same error check repeats at every level. With ten steps, it's hard to read and easy to get wrong.
+
+### Promises: util.promisify and fs/promises
+
+A **promise** is an object for a result that isn't ready yet. `util.promisify` turns any error-first callback function into one that returns a promise:
+
+```js
+const fs = require('node:fs');
+const util = require('node:util');
+
+const readFile = util.promisify(fs.readFile); // same function, but it returns a promise
+
+readFile('todos.json', 'utf8')
+  .then((text) => console.log(`[ok] ${JSON.parse(text).length} to-dos`))
+  .catch((err) => console.log(`[error] ${err.message}`));
+```
+
+It printed `[ok] 3 to-dos`. For files you don't even need it: Node ships a promise version of `fs` called **`fs/promises`**. Use `promisify` for older libraries that only take callbacks.
+
+Here's the same backup with `fs/promises` and `async`/`await`. It reads top to bottom, and **one `try`/`catch`** handles an error from any step:
+
+```js
+const fs = require('node:fs/promises');
+
+async function backup() {
+  try {
+    const config = JSON.parse(await fs.readFile('config.json', 'utf8'));
+    const data = await fs.readFile(config.dataFile, 'utf8');
+    await fs.writeFile('backup.json', data);
+    console.log(`[ok] backed up ${config.dataFile}`);
+  } catch (err) {
+    console.log(`[error] ${err.message}`); // one place for every error
+  }
+}
+
+backup();
+```
+
+It printed `[ok] backed up todos.json` again. Then, with a typo in `config.json` (`"dataFile": "todoz.json"`), the second step failed and the `catch` printed `[error] ENOENT: no such file or directory, open 'todoz.json'`.
+
+### Running in parallel with Promise.all
+
+`await` inside a loop waits for each job before **starting** the next one. When the jobs don't depend on each other, start them all, then wait once with **`Promise.all`**. Reading four 100 MB log files both ways:
+
+```js
+const fs = require('node:fs/promises');
+
+const files = ['log-1.txt', 'log-2.txt', 'log-3.txt', 'log-4.txt']; // 100 MB each
+
+async function main() {
+  let start = Date.now();
+  for (const file of files) {
+    await fs.readFile(file); // the next file starts only when this one is done
+  }
+  console.log(`one by one:  ${Date.now() - start} ms`);
+
+  start = Date.now();
+  await Promise.all(files.map((file) => fs.readFile(file))); // start all four, then wait
+  console.log(`Promise.all: ${Date.now() - start} ms`);
+}
+
+main();
+```
+
+```text
+one by one:  155 ms
+Promise.all: 46 ms
+```
+
+About **3 times faster** (it depends on the machine). The four reads ran on libuv's thread pool **at the same time**. If any one of them fails, `Promise.all` fails at once with that error. To get every result, failed or not, use `Promise.allSettled`. See [Promise.all, allSettled, race and any](../../javascript/async/promise-combinators.mdx).
+
+### EventEmitter
+
+A promise gives **one** result. Some things happen **many times**: a request arrives, a chunk of a file is read, a to-do is added. For those, Node uses **`EventEmitter`**: you **`emit`** a named event, and every function **listening** for that name runs.
+
+```js
+const EventEmitter = require('node:events');
+
+class TodoList extends EventEmitter {
+  add(title) {
+    // ...save the to-do, then tell whoever is listening
+    this.emit('added', title);
+  }
+}
+
+const list = new TodoList();
+
+list.on('added', (title) => console.log(`[log] added: ${title}`));     // every time
+list.once('added', (title) => console.log(`[tip] first to-do: ${title}`)); // only the first time
+
+list.add('Buy milk');
+list.add('Pay rent');
+console.log('done');
+```
+
+```text
+[log] added: Buy milk
+[tip] first to-do: Buy milk
+[log] added: Pay rent
+done
+```
+
+- **`on`** listens every time. **`once`** listens one time, then removes itself.
+- **`emit` is synchronous**: it calls the listeners **right away**, in the order they were added, before the next line runs. That's why `done` printed last.
+
+You use emitters all the time without building one. An HTTP server emits `request`, a stream emits `data` and `end`, and `process` emits `exit`. Building your own emitter is a classic coding question: see [Event Emitter](../../javascript/write-your-own/event-emitter.mdx) in the JavaScript track.
+
+### The 'error' event
+
+`error` is a special event name. If an emitter emits `error` and **nobody is listening**, Node **throws** the error and the process **crashes**:
+
+```js
+const EventEmitter = require('node:events');
+
+const list = new EventEmitter();
+
+list.emit('error', new Error('Disk is full')); // nobody listens for 'error'
+console.log('after emit');
+```
+
+```text
+node:events:485
+      throw er; // Unhandled 'error' event
+      ^
+
+Error: Disk is full
+    at Object.<anonymous> (/tmp/todo-app/app.js:5:20)
+```
+
+That's the start of the output. The rest is the **stack trace**: the list of function calls that led to the error. `after emit` never printed, and the process exited with **code 1** (any code but 0 means it failed). So **always listen for `error`** on emitters you create, and on streams, sockets and servers too. One line before the `emit` turns the crash into a message:
+
+```js
+list.on('error', (err) => console.log(`[error] ${err.message}`));
+```
+
+```text
+[error] Disk is full
+after emit
+```
+
+## Common mistakes
+
+- **"`if (err)` is enough."** Without **`return`**, the code goes on with no data and crashes a line later.
+- **"`await` in a loop runs the jobs in parallel."** It runs them **one by one**: about 3 times slower than `Promise.all` above.
+- **"`try`/`catch` around a callback function catches its errors."** The callback runs **later**, after the `try` has finished, so the error crashes the process (see the follow-up below).
+- **"An `error` event with no listener is ignored."** It **crashes** the process.
+- **"`Promise.all` gives the results that worked."** One failure fails the whole thing. Use **`Promise.allSettled`** for every result.
+
+## In the interview
+
+> "Node's older APIs use error-first callbacks: the callback is the last argument, and it gets the error first, or null, then the result. When steps depend on each other, the callbacks nest, which is callback hell: hard to read, with the same error check at every level. Promises fix that. I use fs/promises, or util.promisify for an old callback function, and with async/await the code reads top to bottom with one try/catch. When jobs don't depend on each other, I start them all and await Promise.all instead of awaiting one by one in a loop. For things that happen many times, Node uses EventEmitter: on adds a listener, once listens one time, and emit calls the listeners synchronously. An error event with no listener crashes the process, so I always listen for it."
+
+**Likely follow-up:** "Does a try/catch around fs.readFile catch an error thrown in its callback?"
+
+**Answer:** "No. The try block finishes as soon as the read has started. The callback runs later, so when it throws, there's no try around it anymore, and the process crashes. With callbacks, I handle the error inside the callback. With async/await, try/catch does work, because await pauses the function inside the try."
+
+```js
+const fs = require('node:fs');
+
+try {
+  fs.readFile('nope.json', 'utf8', (err, text) => {
+    if (err) throw err; // thrown later, when the callback runs
+  });
+} catch (err) {
+  console.log(`[caught] ${err.message}`);
+}
+console.log('try block finished');
+```
+
+```text
+try block finished
+/tmp/todo-app/try-callback.js:5
+    if (err) throw err; // thrown later, when the callback runs
+             ^
+
+[Error: ENOENT: no such file or directory, open 'nope.json'] {
+  errno: -2,
+  code: 'ENOENT',
+  syscall: 'open',
+  path: 'nope.json'
+}
+```
+
+<Callout title="Remember this" type="success">
+  - **Error-first callback**: `(err, result)`. **Check `err` first and `return`.**
+  - Nested callbacks = **callback hell**. Fix: **`fs/promises`** (or **`util.promisify`**) and **`async`/`await`** with one `try`/`catch`.
+  - **`Promise.all`**, not `await` in a loop: **much faster** for independent jobs.
+  - **EventEmitter**: **`on`** every time, **`once`** one time, **`emit` is synchronous**.
+  - An **`error` event with no listener crashes** the process: always add one.
+  - `try`/`catch` **can't catch** an error thrown in a **callback** later.
+</Callout>

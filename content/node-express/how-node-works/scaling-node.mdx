@@ -1,0 +1,195 @@
+---
+title: "Scaling Node"
+description: "Why heavy CPU work freezes a server, and worker threads vs child processes vs cluster."
+icon: Cpu
+---
+
+## The idea
+
+A Node server runs your JavaScript on **one thread**. That's fine while requests mostly **wait** (for a database, another service, a file): while one request waits, the thread serves the next. But **CPU-heavy** work, like resizing an image or a big calculation, doesn't wait. It keeps the thread busy, and **every other request waits** behind it.
+
+Think of a café with **one cashier**. Taking an order is quick, so one cashier can handle a long line. But if one customer asks the cashier to count a jar of 10,000 coins, everyone behind them waits. There are two fixes: send the coin counting to a back room (a **worker thread**), or open more tills (**cluster**: one Node process per CPU core).
+
+Interviews ask: "What happens if a route does heavy CPU work?", "How do you use all the CPU cores?" and "Worker threads or cluster?". For what a thread is, and how one thread serves many requests, see [Concurrency in JavaScript](../../low-level-design/concurrency/concurrency-in-javascript.mdx).
+
+## How it works
+
+### One slow route blocks every route
+
+The example app, plus a CPU-heavy report:
+
+```js
+// Slow on purpose: pure CPU work, no waiting.
+function fib(n) {
+  return n < 2 ? n : fib(n - 1) + fib(n - 2);
+}
+
+app.get('/report', (req, res) => {
+  const result = fib(41); // keeps the only thread busy for about a second
+  res.json({ result });
+});
+```
+
+One user asks for `/report`. A tenth of a second later, a second user asks for one to-do, which normally takes a few milliseconds. A separate client process sent both requests and timed them:
+
+```text
+GET /todos/1 → 200 {"id":1,"title":"Buy milk","done":false}  (took 1.1 s)
+GET /report → 200 {"result":165580141}  (took 1.2 s)
+```
+
+The exact times depend on the machine. The to-do route isn't slow: it **waited**. While `fib` runs, the event loop can't even read the new request, so every request on the server waits behind every report.
+
+### The fix: a worker thread
+
+A **worker thread** is a second JavaScript thread in the same process, with its own event loop and its own memory. The main thread hands it the heavy work and stays free. The two talk by sending **messages**.
+
+The worker, in its own file, `fib-worker.js`:
+
+```js
+const { parentPort, workerData } = require('node:worker_threads');
+
+function fib(n) {
+  return n < 2 ? n : fib(n - 1) + fib(n - 2);
+}
+
+// workerData is the number the main thread sent us.
+parentPort.postMessage(fib(workerData));
+```
+
+The route now starts a worker and waits for its message:
+
+```js
+const path = require('node:path');
+const { Worker } = require('node:worker_threads');
+
+// Runs fib in a new thread, and gives back a promise of the result.
+function fibInWorker(n) {
+  return new Promise((resolve, reject) => {
+    const worker = new Worker(path.join(__dirname, 'fib-worker.js'), { workerData: n });
+    worker.once('message', resolve); // the worker sent its answer
+    worker.once('error', reject);    // the worker threw an error
+  });
+}
+
+app.get('/report', async (req, res) => {
+  const result = await fibInWorker(41); // the main thread is free while it waits
+  res.json({ result });
+});
+```
+
+The same two requests:
+
+```text
+GET /todos/1 → 200 {"id":1,"title":"Buy milk","done":false}  (took 7 ms)
+GET /report → 200 {"result":165580141}  (took 1.2 s)
+```
+
+`/todos/1` was fast again. The report still took about 1.2 seconds: a worker doesn't make the work faster, it moves it **off the main thread**, so nobody else waits for it. If the worker throws, `reject` runs, and Express 5 sends the error to your [error handler](../express/middleware.mdx): a real run with a failing worker answered `500`. Without the `'error'` listener, the same failure **crashed the whole server**.
+
+Two rules for real apps:
+
+- **Reuse workers.** Each one takes time to start and has its own memory. The Node docs advise a **pool** of workers instead of one per task (the `piscina` package is a popular pool).
+- **Workers are for CPU work only.** For waiting work (database calls, HTTP calls) they don't help: the event loop already handles waiting well.
+
+### Child processes
+
+A **child process** is a whole new program that your Node process starts: another Node script, or any command, like `git` or `ffmpeg`. It has its own memory and runs on its own. The `node:child_process` module has three main functions:
+
+| Function | What it does | Use it for |
+| --- | --- | --- |
+| `spawn(command, args)` | Starts a program. Its output arrives as a **stream** | Long-running commands, big output |
+| `exec(command, callback)` | Runs a command in a **shell**, and gives you **all** the output at the end | Short commands with small output |
+| `fork(file)` | Starts a new **Node** process running `file`, with a **message channel** (`send` and `'message'`) | Running Node code in a separate process |
+
+Never build an `exec` command from user input: it runs in a **shell** (the program that runs typed commands, like bash), so input like `; rm -rf /` (a command that deletes files) runs too. Pass the arguments as a list to `spawn` instead.
+
+### Cluster: one process per CPU core
+
+One Node process runs your JavaScript on one CPU core. The **cluster** module starts several copies of your server, called **workers**, one per core, and they all **share the same port**. The first process, the **primary**, starts the workers and serves no requests itself. It doesn't restart a dead worker by itself: your code does that in `cluster.on('exit')` (PM2 does it for you). (These cluster "workers" are processes, not worker threads: the same word for a different thing.)
+
+```js
+const cluster = require('node:cluster');
+const os = require('node:os');
+
+if (cluster.isPrimary) {
+  console.log(`[primary ${process.pid}] ${os.availableParallelism()} CPU cores, starting 4 workers`);
+  for (let i = 0; i < 4; i++) {
+    cluster.fork(); // usually os.availableParallelism() workers; 4 keeps the demo small
+  }
+
+  cluster.on('exit', (worker, code) => {
+    console.log(`[primary] worker ${worker.process.pid} died (code ${code}), starting a new one`);
+    cluster.fork();
+  });
+} else {
+  // A worker: the whole example app, with its own memory, plus:
+  app.get('/whoami', (req, res) => res.json({ pid: process.pid })); // pid = process id
+  app.get('/crash', () => process.exit(1));
+  app.listen(3000); // every worker listens on the same port
+}
+```
+
+A small test client sent 40 requests to `/whoami`, then the requests below, each on a new connection. This run was on Linux:
+
+```text
+[primary 15857] 20 CPU cores, starting 4 workers
+[client] 40 requests, answered by pid: {"15867":10,"15868":10,"15874":10,"15880":10}
+POST /todos → 201 {"id":4,"title":"Walk the dog","done":false}
+GET /todos/4 → 404 {"error":"To-do not found"}
+GET /todos/4 → 404 {"error":"To-do not found"}
+GET /todos/4 → 404 {"error":"To-do not found"}
+GET /todos/4 → 200 {"id":4,"title":"Walk the dog","done":false}
+GET /crash → failed (ECONNRESET)
+[primary] worker 15874 died (code 1), starting a new one
+GET /todos/1 → 200 {"id":1,"title":"Buy milk","done":false}
+```
+
+Three things to see:
+
+- **The requests were shared out in turn**, 10 per worker. On Linux and macOS, the primary hands out connections one by one (round-robin). On Windows, the operating system picks, and it can be very uneven.
+- **Workers don't share memory.** The new to-do lives only in the worker that handled the `POST`. The other three had never heard of it, so `GET /todos/4` got a 404 three times out of four. The same happens to sessions, caches and rate-limit counters kept in memory. Keep shared data in a database or Redis (a fast in-memory database): see [stateless vs stateful](../../system-design/hld-basics/stateless-vs-stateful.mdx).
+- **A crash takes down one worker, not the server.** The `/crash` request lost its connection (`ECONNRESET`), the `'exit'` handler started a new worker, and the next request worked.
+
+### PM2 and more servers
+
+- **PM2**, a process manager, does the cluster part with no code changes: `pm2 start server.js -i max` runs one copy per CPU core and restarts any that crash.
+- **More machines:** run several servers behind a **load balancer**, which spreads requests across them. See [Load Balancing](../../system-design/hld-basics/load-balancing.mdx). With containers, you usually run one Node process per container and add containers.
+
+### Worker threads vs cluster vs child processes
+
+| | Worker threads | Cluster | Child process |
+| --- | --- | --- | --- |
+| What it is | More threads in **one** process | Copies of your **server**, one process each | **Another program** |
+| Memory | Own memory each, but can share memory if you ask | Separate | Separate |
+| Use it for | A **CPU-heavy task** inside a request | Serving **more requests** on every core | Running a **command** or a separate program |
+| If it crashes | An `'error'` event in the main thread (no listener: the server crashes too) | Only that worker dies; your `'exit'` handler can start a new one | The parent gets an `'exit'` event |
+
+## Common mistakes
+
+- **"Making a function `async` stops it from blocking."** `async` and promises don't move work to another thread. An `async` function running `fib(40)` still blocks every timer and request until it ends. Only a worker (or another process) moves CPU work.
+- **"Worker threads speed up database calls."** Waiting work already doesn't block the loop. Workers are for **CPU** work.
+- **"A new worker per request is fine."** Each one costs start-up time and memory. Use a **pool**.
+- **"Cluster workers share the to-do list."** Each worker has its own copy of everything in memory. A to-do created in one worker was a 404 in the other three.
+- **"One Node process uses all my cores."** Your JavaScript runs on one core. Use cluster or PM2 to run one process per core.
+- **"`exec` is safe with user input."** It runs in a shell, so input can add its own commands. Pass arguments as a list to `spawn`.
+
+## In the interview
+
+> "Node runs my JavaScript on one thread, so CPU-heavy work in a route blocks every other request. In a test, a one-second calculation made a simple GET wait more than a second. For a heavy task, like hashing or resizing images, I move the work to a worker thread, ideally from a pool, so the main thread keeps serving requests. To use all the CPU cores for serving, I run one Node process per core with the cluster module or PM2, and for more capacity, more servers behind a load balancer. Each process has its own memory, so shared state like sessions goes in Redis or a database."
+
+**Likely follow-up:** "Worker threads or cluster: what's the difference?"
+
+**Answer:** "Worker threads are extra threads inside one process. I use them for one CPU-heavy task, so it doesn't block the event loop. Cluster runs several copies of the whole server, one process per core, to handle more requests. Workers are lighter and can share memory. Cluster processes share nothing, so a crash kills only one worker, and my exit handler in the primary, or PM2, starts a new one. You can use both: cluster for serving, and a worker pool inside each process for heavy tasks."
+
+**Likely follow-up:** "What's the difference between spawn, exec and fork?"
+
+**Answer:** "All three start a child process. Spawn starts a program and gives me its output as a stream, good for long-running commands or big output. Exec runs a command in a shell and gives me all the output at the end, good for short commands, but never with user input. Fork starts another Node script with a message channel, so the two processes can send each other messages."
+
+<Callout title="Remember this" type="success">
+  - CPU-heavy work on the main thread **blocks every request**, and `async` doesn't change that.
+  - **Worker threads** move a CPU-heavy task **off the main thread**. Reuse them with a **pool**. Not for I/O.
+  - **Cluster** or **PM2**: **one process per core**, sharing one port. Restart crashed workers in **cluster.on('exit')** (PM2 does it for you).
+  - Each process has **its own memory**: keep sessions and shared data in **Redis or a database**.
+  - **spawn** streams the output, **exec** buffers it (in a shell), **fork** runs Node with a message channel.
+  - More than one machine: many servers behind a **load balancer**.
+</Callout>

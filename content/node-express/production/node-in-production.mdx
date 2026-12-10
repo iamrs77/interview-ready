@@ -1,0 +1,270 @@
+---
+title: "Node in Production"
+description: "Crashes, graceful shutdown, configuration, logging and memory leaks."
+icon: Rocket
+---
+
+## The idea
+
+On your laptop, when the server crashes, you just start it again. In **production** (the real servers your users reach), nobody is watching. So the app must crash safely and come back on its own, stop without cutting users off, refuse to start with bad settings, write logs you can search, and not slowly eat all the memory.
+
+Think of a restaurant kitchen. If a cook spills a pan of oil, you don't keep cooking in the mess: you stop, clean up, and start fresh. At closing time, you stop taking new orders but finish the plates already on the stove. Before opening, you check the gas and the fridge. You keep an order book you can search. And leftovers that nobody throws away slowly fill the fridge.
+
+Senior interviews ask exactly these: "What happens when an error isn't caught?", "How do you shut down a Node server gracefully?", "How would you find a memory leak?"
+
+## How it works
+
+### Errors nobody catches
+
+An **uncaught exception** is an error that no `try/catch` caught. An **unhandled rejection** is a promise that fails with no `.catch` and no `try/catch` around its `await`. Here is one of each, in two files:
+
+```js
+// crash.js
+console.log('[server] started');
+setTimeout(() => {
+  const todo = undefined;
+  console.log(todo.title); // a bug: todo is undefined
+}, 100);
+setTimeout(() => console.log('[server] still running?'), 500);
+
+// reject.js
+async function loadTodos() {
+  throw new Error('Database connection refused');
+}
+loadTodos(); // no await, no .catch: nobody handles the error
+```
+
+The output of each, with the long file paths and stack traces cut short:
+
+```text
+$ node crash.js
+[server] started
+TypeError: Cannot read properties of undefined (reading 'title')
+    at Timeout._onTimeout (…\crash.js:5:20)
+    …
+Node.js v24.0.0
+exit code 1
+$ node reject.js
+Error: Database connection refused
+    at loadTodos (…\reject.js:3:9)
+    …
+Node.js v24.0.0
+exit code 1
+```
+
+Both times, Node printed the error with its **stack trace** (the chain of function calls that led to it) and **exited with code 1**. An **exit code** is the number a process leaves behind: 0 means "all good", anything else means "something failed". `still running?` never printed: the whole server is gone, for every user. (Old answers online say an unhandled rejection only prints a warning. That changed in Node 15.)
+
+### What to do: log, exit, restart
+
+You can listen for both events on `process`. Use them to **log** the error, then **exit**. Added at the top of `reject.js`:
+
+```js
+// err?.message ?? err: the error's message, or the value itself (you can throw anything)
+process.on('uncaughtException', (err) => {
+  console.error(`[fatal] uncaught exception: ${err?.message ?? err}`);
+  process.exit(1); // the app may be broken now: stop, and let it be restarted
+});
+process.on('unhandledRejection', (reason) => {
+  console.error(`[fatal] unhandled rejection: ${reason?.message ?? reason}`);
+  process.exit(1);
+});
+```
+
+```text
+[fatal] unhandled rejection: Database connection refused
+exit code 1
+```
+
+Why exit? After an error you didn't plan for, the app may be half-broken: a to-do half saved, a connection left open. The Node docs say it plainly: it's not safe to carry on after an uncaught exception. When we gave `crash.js` a handler that only logs, with no `process.exit`, Node carried on: it printed `[error] Cannot read properties of undefined (reading 'title')`, then `[server] still running?`, and later exited with code 0. It looks fine, but it's now a server in an unknown state.
+
+Better to stop and start fresh. A **process manager** starts your app and starts it again when it exits: **PM2** on a normal server (`pm2 start server.js`), **systemd** (Linux's built-in service manager, with `Restart=always`), or **Docker** (`--restart=always`) and **Kubernetes**, which restart a crashed **container** (your app packed with everything it needs to run). Run two or more copies behind a **load balancer** (a server that spreads requests across them), and users don't notice one restarting. Load balancers and Kubernetes also call a **health check** route, like `GET /health → 200`, and stop sending users to a copy that doesn't answer. See [Scaling Node](../how-node-works/scaling-node.mdx).
+
+### Graceful shutdown on SIGTERM
+
+A **signal** is a short message the operating system sends to a process. **SIGTERM** means "please stop": Docker, Kubernetes and systemd send it when they stop your app, for example during a deploy. **SIGINT** means the same: Ctrl+C sends it, and so does **PM2** by default. Then each one waits a **grace period** (Docker 10 seconds, Kubernetes 30, PM2 only 1.6) and sends **SIGKILL**, which ends the process at once and can't be caught.
+
+With no handler, Node exits as soon as SIGTERM arrives, and every request in progress is cut off. (In a container, Node often runs as **PID 1**, the first process, and Linux ignores SIGTERM sent to PID 1 when it has no handler, so nothing happens until SIGKILL. Use `docker run --init`, or always add a handler.) A **graceful shutdown** stops taking new requests, lets the ones in progress finish, closes the database, and then exits. The example app, plus:
+
+```js
+app.get('/report', async (req, res) => {
+  console.log('[server] /report started');
+  await new Promise((resolve) => setTimeout(resolve, 2000)); // slow work: 2 seconds
+  res.json({ report: 'ready' });
+});
+const server = app.listen(3000);
+
+function shutdown(signal) {
+  console.log(`[server] ${signal} received: no new requests, finishing the ones in progress`);
+  server.close(() => {
+    // close the database connection here too
+    console.log('[server] all requests finished, exiting');
+    process.exit(0);
+  });
+  // a safety net, shorter than the platform's grace period
+  setTimeout(() => {
+    console.log('[server] still busy after 8 s, forcing exit');
+    process.exit(1);
+  }, 8_000).unref(); // unref: this timer alone won't keep Node running
+}
+for (const signal of ['SIGTERM', 'SIGINT']) process.on(signal, shutdown);
+```
+
+`server.close()` stops accepting new connections, and calls its callback when the open ones are done. Windows can't send real signals, so this ran on Linux. A test script sent `GET /report`, half a second later sent SIGTERM with `kill -TERM`, then sent one more request. Lines with `[shell]` are from the test script:
+
+```text
+[server] /report started
+[shell] kill -TERM (the /report request is still in progress)
+[server] SIGTERM received: no new requests, finishing the ones in progress
+GET /report → no answer: connection refused
+[server] all requests finished, exiting
+GET /report → 200 {"report":"ready"}
+[shell] exit code 0
+```
+
+The request sent **after** the signal was refused. The one **in progress** finished with its 200, and only then did the process exit, with code 0. (The 200 line prints after "exiting" because the test script prints each request when its answer arrives.) With `kill -INT`, the output was the same, with SIGINT in the log. The same test with no handler:
+
+```text
+[server] /report started
+[shell] kill -TERM (the /report request is still in progress)
+GET /report → no answer: the connection was closed
+GET /report → no answer: connection refused
+[shell] exit code 143
+```
+
+The user waiting for `/report` got nothing. **143** is 128 + 15, and 15 is SIGTERM's number: it means "killed by SIGTERM".
+
+One trap: **keep-alive** connections. Browsers and load balancers keep a connection open and send many requests on it. `server.close()` closes the idle ones, but a busy one stays open, and the client can send more requests on it after the signal, so the close waits. A common fix: after the signal, add the header `Connection: close` to every answer, so each connection closes after its answer.
+
+### Config: check environment variables at startup
+
+Settings like the port, the database URL and secrets come from **environment variables** (the [Security](./security.mdx) page shows `.env` files). Read them **in one place, once, at startup**, check them, and **fail fast**: refuse to start if one is missing or wrong.
+
+```js
+// config.js: read every setting once, when the app starts
+const required = ['DATABASE_URL', 'JWT_SECRET'];
+const missing = required.filter((name) => !process.env[name]);
+if (missing.length > 0) {
+  console.error(`[config] Missing environment variables: ${missing.join(', ')}`);
+  process.exit(1); // fail fast: don't start a broken server
+}
+const port = Number(process.env.PORT ?? 3000);
+if (!Number.isInteger(port) || port < 1 || port > 65535) {
+  console.error(`[config] PORT must be a whole number from 1 to 65535, got "${process.env.PORT}"`);
+  process.exit(1);
+}
+module.exports = { port, databaseUrl: process.env.DATABASE_URL, jwtSecret: process.env.JWT_SECRET };
+```
+
+`server.js` starts with `const config = require('./config')`, and the rest of the app reads `config.port`, never `process.env`:
+
+```text
+$ node server.js
+[config] Missing environment variables: DATABASE_URL, JWT_SECRET
+exit code 1
+$ PORT=abc DATABASE_URL=postgres://localhost/todos JWT_SECRET=x node server.js
+[config] PORT must be a whole number from 1 to 65535, got "abc"
+exit code 1
+```
+
+A clear crash at deploy time beats a server that starts fine and fails at 3 a.m., on the first request that needs the database. One more trap: environment variables are **always strings**.
+
+```js
+// started with: DEBUG=false MAX_TODOS=100 node app.js
+if (process.env.DEBUG) console.log('debug is on!');
+console.log(process.env.MAX_TODOS + 1);
+```
+
+```text
+debug is on!
+1001
+```
+
+`"false"` is a non-empty string, so the `if` treats it as true. And `"100" + 1` glues text: `"1001"`. Convert each value once, in `config.js`: `process.env.DEBUG === 'true'`, `Number(process.env.MAX_TODOS)`.
+
+**NODE_ENV** is an environment variable that says which environment the app runs in: `development` or `production`. Set it to `production` on real servers. npm reads it: with `NODE_ENV=production`, `npm install` skips the **devDependencies** (packages needed only while building and testing), like `npm install --omit=dev`. Express reads it too. A route that throws `new Error('Database connection refused')`, with no error handler of our own:
+
+```text
+$ node server.js
+GET /todos → 500 (an HTML page: "Error: Database connection refused" and the stack trace, with file paths)
+$ NODE_ENV=production node server.js
+GET /todos → 500 (an HTML page: "Internal Server Error")
+```
+
+Without `NODE_ENV=production`, every user sees your stack trace, file paths included.
+
+### Logging: one JSON object per line
+
+```js
+console.log('User alice created to-do 4 in 12 ms'); // a sentence: easy to read, hard to search
+function log(level, msg, fields = {}) { // structured: one JSON object per line
+  console.log(JSON.stringify({ level, time: new Date().toISOString(), msg, ...fields }));
+}
+log('info', 'todo created', { user: 'alice', todoId: 4, ms: 12 });
+```
+
+```text
+User alice created to-do 4 in 12 ms
+{"level":"info","time":"2026-12-10T20:11:08.243Z","msg":"todo created","user":"alice","todoId":4,"ms":12}
+```
+
+With thousands of lines a minute, you read logs with a log tool, not your eyes. **Structured logs** (one JSON object per line) let the tool search by field: "every error for user bob", or "how many errors a minute". In a real app, a logger like **pino** writes these lines for you, with **levels** (debug, info, warn, error) you can turn up or down. Never log passwords or tokens.
+
+### Memory leaks
+
+Node frees memory with a **garbage collector**: it cleans up objects that nothing points to any more. A **memory leak** is memory that something still points to, so it's never freed. It grows until the process slows down or crashes with "JavaScript heap out of memory". The classic case is a global cache that only grows:
+
+```js
+const cache = new Map(); // a global: it lives as long as the server
+app.get('/search', (req, res) => {
+  const text = req.query.q;
+  if (!cache.has(text)) {
+    cache.set(text, search(text)); // a slow search: about 1,000 results, never removed
+  }
+  res.json({ results: cache.get(text).length });
+});
+```
+
+The fix is a **limit**: before adding, remove the oldest entry when there are 100.
+
+```js
+if (cache.size >= 100) {
+  cache.delete(cache.keys().next().value); // a Map keeps the order entries were added
+}
+```
+
+We sent 5,000 searches, each for a different word, to both versions, and read `process.memoryUsage().heapUsed` (the memory your JavaScript objects use). Both started at 7 MB. After 5,000 searches, the cache that only grows used **393 MB**, and the one limited to 100 used **18 MB**. The numbers depend on the machine and on what `search()` returns, but the shape doesn't: one keeps growing, the other stays flat. Real apps use an **LRU cache** (it keeps the most recently used entries, up to a limit) or **Redis** (a fast in-memory database) with an expiry time.
+
+Other common leaks: `setInterval` timers never cleared, and event listeners added on every request and never removed. Node warns about the last one when one event on an emitter gets more than 10 listeners (here, a `todo-added` event):
+
+```text
+(node:49296) MaxListenersExceededWarning: Possible EventEmitter memory leak detected. 11 todo-added listeners added to [EventEmitter]. MaxListeners is 10. Use emitter.setMaxListeners() to increase limit
+```
+
+**Finding one:** first, the memory graph keeps going up and never comes back down. Then start Node with `--inspect` (it lets Chrome DevTools connect to Node), take two **heap snapshots** (a list of every object in memory) a few minutes apart, and compare them: the kind of object that keeps growing is the leak.
+
+## Common mistakes
+
+- **"Catching `uncaughtException` keeps my server alive, so it's good."** It keeps a possibly broken server alive. Log, `process.exit(1)`, and let the process manager restart it.
+- **"An unhandled rejection only prints a warning."** Not since Node 15. It crashes the process with code 1.
+- **"On SIGTERM, just call `process.exit()`."** That cuts off the requests in progress, like having no handler. Call `server.close()`, exit when it's done, and add a timeout as a safety net.
+- **"Every platform sends SIGTERM."** PM2 sends SIGINT, and Node as PID 1 in a container ignores SIGTERM with no handler. Handle both signals.
+- **"`DEBUG=false` turns debugging off."** Environment variables are strings, and `"false"` counts as true. Compare with `=== 'true'` and convert numbers with `Number()`.
+- **"JavaScript has a garbage collector, so Node can't leak."** It frees only what nothing points to. A global `Map` that's never cleared keeps everything.
+
+## In the interview
+
+> "If an error isn't caught, or a promise is rejected with no handler, Node prints the error and exits with code 1. I listen for uncaughtException and unhandledRejection only to log the error, then I exit, because the app may be in a broken state. A process manager like PM2, systemd, Docker or Kubernetes restarts it, and with several copies running, users don't notice. For deploys I handle SIGTERM and SIGINT: server.close stops new connections, the requests in progress finish, I close the database, then exit, with a timeout shorter than the platform's grace period. I also check every environment variable at startup, refuse to start if one is missing or wrong, and set NODE_ENV to production."
+
+**Likely follow-up:** "How would you find a memory leak in a Node app?"
+
+**Answer:** "First I'd confirm it on the memory graph: a leak keeps growing and never drops back down. Then I'd run the app with the inspect flag, take two heap snapshots in Chrome DevTools a few minutes apart, and compare them to see which objects keep growing. The usual causes are a global cache or array that's never cleared, event listeners added on every request, and timers that are never stopped."
+
+<Callout title="Remember this" type="success">
+  - An **uncaught exception** or an **unhandled rejection** crashes Node with **exit code 1**.
+  - In those handlers: **log, then exit**. Never carry on in an unknown state.
+  - A **process manager** (PM2, systemd, Docker, Kubernetes) restarts the app after a crash.
+  - On **SIGTERM** and **SIGINT** (PM2 sends SIGINT): **`server.close()`**, let requests finish, close the database, exit, with a **timeout** shorter than the grace period.
+  - Check **environment variables at startup** and **fail fast**. They're always **strings**. Set **NODE_ENV=production**.
+  - Write **JSON log lines** with fields (a logger like **pino**), and never log secrets.
+  - A **memory leak** is memory still pointed to, like a **global cache that only grows**. Find it with **heap snapshots**.
+</Callout>

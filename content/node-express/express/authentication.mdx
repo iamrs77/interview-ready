@@ -1,0 +1,268 @@
+---
+title: "Authentication"
+description: "Sessions vs JWT in Express, hashing passwords, and protecting routes."
+icon: KeyRound
+---
+
+## The idea
+
+**Authentication** means checking **who** someone is, usually with an email and a password. After they log in, the server must recognize them on every later request without asking for the password again.
+
+Think of a music festival. At the gate you show your ID once: that's logging in. Then you get something to show at every stage. It's either a **wristband with a number**, which staff look up in their list (a **session**), or a **signed pass** with your name and ticket type printed on it, which staff trust because of the stamp (a **JWT**).
+
+Interviews ask: how do you store passwords, sessions or JWT, where does the client keep the token, write a middleware that protects a route, and what's the difference between 401 and 403. The theory at scale is in [Cookies, Sessions and JWT](../../system-design/foundations/cookies-sessions-jwt.mdx). This page is the Express code. "Log in with Google" is **OAuth**: see [OAuth and OIDC](../../system-design/reliability-security/oauth-oidc.mdx).
+
+## How it works
+
+### Step 1: store a hash, never the password
+
+A **hash** is a one-way scramble: easy to make from the password, impossible to turn back into it. You store only the hash. At login, you hash what the user typed and compare. The **bcryptjs** package does both:
+
+```js
+const bcrypt = require('bcryptjs');
+
+async function demo() {
+  const password = 'milk-and-rent-42';
+
+  const hash1 = await bcrypt.hash(password, 10); // 10 is the cost: how slow it is
+  const hash2 = await bcrypt.hash(password, 10);
+  console.log(hash1);
+  console.log(hash2);
+
+  console.log(await bcrypt.compare(password, hash1));
+  console.log(await bcrypt.compare('milk-and-rent-43', hash1));
+}
+
+demo();
+```
+
+```text
+$2b$10$REa5MKES7VaY6vOzt/4b9uGL.2dlzlHg5t5njw1F69vnwRM./AaGy
+$2b$10$B4X6ziPr.E5tm1C06dPd6uMI2IjriSn2YZKYhYqW/3Uqv38wj6uk6
+true
+false
+```
+
+- The same password gave **two different hashes**. That's the **salt**: a random value bcrypt mixes into each password. Two users with the same password get different hashes, and an attacker can't use a ready-made list of hashes of common passwords.
+- The salt and the cost are stored **inside the hash**. `bcrypt.compare` reads them from it, hashes the attempt the same way, and compares. A one-letter change gave `false`.
+- bcrypt uses only the first **72 bytes** of a password: two long passwords that differed only after that both matched.
+
+**Why not SHA-256 or MD5?** They're built to be fast, and fast helps the attacker who stole your database and is guessing passwords. One bcrypt hash at cost 10 took about **60 ms**; SHA-256 does tens of thousands in that time (it depends on the machine). SHA-256 also has no salt: the same password gave the same hash every time. Each step up in bcrypt's cost doubles the time.
+
+At login, both sessions and JWT use the same check:
+
+```js
+// users: [{ id, email, role, passwordHash }]. Asha is an admin, Ben a member.
+const DUMMY_HASH = bcrypt.hashSync('no-such-user', 10); // any bcrypt hash
+
+// Returns the user if the email and password match, or null.
+async function checkLogin(email, password) {
+  const user = users.find((u) => u.email === email);
+  if (typeof password !== 'string') return null;
+  // No such user? Still run bcrypt, on the dummy hash, so it takes the same time
+  const ok = await bcrypt.compare(password, user?.passwordHash ?? DUMMY_HASH);
+  return user && ok ? user : null;
+}
+```
+
+A wrong email and a wrong password get the **same** answer, "Wrong email or password", so an attacker can't find out which emails have accounts. They must also take the **same time**. Without the dummy hash, bcrypt ran only for real users: an unknown email answered in under 1 ms, a real one with a wrong password in about 60 ms, and that gap gives the answer away. With it, both took about 60 ms (it depends on the machine).
+
+### Step 2: sessions with express-session
+
+With a **session**, the server keeps "who is logged in" in its own storage and gives the browser a **cookie** holding only a random ID. A cookie is a small value the browser stores and sends back automatically on every request to that site.
+
+```js
+const session = require('express-session');
+
+app.use(session({
+  secret: process.env.SESSION_SECRET, // signs the cookie; keep it out of the code
+  resave: false,                      // don't save sessions that didn't change
+  saveUninitialized: false,           // no cookie until something is stored
+  cookie: { httpOnly: true, secure: true, sameSite: 'lax', maxAge: 60 * 60 * 1000 },
+}));
+
+app.post('/login', async (req, res, next) => {
+  const user = await checkLogin(req.body?.email, req.body?.password);
+  if (!user) return res.status(401).json({ error: 'Wrong email or password' });
+  req.session.regenerate((err) => { // a brand-new session ID at login
+    if (err) return next(err);
+    req.session.userId = user.id;   // stored on the server, not in the cookie
+    res.json({ message: 'Logged in' });
+  });
+});
+
+app.get('/me', (req, res) => {
+  if (!req.session.userId) return res.status(401).json({ error: 'Log in first' });
+  res.json({ userId: req.session.userId });
+});
+
+app.post('/logout', (req, res) => {
+  req.session.destroy(() => {
+    res.clearCookie('connect.sid'); // the browser deletes its copy too
+    res.sendStatus(204);
+  });
+});
+```
+
+The first login sent a wrong password, the second the right one. The `set-cookie` lines are the header the server sent back:
+
+```text
+POST /login → 401 {"error":"Wrong email or password"}
+POST /login → 200 {"message":"Logged in"}
+set-cookie: connect.sid=s%3A6UXkYxURdiB5…; Path=/; Expires=Thu, 10 Dec 2026 21:07:57 GMT; HttpOnly; Secure; SameSite=Lax
+GET /me  (with the cookie) → 200 {"userId":1}
+GET /me  (no cookie) → 401 {"error":"Log in first"}
+POST /logout  (with the cookie) → 204
+set-cookie: connect.sid=; Path=/; Expires=Thu, 01 Jan 1970 00:00:00 GMT
+GET /me  (the same cookie) → 401 {"error":"Log in first"}
+```
+
+The cookie `connect.sid` holds a random ID plus a **signature** (a code only the secret can produce), so nobody can make up an ID. The user's data never leaves the server. At logout, `clearCookie` sent an already-expired cookie, so the browser deletes it, and the session was gone, so even a saved copy of the cookie no longer worked.
+
+`regenerate` gives the user a new session ID at login. That blocks **session fixation**: an attacker plants a session ID they know in your browser, waits for you to log in, then uses that ID as you.
+
+| Flag | What it does |
+| --- | --- |
+| `HttpOnly` | JavaScript on the page **can't read** the cookie, so an injected script can't steal it |
+| `Secure` | Sent **only over HTTPS** |
+| `SameSite=Lax` | Not sent on most requests that start on other sites, which blocks most **CSRF** attacks (another site making your browser act for you) |
+This run used HTTPS. Over plain HTTP with `secure: true`, the login answered 200 but **no cookie was sent at all**, a common "login doesn't work on localhost" puzzle.
+
+By default, sessions live in the server's memory (the **MemoryStore**). With `NODE_ENV=production`, express-session printed a warning that the MemoryStore "will leak memory, and will not scale past a single process". In production, keep sessions in a shared store like **Redis** (a fast in-memory database), so every server sees them and they survive a restart.
+
+### Step 3: JWT with jsonwebtoken
+
+A **JWT** (JSON Web Token) puts the user's details **inside** the token and **signs** it with a secret. The server doesn't store anything: it checks the signature.
+
+```js
+const jwt = require('jsonwebtoken');
+
+const SECRET = process.env.JWT_SECRET; // set outside the code, in an environment variable
+
+const token = jwt.sign({ userId: 1, role: 'admin' }, SECRET, { expiresIn: '15m' });
+console.log(token);
+
+const payload = token.split('.')[1];
+console.log(Buffer.from(payload, 'base64url').toString()); // anyone can read it
+
+console.log(jwt.verify(token, SECRET)); // checks the signature and the expiry
+```
+
+```text
+eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJ1c2VySWQiOjEsInJvbGUiOiJhZG1pbiIsImlhdCI6MTc5NjkzMDczNywiZXhwIjoxNzk2OTMxNjM3fQ.FvML2emdqjFUP02ceoRKW3x7GQb6Rtz00TLcom6weDc
+{"userId":1,"role":"admin","iat":1796930737,"exp":1796931637}
+{ userId: 1, role: 'admin', iat: 1796930737, exp: 1796931637 }
+```
+
+A JWT is three parts joined by dots: **header.payload.signature**. The header and payload are only **encoded** (written in a URL-safe alphabet that anyone can turn back), **not encrypted**: one line of code read the payload. So never put a password or private data in a token. `iat` is when it was made and `exp` when it expires, in seconds: 900 seconds apart, the 15 minutes asked for. With no `JWT_SECRET` set, `jwt.sign` threw `Error: secretOrPrivateKey must have a value`.
+
+The **signature** is a code made from the first two parts and the secret, and it's what makes the token safe. Here's what `jwt.verify` did when Ben edited his token:
+
+```js
+// Ben changes his token to say he's an admin, and keeps the old signature
+const [header, payload, signature] = bensToken.split('.');
+const data = JSON.parse(Buffer.from(payload, 'base64url')); // read it
+data.role = 'admin';                                        // change it
+const edited = Buffer.from(JSON.stringify(data)).toString('base64url');
+check('edited', `${header}.${edited}.${signature}`);
+```
+
+```text
+edited: JsonWebTokenError: invalid signature
+```
+
+(`check` calls `jwt.verify` in a `try` and prints the error.) Changing even one letter of the payload breaks the signature, and only someone with the secret can make a new one.
+
+### Step 4: a requireAuth middleware
+
+The client sends the token in a header: `Authorization: Bearer <token>`. A [middleware](./middleware.mdx) checks it before the route runs:
+
+```js
+// Who are you? No token, or a bad one: 401
+function requireAuth(req, res, next) {
+  const [type, token] = (req.get('authorization') ?? '').split(' ');
+  if (type !== 'Bearer' || !token) {
+    return res.status(401).json({ error: 'Log in first' });
+  }
+  try {
+    req.user = jwt.verify(token, process.env.JWT_SECRET); // the same secret, from the environment
+  } catch {
+    return res.status(401).json({ error: 'Invalid or expired token' });
+  }
+  next();
+}
+
+// Are you allowed? Logged in, but not an admin: 403
+function requireAdmin(req, res, next) {
+  if (req.user.role !== 'admin') {
+    return res.status(403).json({ error: 'Admins only' });
+  }
+  next();
+}
+
+app.get('/todos', requireAuth, (req, res) => res.json(todos));
+app.delete('/todos/:id', requireAuth, requireAdmin, deleteTodo);
+```
+
+`POST /login` now answers `{"token":"eyJhbGciOi…"}` (the same `checkLogin`, then `jwt.sign`). Ben and Asha logged in first:
+
+```text
+GET /todos → 401 {"error":"Log in first"}
+GET /todos  (Authorization: Bearer <Ben's token>) → 200 [{"id":1,"title":"Buy milk","done":false},{"id":2,"title":"Book a dentist visit","done":true},{"id":3,"title":"Pay rent","done":false}]
+GET /todos  (Authorization: Bearer <an expired token>) → 401 {"error":"Invalid or expired token"}
+DELETE /todos/1  (Authorization: Bearer <Ben's token>) → 403 {"error":"Admins only"}
+DELETE /todos/1  (Authorization: Bearer <Asha's token>) → 204
+```
+
+### 401 vs 403
+
+| | 401 Unauthorized | 403 Forbidden |
+| --- | --- | --- |
+| The question | **Who are you?** | **Are you allowed?** |
+| Means | Not logged in, or the token is missing, wrong or expired | Logged in, but this isn't allowed for you |
+| Above | No token, an expired token | Ben, a member, deleting a to-do |
+
+The name "Unauthorized" is confusing: 401 really means **not authenticated**. Checking what someone may do is **authorization**: see [Authentication vs Authorization](../../system-design/reliability-security/authn-vs-authz.mdx).
+
+### Sessions or JWT?
+
+| | Session | JWT |
+| --- | --- | --- |
+| The client holds | A random ID in a cookie | The whole token, with the user's details inside |
+| Each request | The server looks the ID up in its store | The server checks the signature: no lookup |
+| Log out or block a user now | Easy: delete the session | Hard: it works until it expires, so keep it **short-lived** (minutes) and use a **refresh token** to get new ones |
+| Use it for | **A normal website**: simple, and logout really works | **Mobile apps and many services** that check the user on their own, with no shared store |
+
+A **refresh token** is a long-lived token used only to get a new short-lived **access token** (the JWT sent on each request). The server keeps track of it, so it can cancel it.
+
+**Where does the client keep the JWT?** In a browser, in an **`HttpOnly`, `Secure`, `SameSite` cookie**, not in `localStorage`: any script that gets onto your page can read `localStorage` and steal the token. A cookie is sent automatically, so add CSRF protection (see [CSRF and CORS](../../system-design/reliability-security/csrf-cors.mdx)). A mobile app keeps it in the phone's secure storage and sends it in the `Authorization` header.
+
+With the token in a cookie, `requireAuth` reads `req.cookies.token` instead of the header (the **cookie-parser** middleware fills in `req.cookies`). Ben's token sent as a cookie got `200 {"userId":2}`.
+
+## Common mistakes
+
+- **"Encrypt the passwords" or "hash them with SHA-256."** Encryption can be undone with the key, and SHA-256 is too fast. **Hash with bcrypt**: slow on purpose, with a salt.
+- **"The JWT payload is secret."** Anyone can read it: it's only encoded. The signature stops **changes**, not reading. No passwords or private data inside.
+- **"Logging out deletes the JWT."** The client can forget it, but the server can't take it back: a copy works until `exp`. Keep tokens short-lived, or keep a list of blocked tokens.
+- **"Keep the token in `localStorage`, it's easy."** Any injected script can read it. In a browser, use an **`HttpOnly`** cookie.
+## In the interview
+
+> "First, I never store passwords: I store a bcrypt hash, which is slow on purpose and salted, and check logins with bcrypt's compare. Then the server needs to remember the user. With sessions, the server keeps the user's data in a store like Redis and the browser gets a cookie with just a random session ID, set as HttpOnly, Secure and SameSite. With JWT, the server signs a token that holds the user's id and role and an expiry, and checks the signature on every request, so there's no lookup. A requireAuth middleware reads the token from the Authorization header, verifies it, puts the user on the request, and sends 401 if it's missing or invalid. A second check sends 403 when the user is logged in but not allowed."
+
+**Likely follow-up:** "Sessions or JWT?"
+
+**Answer:** "For a normal website with one backend, sessions: they're simple, and logout or blocking a user works at once because I just delete the session. JWT fits when many services or mobile apps must check the user on their own, without a shared session store. The catch is that a JWT can't be taken back before it expires, so I keep it short-lived, around 15 minutes, with a refresh token to get a new one."
+
+**Likely follow-up:** "Where do you store the JWT on the client?"
+
+**Answer:** "In a browser, in an HttpOnly, Secure, SameSite cookie, so JavaScript on the page can't read it. Not in localStorage, because one injected script could steal it. Since the browser sends cookies by itself, I also protect against CSRF. In a mobile app, it goes in the phone's secure storage and is sent in the Authorization header."
+
+<Callout title="Remember this" type="success">
+  - Store a **bcrypt hash**, never the password: **slow** on purpose and **salted** (same password, different hash).
+  - **Session**: the server keeps the data, the cookie holds a **random ID**. Flags: **`HttpOnly`, `Secure`, `SameSite`**.
+  - **MemoryStore** is for development only: use **Redis** in production.
+  - **JWT** = **header.payload.signature**: anyone can **read** it, nobody can **change** it without the secret. Set **`expiresIn`**.
+  - **requireAuth** reads **`Authorization: Bearer <token>`**, calls `jwt.verify`, sets `req.user`.
+  - **401** = who are you? **403** = you're not allowed.
+  - Website → **sessions**. Many services or mobile → **short JWT + refresh token**, in an **`HttpOnly` cookie** in browsers.
+</Callout>

@@ -1,0 +1,160 @@
+---
+title: "Cheat Sheet"
+description: "Node.js and Express on one page, for the night before."
+icon: ScrollText
+---
+
+## What Node is
+
+- **Node.js** = the **V8** engine (runs JavaScript) + **libuv** (the event loop and the thread pool). It runs JavaScript outside the browser.
+- **Your JavaScript runs on one thread.** Slow work like files and network happens in the background, and Node runs your callback when it's done. That's **non-blocking I/O**.
+- **Good at:** APIs, real-time apps, anything that mostly waits for I/O. **Bad at:** long CPU work (image processing, big calculations), unless you use worker threads.
+- **Node vs the browser:** no `window` or DOM. Node has `fs`, `process`, `Buffer` and `require`.
+
+## The event loop
+
+| Phase | What runs there |
+| --- | --- |
+| **Timers** | `setTimeout` and `setInterval` callbacks whose time is up |
+| **Poll** (I/O) | Callbacks for finished I/O: a file was read, data arrived |
+| **Check** | `setImmediate` callbacks |
+| **Close** | Close events, like a socket's `'close'` |
+
+Between callbacks, Node empties two queues: first **`process.nextTick`**, then **promises**.
+
+```js
+setTimeout(() => console.log('timeout'), 0);
+setImmediate(() => console.log('immediate'));
+Promise.resolve().then(() => console.log('promise'));
+process.nextTick(() => console.log('nextTick'));
+console.log('sync');
+```
+
+```text
+sync
+nextTick
+promise
+timeout      ← these two can swap: in the main script,
+immediate    ← their order isn't fixed
+```
+
+- **Inside an I/O callback,** `setImmediate` always runs before `setTimeout(…, 0)`: the check phase comes right after poll.
+- **Thread pool:** 4 threads by default (`UV_THREADPOOL_SIZE`, set before Node starts). Used by `fs`, `dns.lookup`, `crypto` (like `pbkdf2`) and `zlib`. **Network sockets don't use it.**
+- A **timer's delay is a minimum**, not exact. Long synchronous code delays everything.
+
+## Modules and npm
+
+| | CommonJS | ES modules |
+| --- | --- | --- |
+| Syntax | `require` / `module.exports` | `import` / `export` |
+| Loads | When the line runs; can sit inside an `if` | Before the code runs (static) |
+| Top-level `await` | No | Yes |
+| `__dirname` | Yes | No: use `import.meta.dirname` |
+| Picked by | Default, or `.cjs` | `"type": "module"` in package.json, or `.mjs` |
+
+- **`exports` is a shortcut** to `module.exports`. `exports = {…}` breaks it: write `module.exports = {…}`.
+- **`require` runs a file once** and caches it. Every later `require` gets the same object.
+- **Version ranges:** `^1.2.3` allows `1.x.x` from 1.2.3 (not 2.0.0). `~1.2.3` allows `1.2.x` (not 1.3.0). `^0.2.3` allows only `0.2.x`.
+- **The lock file** (`package-lock.json`) records the exact version of every package. Commit it.
+- **`npm ci`** installs exactly what the lock file says, from a clean `node_modules`. Use it in CI and deploys. **`npm install`** may update the lock file.
+- **`dependencies`** are needed to run the app. **`devDependencies`** only to build and test it.
+
+## Async patterns
+
+- **Error-first callbacks:** `fs.readFile(path, (err, data) => { if (err) … })`. The error always comes first.
+- **To promises:** `util.promisify(fn)`, or use the promise versions, like `require('fs/promises')`.
+- **Independent jobs:** `await Promise.all([a(), b()])` runs them at the same time. `await` one by one waits for each.
+- **EventEmitter:** `on`, `once`, `emit`. `emit` calls listeners **synchronously**. An `'error'` event with **no listener crashes** the process.
+
+## Streams
+
+- **Streams** handle data a piece at a time, so a huge file never sits in memory whole. `readFile` loads all of it.
+- Four kinds: **readable** (a file you read), **writable** (a file you write), **duplex** (a network socket: both), **transform** (gzip: changes data as it passes).
+- Use **`pipeline(a, b, c, callback)`**: it passes errors on and closes every stream. `.pipe()` doesn't.
+- **Backpressure:** `write()` returns `false` when the writer can't keep up. Stop, and wait for **`'drain'`**.
+
+## Using all the CPU cores
+
+| | Worker threads | Child processes | Cluster |
+| --- | --- | --- | --- |
+| What | Threads in the same process | Separate programs (`spawn`, `exec`, `fork`) | Copies of your server, one per core |
+| Memory | Separate, but can share if you ask | Separate | Separate |
+| For | CPU-heavy work inside one request | Running other programs or scripts | Serving more requests at once |
+
+- **Cluster doesn't restart dead workers by itself:** your `cluster.on('exit')` code does, or **PM2** does it for you.
+- Workers share no memory, so keep shared data (sessions, caches) in **Redis** or a database.
+- **`spawn`** streams the output. **`exec`** runs a shell and buffers the output. **`fork`** runs a Node script with a message channel.
+
+## Express
+
+- **Middleware** = `(req, res, next)`. Call **`next()`** to pass on, or **send a response** to stop. Neither = the request **hangs**.
+- Runs **in the order you add it**: `express.json()` **first**, the **error handler last**.
+- **`return res.status(401)…`**: sending doesn't stop your code.
+- **Error handler** = **four arguments**, `(err, req, res, next)`. Never send stack traces to users.
+- `req.params` (from the path, **always strings**), `req.query` (after `?`), `req.body` (needs `express.json()`).
+- **`app.use(path, fn)`** matches every method and every path that starts with it. **`app.get`** matches GET on that path only.
+- **`express.Router()`**: a mini app for one group of routes, mounted with `app.use('/todos', router)`.
+
+| Express 4 | Express 5 |
+| --- | --- |
+| An error in an `async` route hangs the request or crashes the server | It goes to the error handler |
+| A request with no body: `req.body` is `{}` | `req.body` is `undefined`, so `req.body.title` throws |
+| `?a[b]=1` becomes an object (`{ a: { b: '1' } }`) | It stays a plain key (`{ 'a[b]': '1' }`) |
+| Catch-all route `'*'` | `'/{*splat}'` |
+
+## REST APIs
+
+| Method | Does | Success | Idempotent? |
+| --- | --- | --- | --- |
+| `GET /todos` | List (with `?page` and `?limit`) | 200 | Yes |
+| `GET /todos/:id` | One item | 200, or 404 | Yes |
+| `POST /todos` | Create | **201** | **No**: twice makes two |
+| `PUT /todos/:id` | Replace the whole item | 200 | Yes |
+| `PATCH /todos/:id` | Change only the fields sent | 200 | Not guaranteed |
+| `DELETE /todos/:id` | Remove | **204**, no body | Yes |
+
+**Status codes:** 400 bad input, 401 not logged in, 403 logged in but not allowed, 404 not found, 409 conflict, 429 too many requests, 500 server error.
+
+**Never copy `req.body` straight into an item** (mass assignment): pick the fields you allow.
+
+## Login and security
+
+| | Sessions | JWT |
+| --- | --- | --- |
+| Where the login lives | On the server (memory, Redis) | In the signed token itself |
+| The browser keeps | A random session ID in a cookie | The token, best in an `HttpOnly` cookie |
+| Log someone out | Delete the session | Hard: wait for it to expire, or keep a block list |
+| Best for | One web app | Many services, mobile apps |
+
+- **Passwords:** hash with **bcrypt** (slow on purpose, with a **salt**, so equal passwords get different hashes). Never plain, never a fast hash like SHA-256.
+- **Cookies:** `httpOnly` (page JavaScript can't read it), `secure` (HTTPS only), `sameSite` (not sent from other sites).
+- **JWTs are signed, not encrypted:** anyone can read the payload. Keep them short-lived, with a **refresh token** to get a new one.
+- **helmet()** adds security headers. **CORS** tells browsers which other sites may read your responses. **Rate limiting** answers **429**; behind a load balancer set `trust proxy`.
+- **SQL injection:** use **placeholders** (`?`), never build SQL from strings. **NoSQL injection:** check that a field is really a **string**.
+- **Secrets** go in **environment variables**, never in code. Don't commit `.env`.
+
+## Production
+
+- **Uncaught errors and unhandled rejections crash** the process (exit code 1). Log them and exit; a process manager (**PM2**, Docker, Kubernetes) starts it again.
+- **Graceful shutdown:** on **SIGTERM** (Docker, Kubernetes) or **SIGINT** (Ctrl+C, PM2): stop taking new requests with `server.close()`, finish the ones in progress, close the database, exit. Add a safety timer shorter than the platform's wait.
+- **`NODE_ENV=production`:** npm skips `devDependencies`, and Express hides stack traces.
+- **Read and check config at startup.** A missing or wrong value should stop the app at once.
+- **Logs as JSON lines** (one object per line), so tools can search them.
+- **Memory leaks:** caches that only grow, listeners never removed, timers never cleared. Find them with **heap snapshots** (`node --inspect` + Chrome DevTools).
+
+## One-line answers
+
+| Question | Answer |
+| --- | --- |
+| Is Node single-threaded? | Your JavaScript runs on one thread. Node itself also uses a thread pool and V8's helper threads |
+| `process.nextTick` vs `setImmediate`? | `nextTick` runs right after the current code. `setImmediate` runs in the check phase, on a later turn of the loop |
+| Why is a CPU-heavy route bad? | It blocks the one thread, so every other request waits. Move it to a worker thread |
+| What is backpressure? | A fast writer filling a slow one's buffer. `write()` returns `false`: wait for `'drain'` |
+| Worker threads vs cluster? | Workers: CPU work inside one process. Cluster: one server process per core |
+| `module.exports` vs `exports`? | `exports` is a shortcut to `module.exports`. Reassigning `exports` breaks the link |
+| `npm install` vs `npm ci`? | `ci` installs exactly the lock file, from scratch. `install` may update the lock file |
+| What is middleware? | A function `(req, res, next)` that runs before the route, in the order added |
+| How does Express spot an error handler? | It has four arguments |
+| PUT vs PATCH? | PUT replaces the whole item. PATCH changes only the fields sent |
+| 401 vs 403? | 401: we don't know who you are. 403: we know, and you're not allowed |
+| Sessions vs JWT? | Sessions are stored on the server and easy to cancel. JWTs carry the data and suit many services |

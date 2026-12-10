@@ -610,6 +610,38 @@ A page that is not written yet has `planned: true` in its frontmatter (it shows 
 ### 5. Beyond the Basics
 - ✅ Views, Stored Procedures and Triggers
 
+## Node.js and Express
+
+**Written: 16 of 16**
+
+### Guide
+- ✅ Start Here
+- ✅ Cheat Sheet
+- ✅ Last-Minute Revision
+
+### 1. Node.js Basics
+- ✅ What Node.js Is
+- ✅ Modules and npm
+- ✅ Asynchronous Node
+
+### 2. How Node Works
+- ✅ The Node Event Loop
+- ✅ Streams and Buffers
+- ✅ Scaling Node
+
+### 3. Express
+- ✅ Express Basics
+- ✅ Middleware
+- ✅ Building a REST API
+- ✅ Authentication
+
+### 4. Production
+- ✅ Security
+- ✅ Node in Production
+
+### 5. Practice
+- ✅ Node Output Puzzles
+
 ## Git
 
 **Written: 10 of 10**

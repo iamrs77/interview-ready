@@ -1,0 +1,173 @@
+---
+title: "What Node.js Is"
+description: "A JavaScript runtime with one main thread and non-blocking I/O: what it's good at, and what it isn't."
+icon: Hexagon
+---
+
+## The idea
+
+**Node.js** runs JavaScript **outside the browser**: on your laptop or on a server. It isn't a language, and it isn't a framework. It's a **runtime**: a program that runs your JavaScript and gives it extra powers, like reading files and answering web requests.
+
+Think of a restaurant with **one waiter**. He takes an order, passes it to the kitchen, and goes straight to the next table. He doesn't stand at the kitchen door waiting for the soup. When a dish is ready, the kitchen rings a bell and he carries it out. One waiter can serve the whole room, because he never stands and waits.
+
+Node works the same way. **Your JavaScript runs on one main thread** (the waiter). A **thread** is a worker inside a program that runs code, one step at a time. Slow jobs, like reading a file or waiting for a database, are handed off (to the kitchen), and Node moves on. When a job is done, Node runs the function you gave it, called a **callback**. This is **non-blocking I/O**. (I/O means "input/output": reading files, network calls, databases.)
+
+Interviews open with this: "What is Node.js?", "Is Node single-threaded?" and "When would you not use Node?"
+
+## How it works
+
+### V8 and libuv
+
+Node is built from two main parts:
+
+| Part | What it is | What it does |
+| --- | --- | --- |
+| **V8** | The JavaScript engine from Google Chrome | Turns your JavaScript into machine code and runs it |
+| **libuv** | A library written in C | Runs the **event loop** (it decides which callback runs next), keeps a **thread pool** (a few extra threads) for slow jobs, and talks to the operating system about files, the network and timers |
+
+On top of them, Node adds **built-in modules** like `fs` (files), `http` (web servers) and `crypto`.
+
+```mermaid
+flowchart LR
+  A["Your JavaScript<br/>runs in V8, on one main thread"]:::service -->|"read a file,<br/>call a database"| B["libuv"]:::service
+  B -->|"files, dns.lookup, crypto"| C["Thread pool<br/>4 threads"]:::service
+  B -->|"network"| D["The operating system"]:::external
+  C -->|"done: your callback runs"| A
+  D -->|"data arrived: your callback runs"| A
+```
+
+### Blocking vs non-blocking
+
+Here's the same 100 MB file read two ways. First with `readFileSync`. "Sync" means it waits until the job is finished:
+
+```js
+const fs = require('node:fs'); // node: marks a module built into Node
+
+console.log('1. start');
+const start = Date.now();
+
+const data = fs.readFileSync('big-file.txt'); // waits here until the whole file is read
+console.log(`2. got the file after ${Date.now() - start} ms`);
+
+console.log(`3. the next line runs after ${Date.now() - start} ms`);
+```
+
+```text
+1. start
+2. got the file after 30 ms
+3. the next line runs after 30 ms
+```
+
+The whole program **stopped** for about 30 ms. In a server, no other user would get an answer during that time.
+
+Now with `readFile`, which takes a callback:
+
+```js
+const fs = require('node:fs');
+
+console.log('1. start');
+const start = Date.now();
+
+fs.readFile('big-file.txt', (err, data) => {
+  // runs later, when the file is ready
+  console.log(`3. got the file after ${Date.now() - start} ms`);
+});
+
+console.log(`2. the next line runs after ${Date.now() - start} ms`);
+```
+
+```text
+1. start
+2. the next line runs after 0 ms
+3. got the file after 37 ms
+```
+
+The next line ran **at once**, and the file arrived later, in the callback. So "2" printed before "3", even though it comes later in the code. While the file was being read, the main thread was free to do other work, like answering other requests.
+
+Notice that the non-blocking read wasn't faster (37 ms vs 30 ms here; timings depend on the machine). Non-blocking isn't about speed for **one** job. It's about **not making everyone else wait**.
+
+`...Sync` functions are fine at startup, for example to load a config file once. Never use them inside a request handler.
+
+### "Is Node single-threaded?"
+
+This is the classic trap. The careful answer: **your JavaScript runs on one thread, but Node itself uses several.**
+
+- **Your JavaScript** runs on **1 main thread**, one piece at a time.
+- **libuv's thread pool** has **4 threads** by default, started when first needed. It runs file reads, `dns.lookup` (turning a name like `example.com` into an address), some `crypto` functions and compression.
+- **V8 has helper threads**, for example for **garbage collection** (cleaning up memory your code no longer uses).
+
+Network requests don't use the thread pool: the operating system itself tells Node when data arrives. [The Node Event Loop](../how-node-works/event-loop.mdx) covers the pool in detail.
+
+You can also run JavaScript on more threads yourself, with **worker threads**. See [Scaling Node](../how-node-works/scaling-node.mdx).
+
+### Good for I/O, bad for heavy CPU work
+
+While your code **waits** for a file or a database, the main thread is free. While your code **calculates**, it isn't. A loop that takes 2 seconds blocks every other request for 2 seconds, exactly like `readFileSync` above, only longer.
+
+| Good fit (mostly waiting) | Poor fit (mostly calculating) |
+| --- | --- |
+| APIs and web servers | Video encoding, resizing images |
+| Chat and live updates (many open connections) | Big math, machine learning |
+| Command-line tools and build tools | Anything that keeps the CPU busy for seconds |
+
+This is the classic contrast. Many servers start **a thread for each request**, and that thread sits idle while the database answers. Thousands of waiting threads cost a lot of memory. Node uses **one thread** and **doesn't wait** for I/O, so a waiting connection costs very little. That's why Node is popular for APIs.
+
+### Node vs the browser
+
+Both run JavaScript, but they give it different tools. This ran in Node:
+
+```js
+console.log(typeof window, typeof document);           // the browser's objects
+console.log(typeof process, typeof Buffer, typeof require); // Node's objects
+console.log(typeof setTimeout, typeof fetch);          // in both
+
+console.log(process.version, process.platform);
+console.log(Buffer.from('Buy milk')); // raw bytes
+```
+
+```text
+undefined undefined
+object function function
+function function
+v24.0.0 win32
+<Buffer 42 75 79 20 6d 69 6c 6b>
+```
+
+| | The browser | Node |
+| --- | --- | --- |
+| Made for | Pages that people see | Servers, scripts and tools |
+| Has | `window`, `document` (the page, called the **DOM**), `localStorage` | `fs` (files), `http`, `process`, `Buffer` |
+| Both have | `setTimeout`, `console`, promises, `fetch` | the same |
+| Modules | `import` | `require` and `import` |
+| Who picks the version | Each visitor's browser | You do |
+
+**`process`** describes the running program: its settings (`process.env`), its command-line arguments (`process.argv`), and `process.exit()` to stop it. A **`Buffer`** holds raw bytes, like a piece of a file. See [Streams and Buffers](../how-node-works/streams-and-buffers.mdx).
+
+## Common mistakes
+
+- **"Node.js is a language" or "a framework."** It's a **runtime**: V8, libuv and built-in modules. The language is JavaScript. Express is a framework that runs on Node.
+- **"Node is single-threaded, so it does one thing at a time."** Your JavaScript runs on one thread, but file reads use the thread pool and the operating system handles the network. Many jobs **wait** at the same time. Only your code runs one piece at a time.
+- **"My callbacks run in parallel."** The waiting happens elsewhere, but every callback runs on the **main thread**, one after another. Two callbacks never run at the same moment.
+- **"`readFileSync` in a route is fine, it's fast."** It took about 30 ms above, and every user waits that long. Use `...Sync` only at startup.
+- **"Node is fast, so it's good for everything."** A heavy calculation blocks the main thread, and every request waits. Move it to a worker thread or another service.
+
+## In the interview
+
+> "Node.js is a runtime that runs JavaScript outside the browser. It's built on V8, the JavaScript engine from Chrome, and libuv, a C library that gives it the event loop and a thread pool. My JavaScript runs on one main thread, but I/O is non-blocking: when the code reads a file or calls a database, Node hands the work off, moves on, and runs my callback when the result is ready. So one Node process can serve many users at once, as long as each request mostly waits on I/O. It's a poor fit for heavy CPU work, because a long calculation blocks the main thread and every other request waits."
+
+**Likely follow-up:** "So is Node single-threaded?"
+
+**Answer:** "My JavaScript is: it runs on one main thread, one piece at a time. Node itself isn't. libuv has a thread pool, four threads by default, for file reads, DNS lookups, some crypto and compression. V8 has its own helper threads for garbage collection. And I can run JavaScript on more threads myself with worker threads."
+
+**Likely follow-up:** "When would you not use Node?"
+
+**Answer:** "When the work is mostly heavy calculation, like video encoding or image processing. Node is great at waiting on many things at once, but CPU-heavy code blocks the one thread that runs JavaScript. I'd move that work to worker threads, or to a separate service."
+
+<Callout title="Remember this" type="success">
+  - Node.js is a **runtime**: **V8** runs the JavaScript, **libuv** gives the **event loop** and the **thread pool**.
+  - **Your JavaScript runs on one main thread.** Node itself uses more: the **thread pool (4 by default)** and **V8's helper threads**.
+  - **Non-blocking I/O**: Node starts the job, moves on, and runs your **callback** when it's done.
+  - **`...Sync`** functions block everyone: use them only **at startup**.
+  - **Good for I/O** (APIs, chat). **Bad for heavy CPU work**: use **worker threads**.
+  - No `window` or `document` in Node. Instead: **`fs`, `process`, `Buffer`**, `require`.
+</Callout>

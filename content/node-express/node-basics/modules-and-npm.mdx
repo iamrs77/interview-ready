@@ -1,0 +1,270 @@
+---
+title: "Modules and npm"
+description: "require vs import in Node, package.json, version ranges and the lock file."
+icon: Package
+---
+
+## The idea
+
+A **module** is one file with its own private variables. It shares what it wants, and other files load it. **npm** is the tool that downloads **packages** (modules other people wrote, like Express) into a `node_modules` folder, and keeps a list of them in **`package.json`**.
+
+Think of shopping. `package.json` is your **shopping list**, written loosely: "milk, any brand". The **lock file** is the **receipt**: exactly which milk you bought, so the next person can buy the very same one.
+
+Interviews ask: "CommonJS vs ES modules?", "`module.exports` vs `exports`?", "What does `^` mean in a version?", "Why commit the lock file?", "`npm install` vs `npm ci`?" The `import`/`export` syntax itself is in the JavaScript track's [Modules](../../javascript/modern-js/modules.mdx) lesson. This page is about how Node and npm use them.
+
+## How it works
+
+### CommonJS: require and module.exports
+
+**CommonJS** is Node's original module system, and the one these lessons use. A file puts what it shares on `module.exports`, and `require` returns it:
+
+```js
+// todos.js
+const todos = ['Buy milk', 'Pay rent'];
+
+const list = () => todos;
+const add = (title) => todos.push(title);
+
+module.exports = { list, add };
+```
+
+```js
+// app.js
+const todoStore = require('./todos'); // the .js can be left out
+
+todoStore.add('Walk the dog');
+console.log(todoStore.list());
+```
+
+```text
+[ 'Buy milk', 'Pay rent', 'Walk the dog' ]
+```
+
+A path that starts with `./` means **your own file**. A bare name, like `require('express')`, means a **package** from `node_modules` or a module built into Node.
+
+### The exports trap
+
+Node wraps each CommonJS file in a function, `(function (exports, require, module, __filename, __dirname) { ... })`. That's where those five names come from. `exports` is just a parameter that starts out pointing to the **same object** as `module.exports`. Change the last line of `todos.js`, and print what `require` returns. (After an error, Node also prints a **stack trace**, the list of function calls that led to it. It's cut here and below.)
+
+```js
+// todos.js: the same, except the last line
+exports = { list, add }; // only changes the local variable
+```
+
+```js
+// app.js
+const todoStore = require('./todos');
+
+console.log(todoStore);
+todoStore.add('Walk the dog');
+```
+
+```text
+{}
+/tmp/todo-app/app.js:5
+todoStore.add('Walk the dog');
+          ^
+
+TypeError: todoStore.add is not a function
+```
+
+`require` always returns **`module.exports`**. Assigning a new object to `exports` only points the parameter somewhere else, so `module.exports` stays empty: `{}`.
+
+| Line | Works? |
+| --- | --- |
+| `module.exports = { list, add };` | Yes: replaces the whole export |
+| `exports.add = add;` | Yes: adds to the same object |
+| `exports = { list, add };` | **No**: `require` gets `{}` |
+
+### require runs a file once
+
+```js
+// db.js
+console.log('[db] connecting...');
+
+module.exports = { todos: [] };
+```
+
+```js
+// app.js
+const db1 = require('./db');
+const db2 = require('./db'); // from the cache: db.js does not run again
+
+db1.todos.push('Buy milk');
+console.log(db1 === db2, db2.todos);
+```
+
+```text
+[db] connecting...
+true [ 'Buy milk' ]
+```
+
+The first `require` runs the file and **caches** (keeps in memory) what it exported. Every later `require` of the same file gets the **same object**. So "connecting" printed once, and both names see the same to-do. That's how one database connection is shared across a whole app.
+
+### ES modules in Node
+
+**ES modules** (`import`/`export`) are the JavaScript standard. Node decides which system a file uses like this:
+
+- A **`.mjs`** file is always an ES module, and a **`.cjs`** file is always CommonJS.
+- A **`.js`** file follows **`"type"`** in the nearest `package.json`: `"module"` or `"commonjs"`.
+- No `"type"` means CommonJS, unless Node finds `import` or `export` in the file: then it switches to ES module.
+
+Current npm writes `"type": "commonjs"` into a new `package.json`. In that project, `todos.js` now uses `export`, and `app.js` uses `import`:
+
+```js
+// app.js
+import { list } from './todos.js'; // ES modules need the file extension
+console.log(list());
+```
+
+Node stops. It doesn't guess here: `"type"` says `"commonjs"`, so Node reads the file as CommonJS, where `import` isn't allowed. (Node's warning lines before the error are cut.)
+
+```text
+/tmp/todo-app/app.js:2
+import { list } from './todos.js'; // ES modules need the file extension
+^^^^^^
+
+SyntaxError: Cannot use import statement outside a module
+```
+
+Change it to `"type": "module"`, and the same `app.js` prints `[ 'Buy milk', 'Pay rent' ]`. ES modules aren't wrapped in that function, so they don't have `__dirname` (the folder of the current file) or `__filename`. Using one throws `ReferenceError: __dirname is not defined in ES module scope`. Use `import.meta.dirname` and `import.meta.filename` instead.
+
+### CommonJS vs ES modules
+
+| | CommonJS | ES modules |
+| --- | --- | --- |
+| Syntax | `require`, `module.exports` | `import`, `export` |
+| When it loads | When the `require` line **runs**, so it can sit inside an `if` | **Static**: Node reads every `import` **before** any code runs. So **bundlers** (tools that pack your code into a few files) can remove unused code: **tree shaking** |
+| Top-level `await` (`await` outside any function) | No | Yes |
+| What you get | A **copy** of each value, made when `module.exports` was set | A **live binding**: a link to the variable itself |
+
+```js
+// counter.cjs
+let count = 0;
+module.exports = { count, add: () => { count++; } };
+// app.cjs
+const counter = require('./counter.cjs');
+counter.add();
+console.log(counter.count);
+```
+
+It printed **`0`**: `module.exports` got a copy of `count`, and `add` changed the variable, not the copy. The same two files as ES modules (`export let count = 0;` and `import { count, add } from './counter.mjs'`) printed **`1`**: the import follows the variable. More in the JavaScript track's [Modules](../../javascript/modern-js/modules.mdx).
+
+In current Node, `require` can also load an ES module (one without top-level `await`); older code uses `import()`.
+
+### package.json and scripts
+
+`npm init -y` creates `package.json`. Then `npm install express` and `npm install -D supertest` added the last two blocks, and the `scripts` were written by hand (a few default fields cut):
+
+```json
+{
+  "name": "todo-api",
+  "version": "1.0.0",
+  "scripts": {
+    "test": "node --test",
+    "start": "node server.js",
+    "dev": "node --watch server.js"
+  },
+  "license": "ISC",
+  "type": "commonjs",
+  "dependencies": {
+    "express": "^5.3.0"
+  },
+  "devDependencies": {
+    "supertest": "^7.3.2"
+  }
+}
+```
+
+**Scripts** are short names for commands. `npm start` and `npm test` work as they are. Any other name needs `run`: `npm run dev`. (`node --watch` restarts the server each time you save a file.) While a script runs, npm adds `node_modules/.bin` to the PATH (the folders searched for commands), so scripts can call installed tools by name.
+
+### dependencies vs devDependencies
+
+| | `dependencies` | `devDependencies` |
+| --- | --- | --- |
+| For | Running the app | Only building and testing it |
+| Added with | `npm install express` | `npm install -D supertest` |
+| On the production server | Installed | Skipped with `npm ci --omit=dev`, and when `NODE_ENV=production` (an environment variable: a setting given to the program when it starts) |
+
+### Version ranges: ^ and ~
+
+A version has three numbers, **MAJOR.MINOR.PATCH**, like `5.3.0`. By the rules most packages follow (**semantic versioning**), a **patch** fixes bugs, a **minor** adds features without breaking anything, and a **major** may break your code. This script checks ranges with `semver`, the library npm itself uses to read them. Install it first with `npm install -D semver`:
+
+```js
+const semver = require('semver');
+
+function check(range, versions) {
+  const allowed = versions.filter((v) => semver.satisfies(v, range));
+  console.log(`${range.padEnd(7)} allows ${allowed.join(', ')}`);
+}
+
+check('^1.4.2', ['1.4.1', '1.4.2', '1.4.9', '1.5.0', '1.9.3', '2.0.0']);
+check('~1.4.2', ['1.4.1', '1.4.2', '1.4.9', '1.5.0', '1.9.3', '2.0.0']);
+check('^0.2.3', ['0.2.3', '0.2.9', '0.3.0', '1.0.0']);
+```
+
+```text
+^1.4.2  allows 1.4.2, 1.4.9, 1.5.0, 1.9.3
+~1.4.2  allows 1.4.2, 1.4.9
+^0.2.3  allows 0.2.3, 0.2.9
+```
+
+- **`^` (caret)**: newer minor and patch versions, **same major**. It's what `npm install` writes by default, as in `"express": "^5.3.0"` above.
+- **`~` (tilde)**: newer **patch** versions only.
+- **No sign**: that exact version.
+- **The `0.x` gotcha**: below `1.0.0`, any change may break things, so `^0.2.3` allows only `0.2.x`, like `~`.
+
+### The lock file
+
+`package-lock.json` records the **exact version of every package**, including the packages your packages need. Express and Supertest alone made it **85** packages in all. Here's Express's entry (its other fields cut):
+
+```json
+"node_modules/express": {
+  "version": "5.3.0",
+  "resolved": "https://registry.npmjs.org/express/-/express-5.3.0.tgz",
+  "integrity": "sha512-qCqy…",
+```
+
+The exact version, where it was downloaded from, and a **fingerprint** (a hash) that npm checks, so a changed download is rejected. Express itself asks for the package `qs` at `^6.16.0`, and the lock file pinned it to `6.17.2`. Without the lock file, an install next month could pick a newer `qs`, and your server would run code you never tested. **Commit the lock file.**
+
+### npm install vs npm ci
+
+| | `npm install` | `npm ci` |
+| --- | --- | --- |
+| Lock file | Uses it, and **updates** it if `package.json` asks for something else | **Must** exist. If it doesn't match `package.json`, `npm ci` **fails** |
+| Changes your files | Can update `package.json` and the lock file | **Never** |
+| `node_modules` | Keeps it and brings it up to date | **Deletes** it first, then installs exactly the lock file |
+| Use it | While you develop, to add packages | In **CI** (a server that installs, tests and builds your code on every push) and production builds |
+
+### npx
+
+`npx` runs a command from a package. If the package is in your project, it runs that copy from `node_modules/.bin`. If not, it asks, downloads the package to a cache, and runs it, without installing it for good. For example, with `semver` installed as above, `npx semver -r "~1.4.2" 1.4.1 1.4.9 1.5.0` ran the project's copy and printed `1.4.9`.
+
+## Common mistakes
+
+- **"`exports = {...}` is the same as `module.exports = {...}`."** It only changes the local shortcut, and `require` returns `{}`. Assign to **`module.exports`**, or add properties with `exports.name = ...`.
+- **"`require` runs the file every time."** It runs **once**, then every `require` gets the cached object.
+- **"`^` means the latest version."** It means the latest with the **same major**. And `^0.2.3` stops at `0.2.x`.
+- **"The lock file is generated, so leave it out of git."** Commit it, and run **`npm ci`** in CI, so every machine gets the same versions.
+- **"`import './todos'` works like `require('./todos')`."** ES modules need the extension. Node said: `Did you mean to import "./todos.js"?`
+
+## In the interview
+
+> "Node has two module systems. CommonJS uses require and module.exports: require runs the file once, caches it, and returns its module.exports. ES modules use import and export, and you turn them on with type module in package.json or the .mjs extension. The big differences: require loads when its line runs, while import is static and read before any code runs, which lets bundlers remove unused code; top-level await works only in ES modules; and an import is a live link to the variable, while require gives a copy of the value. npm installs packages into node_modules and lists them in package.json: dependencies are needed to run the app, devDependencies only to build and test it. A caret range like caret 5.3.0 allows newer minor and patch versions, and a tilde allows only patch versions. The lock file records the exact version of every package, so I commit it, and CI runs npm ci to install exactly those versions."
+
+**Likely follow-up:** "What's the difference between module.exports and exports?"
+
+**Answer:** "exports is a shortcut that starts out pointing to the same object as module.exports. Adding a property, like exports dot add, works, because it changes that shared object. But if I assign a new object to exports, I only move the shortcut. require always returns module.exports, so the caller gets an empty object. To export one object or one function, I assign it to module.exports."
+
+**Likely follow-up:** "npm install or npm ci?"
+
+**Answer:** "npm install is for development: it adds packages and can update the lock file. npm ci is for CI and production builds: it deletes node_modules, installs exactly what the lock file says, fails if the lock file doesn't match package.json, and never changes either file. So the build gets the same versions every time."
+
+<Callout title="Remember this" type="success">
+  - **`require`** returns **`module.exports`**. `exports = {...}` gives **`{}`**.
+  - A module **runs once** and is **cached**: every `require` gets the **same object**.
+  - ES modules in Node: **`"type": "module"`** or **`.mjs`**. No `__dirname`: use **`import.meta.dirname`**.
+  - **`dependencies`** run the app. **`devDependencies`** (`-D`) only build and test it.
+  - **`^`** = same **major**. **`~`** = same **minor**. **`^0.x`** acts like `~`.
+  - **Commit `package-lock.json`.** Use **`npm ci`** in CI: exact versions, never changes files.
+</Callout>

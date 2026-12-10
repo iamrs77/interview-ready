@@ -1,0 +1,262 @@
+---
+title: "Middleware"
+description: "What next() does, why order matters, writing your own, and handling errors."
+icon: Layers
+---
+
+## The idea
+
+**Middleware** is a function that runs on a request **before** your route answers it. You line several up, and every request walks through them in order: one logs the request, one reads the JSON body, one checks the user is logged in, and then the route sends the answer.
+
+Think of airport security. You show your ticket, then your bag is scanned, then your passport is checked, and only then do you reach the gate. Each desk can **send you on** to the next one, or **stop you** right there ("no ticket, no entry").
+
+A middleware has the same two choices. It gets the request (`req`), the response (`res`) and a function called `next`. It either calls `next()` to pass the request on, or it sends a response itself, which ends the journey.
+
+Interviews ask this in almost every Express round: what `next()` does, why the order matters, how to write a logger or an auth check, and how errors are handled. The examples use the [to-do list API](../index.mdx#the-example-app).
+
+## How it works
+
+### A middleware is a function with `next`
+
+Here's a logger: it prints every request, then passes it on.
+
+```js
+const express = require('express');
+const app = express();
+
+function logger(req, res, next) {
+  console.log(`[log] ${req.method} ${req.url}`);
+  next(); // pass the request on to the next function
+}
+
+app.use(logger); // run it for every request
+
+app.get('/todos', (req, res) => {
+  res.json([{ id: 1, title: 'Buy milk', done: false }]);
+});
+
+app.listen(3000);
+```
+
+Two requests to this server. Lines with an arrow are a request and the response it got. Lines in `[brackets]` are what the server printed:
+
+```text
+[log] GET /todos
+GET /todos → 200 [{"id":1,"title":"Buy milk","done":false}]
+[log] GET /nothing-here
+GET /nothing-here → 404 (an HTML page: Cannot GET /nothing-here)
+```
+
+The logger ran for **both** requests, even the one with no route. `app.use(fn)` runs `fn` for every method (GET, POST, …) and every path.
+
+A **route handler** is a middleware too: `(req, res) => res.json(...)` is just the last function in the line, the one that sends the answer.
+
+```mermaid
+flowchart LR
+  R["Request"]:::client --> J["express.json()<br/>reads the body"]:::service
+  J --> L["logger<br/>prints it"]:::service
+  L --> A["auth check"]:::service
+  A -->|"next()"| H["route handler<br/>sends the answer"]:::service
+  A -->|"no key"| X["401 sent,<br/>the journey ends"]:::external
+```
+
+### What a middleware can do
+
+| It can… | How | Example |
+| --- | --- | --- |
+| Add something, then pass on | Change `req` or `res`, then call `next()` | Read the body into `req.body`, put the user in `req.user` |
+| Stop the request | Send a response and **don't** call `next()` | A 401 when there's no API key |
+| Report an error | Call `next(err)`, or throw | The database is down |
+
+### Order matters
+
+Express runs your functions **in the order you added them**, and stops at the first one that sends a response. Move the logger after the route, and requests that the route answers are never logged:
+
+```js
+app.get('/todos', (req, res) => {
+  res.json([{ id: 1, title: 'Buy milk', done: false }]);
+});
+
+app.use(logger); // added AFTER the route
+```
+
+```text
+GET /todos → 200 [{"id":1,"title":"Buy milk","done":false}]
+[log] GET /nothing-here
+GET /nothing-here → 404 (an HTML page: Cannot GET /nothing-here)
+```
+
+The classic version of this bug is the **body parser**. `express.json()` is the middleware that reads a JSON body into `req.body`. If a route comes before it, the body hasn't been read yet, so `req.body` is `undefined`:
+
+```js
+app.post('/todos', (req, res) => {
+  res.status(201).json({ title: req.body.title });
+});
+
+app.use(express.json()); // too late for the route above
+```
+
+The POST sent the JSON body `{"title":"Buy milk"}`:
+
+```text
+POST /todos → 500 (an HTML page: TypeError: Cannot read properties of undefined (reading 'title'))
+```
+
+Put `app.use(express.json())` **first**, before your routes, and the same request gets `201 {"title":"Buy milk"}`.
+
+### Where you attach it
+
+```js
+app.use(logger);                          // every request
+app.use('/admin', requireAdmin);          // paths that start with /admin
+app.delete('/todos/:id', requireApiKey, deleteTodo); // this one route only
+```
+
+`app.use('/admin', fn)` matches `/admin` and `/admin/users`, but not `/administrator`: it matches whole parts of the path. You can also attach middleware to an [`express.Router()`](./express-basics.mdx), a mini app for one group of routes.
+
+Here's the third kind, an API key check on one route (the DELETE is a stand-in route that only shows it ran):
+
+```js
+function requireApiKey(req, res, next) {
+  if (req.get('x-api-key') !== 'secret123') {
+    return res.status(401).json({ error: 'Missing or wrong API key' });
+  }
+  next();
+}
+
+app.delete('/todos/:id', requireApiKey, (req, res) => {
+  res.json({ deleted: req.params.id });
+});
+```
+
+```text
+DELETE /todos/1 → 401 {"error":"Missing or wrong API key"}
+DELETE /todos/1  (x-api-key: secret123) → 200 {"deleted":"1"}
+```
+
+A real app checks a login token here instead of a fixed key. See [Authentication](./authentication.mdx).
+
+### Middleware you'll use every day
+
+| Middleware | What it does |
+| --- | --- |
+| `express.json()` | Reads a JSON body into `req.body` (built into Express) |
+| `express.urlencoded()` | Reads an HTML form's body into `req.body` (built in) |
+| `express.static('public')` | Sends files from a folder, like images and CSS (built in) |
+| `multer().single('photo')` | Reads a file upload (`multipart/form-data`) into `req.file` (a package) |
+| `cors()` | Lets web pages on other sites call your API (a package) |
+| `helmet()` | Adds security headers to every response (a package) |
+
+The last two are on the [Security](../production/security.mdx) page.
+
+### Errors: the middleware with four arguments
+
+An **error handler** is a middleware with **four** arguments: `(err, req, res, next)`. Express knows it's an error handler by counting the arguments. When something throws, or calls `next(err)`, Express skips every normal middleware and jumps straight to it. Add it **last**, after all your routes.
+
+`db` is an imagined database module. The 404 message here is different from the example app's "To-do not found" on purpose, so you can see the error's own message reach the user.
+
+```js
+app.get('/todos/:id', (req, res) => {
+  const todo = todos.find((t) => t.id === Number(req.params.id));
+  if (!todo) {
+    const err = new Error(`No to-do with id ${req.params.id}`);
+    err.status = 404;
+    throw err; // Express sends it to the error handler
+  }
+  res.json(todo);
+});
+
+app.get('/stats', async (req, res) => {
+  const count = await db.countTodos(); // this fails: the database is down
+  res.json({ count });
+});
+
+// No route matched: a 404, added after all the routes
+app.use((req, res) => {
+  res.status(404).json({ error: `Nothing at ${req.method} ${req.url}` });
+});
+
+// The error handler: four arguments, added last
+app.use((err, req, res, next) => {
+  console.log(`[error] ${err.message}`);
+  const status = err.status ?? 500;
+  res.status(status).json({
+    error: status === 500 ? 'Something went wrong' : err.message,
+  });
+});
+```
+
+```text
+GET /todos/1 → 200 {"id":1,"title":"Buy milk","done":false}
+[error] No to-do with id 42
+GET /todos/42 → 404 {"error":"No to-do with id 42"}
+[error] Database connection refused
+GET /stats → 500 {"error":"Something went wrong"}
+GET /nope → 404 {"error":"Nothing at GET /nope"}
+```
+
+For a 500, the user sees only "Something went wrong". The real message goes to your logs. Never send error details or stack traces to users: they show attackers how your app works inside.
+
+### Async errors: Express 5 vs Express 4
+
+Look at `/stats` again: it's an `async` function, and the error happens after an `await`. **Express 5** (the current version) catches that and sends it to the error handler, as you saw.
+
+**Express 4** doesn't. The same `/stats` route, run on Express 4, **crashed the whole server**: Node stops the process when a promise fails and nobody handles it, so every other user lost the server too. In Express 4 you wrap async code yourself:
+
+```js
+// Express 4: catch it and pass it on
+app.get('/stats', async (req, res, next) => {
+  try {
+    const count = await db.countTodos();
+    res.json({ count });
+  } catch (err) {
+    next(err);
+  }
+});
+```
+
+Interviews still ask this, because lots of running apps are on Express 4.
+
+## Common mistakes
+
+- **"Forgetting `next()` is harmless."** The request just **hangs**. A logger without `next()` printed `[log] GET /todos`, and the client got no answer at all until it gave up.
+- **"Sending a response ends the middleware."** It doesn't: the code keeps running. Without `return` before `res.status(401)…`, the API key check above still called `next()`, so **the delete ran anyway** for a user who wasn't allowed. Then the route's own reply failed with `Cannot set headers after they are sent to the client`, because a request gets only one response. Write `return res.status(…)…`.
+- **"Any function with `err` first handles errors."** It must have **four** arguments. With only `(err, req, res)`, Express treats it as a normal middleware, skips it for errors, and sends its own HTML error page instead. A request that reaches it as normal middleware breaks with `res.status is not a function`.
+- **"Middleware order doesn't matter."** `express.json()` after your routes means `req.body` is `undefined`. An error handler before your routes catches nothing.
+- **"`app.use` is the same as `app.get`."** `app.use('/admin', fn)` runs for **every method** and every path that **starts with** `/admin`. `app.get('/admin', fn)` runs only for GET requests to that path.
+
+## In the interview
+
+> "Middleware is a function that runs on a request before the route answers it. It gets the request, the response and a next function. It can add something to the request, like the logged-in user, and call next to pass it on, or it can send a response itself to stop it, like a 401. Express runs middleware in the order you add it, so the body parser goes first and the error handler goes last. An error handler is a middleware with four arguments, the error first, and Express jumps to it when something throws or calls next with an error. In Express 5, errors in async routes go there too. In Express 4 you have to catch them and pass them to next yourself."
+
+**Likely follow-up:** "What happens if a middleware never calls next and never sends a response?"
+
+**Answer:** "The request hangs. The client waits until it times out, because nothing ever answers it. That's why every middleware must do one of the two: call next, or send a response."
+
+**Likely follow-up:** "How would you write a middleware that times each request?"
+
+**Answer:** "Save the start time, then listen for the response's finish event and call next. The finish event fires once the response has been sent, after the route has run, so there I log the path, the status code and how long it took."
+
+```js
+app.use((req, res, next) => {
+  const start = Date.now();
+  res.on('finish', () => {
+    console.log(`[time] ${req.method} ${req.url} ${res.statusCode} ${Date.now() - start} ms`);
+  });
+  next();
+});
+```
+
+```text
+[time] GET /slow 200 138 ms
+GET /slow → 200 {"ok":true}
+```
+
+<Callout title="Remember this" type="success">
+  - Middleware is **`(req, res, next)`**: change the request and call **`next()`**, or **send a response** to stop it.
+  - Express runs middleware **in the order you add it**: **`express.json()` first**, the **error handler last**.
+  - **No `next()` and no response** = the request **hangs**.
+  - Use **`return res.status(…)`**: sending doesn't stop the code, and the next function may still run.
+  - An **error handler** has **four arguments**: `(err, req, res, next)`. Never send stack traces to users.
+  - **Express 5** sends errors in async routes to the error handler. **Express 4** needs `try/catch` and `next(err)`.
+</Callout>

@@ -11,6 +11,7 @@ import {
   Database,
   FileCode,
   GitBranch,
+  Hexagon,
   Globe,
   Network,
   type LucideIcon,
@@ -92,6 +93,12 @@ const TRACK_CARDS: { track: Track; title: string; icon: LucideIcon; iconClass: s
     icon: Database,
     iconClass: 'bg-emerald-500/10 text-emerald-700',
   },
+  {
+    track: 'node-express',
+    title: 'Node.js and Express',
+    icon: Hexagon,
+    iconClass: 'bg-lime-500/15 text-lime-700',
+  },
 ];
 
 /** A track's pages in sidebar order. Links to other places (the canvas, NeetCode) are left out. */
@@ -123,7 +130,7 @@ export default function HomePage() {
           </span>
         </h1>
         <p className="mx-auto mt-4 max-w-2xl text-fd-muted-foreground md:text-lg">
-          Eleven tracks, from data structures to AI engineering, each written for the interview, with a summary to
+          Twelve tracks, from data structures to AI engineering, each written for the interview, with a summary to
           remember at the end of every lesson. Your progress is saved in this browser, no sign-up needed.
         </p>
       </section>

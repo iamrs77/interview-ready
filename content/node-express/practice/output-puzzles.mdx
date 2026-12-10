@@ -1,0 +1,293 @@
+---
+title: "Node Output Puzzles"
+description: "The classic \"what prints first?\" questions about nextTick, promises, timers and setImmediate."
+icon: Puzzle
+---
+
+## How to solve these
+
+"What does this print?" is a favorite Node question. You don't need to remember every detail of the loop. Sort every line into a group, then print the groups in this order:
+
+1. **Sync code** (normal code that runs right away), top to bottom. This includes an `async` function up to its first `await`, and `emit()`.
+2. **All `process.nextTick` callbacks**, including ones added while this queue is being emptied.
+3. **All promise callbacks**: `.then`, and the code after an `await`.
+4. **The event loop**, which goes round and round: the **timers phase** (`setTimeout`), then the **poll phase** (I/O callbacks: a file read, a network reply), then the **check phase** (`setImmediate`), then the **close phase**, then timers again.
+
+After **every** callback in step 4, Node runs steps 2 and 3 again before moving on. The [Node Event Loop](../how-node-works/event-loop.mdx) page explains the phases. The puzzles that work the same in a browser (promises vs `setTimeout`, `async`/`await`) are on [Output: Event Loop](../../javascript/guess-the-output/output-event-loop.mdx).
+
+Every output below comes from real runs on Node 24, as CommonJS (a `.js` file with `require`). Only puzzle 5 changed order between runs.
+
+## The puzzles
+
+### 1. nextTick vs a promise
+
+```js
+console.log('start');
+
+setTimeout(() => console.log('timeout'), 0);
+Promise.resolve().then(() => console.log('promise'));
+process.nextTick(() => console.log('nextTick'));
+
+console.log('end');
+```
+
+**What prints?**
+
+```text
+start
+end
+nextTick
+promise
+timeout
+```
+
+- **Sync:** `start`, `end`. The other three lines only put callbacks in queues.
+- **nextTick queue:** `nextTick`. Node empties it first, even though it was added last.
+- **Promise queue:** `promise`.
+- **Event loop, timers:** `timeout`.
+
+A trap: the same code saved as an **ES module** (`.mjs`, or `"type": "module"`) printed `start`, `end`, `promise`, `nextTick`, `timeout`. In an ES module, Node runs your top-level code from inside the promise queue, so the promises queued there run first. Interviews almost always mean CommonJS.
+
+### 2. A nextTick inside a nextTick
+
+```js
+Promise.resolve().then(() => console.log('promise'));
+
+process.nextTick(() => {
+  console.log('tick 1');
+  process.nextTick(() => console.log('tick 3, added by tick 1'));
+});
+
+process.nextTick(() => console.log('tick 2'));
+```
+
+**What prints?**
+
+```text
+tick 1
+tick 2
+tick 3, added by tick 1
+promise
+```
+
+- **Sync:** nothing prints. The queues are now: nextTick `tick 1`, `tick 2`. Promises: `promise`.
+- **nextTick queue:** `tick 1` runs and adds `tick 3` to the **end** of the same queue, behind `tick 2`.
+- Node keeps going until the nextTick queue is **empty**: `tick 2`, then `tick 3`.
+- **Promise queue:** only now, `promise`.
+
+So a nextTick that always adds another nextTick would **starve** the app: promises, timers and I/O would never get a turn.
+
+### 3. A promise inside nextTick, a nextTick inside a promise
+
+```js
+process.nextTick(() => {
+  console.log('tick');
+  Promise.resolve().then(() => console.log('promise added by tick'));
+});
+
+Promise.resolve().then(() => {
+  console.log('promise');
+  process.nextTick(() => console.log('tick added by promise'));
+});
+```
+
+**What prints?**
+
+```text
+tick
+promise
+promise added by tick
+tick added by promise
+```
+
+- **nextTick queue first:** `tick`. It adds `promise added by tick` to the promise queue, **behind** `promise`.
+- **Promise queue:** `promise` runs and adds `tick added by promise` to the nextTick queue. But once the promise queue has started, it runs until it's **empty**: `promise added by tick`.
+- **nextTick queue again:** `tick added by promise`.
+
+The rule: each queue is emptied completely before Node switches. nextTick goes first only when Node **chooses** the next queue.
+
+### 4. async/await and nextTick
+
+```js
+async function saveTodo() {
+  console.log('save: start');
+  await null;
+  console.log('save: after await');
+}
+
+process.nextTick(() => console.log('nextTick'));
+saveTodo();
+Promise.resolve().then(() => console.log('promise'));
+console.log('end');
+```
+
+**What prints?**
+
+```text
+save: start
+end
+nextTick
+save: after await
+promise
+```
+
+- **Sync:** `saveTodo()` prints `save: start` right away: an `async` function runs like a normal one until its first `await`. Then `end`.
+- `await` puts the rest of `saveTodo` in the **promise queue**. The `.then` is queued **after** it.
+- **nextTick queue:** `nextTick`. It beats the code after `await`, because that code is a promise callback.
+- **Promise queue**, in order: `save: after await`, then `promise`.
+
+### 5. setTimeout vs setImmediate in the main script
+
+```js
+setTimeout(() => console.log('timeout'), 0);
+setImmediate(() => console.log('immediate'));
+```
+
+**What prints?** It's **not fixed**: either order. Both really happened:
+
+```text
+immediate
+timeout
+```
+
+```text
+timeout
+immediate
+```
+
+The order can change between runs, and how often each one wins depends on the machine; the point is that **both** happen. The right interview answer is "either order, it isn't fixed", and why:
+
+- `setTimeout(fn, 0)` really means **1 ms**: Node turns any delay below 1 into 1.
+- When the loop starts, it checks the timers. If 1 ms has already passed since the timer was set, `timeout` runs first.
+- If less than 1 ms has passed, the timer isn't due yet. The loop moves on to the poll phase, then to the check phase, so `immediate` runs first, and `timeout` on the next round.
+- How fast the script got there depends on the machine and what else it's doing, so the order changes from run to run.
+
+### 6. The same two, inside an I/O callback
+
+```js
+const fs = require('node:fs');
+
+fs.readFile(__filename, () => {
+  console.log('file read');
+  setTimeout(() => console.log('timeout'), 0);
+  setImmediate(() => console.log('immediate'));
+  process.nextTick(() => console.log('nextTick'));
+});
+```
+
+**What prints?**
+
+```text
+file read
+nextTick
+immediate
+timeout
+```
+
+- The `readFile` callback runs in the loop's **poll phase** (I/O). It prints `file read` and queues three callbacks.
+- When the callback ends, the **nextTick queue** runs: `nextTick`.
+- The phase right after poll is the **check phase**: `immediate`.
+- Only then does the loop go round to the **timers phase**: `timeout`.
+
+Inside an I/O callback, `setImmediate` **always** runs before `setTimeout(fn, 0)`.
+
+### 7. The same two, inside a timer
+
+```js
+setTimeout(() => {
+  console.log('timer 1');
+  setTimeout(() => console.log('timer 2'), 0);
+  setImmediate(() => console.log('immediate'));
+  Promise.resolve().then(() => console.log('promise'));
+}, 0);
+```
+
+**What prints?**
+
+```text
+timer 1
+promise
+immediate
+timer 2
+```
+
+- `timer 1` runs in the **timers phase**. When it ends, the promise queue runs: `promise`.
+- `timer 2` was set just now, so its 1 ms starts now. It isn't due in this timers phase.
+- The loop moves on, through the poll phase, to the **check phase**: `immediate`.
+- Next round, the timers phase: `timer 2`.
+
+### 8. emit is synchronous
+
+```js
+const EventEmitter = require('node:events');
+const todos = new EventEmitter();
+
+todos.on('added', (title) => console.log(`listener: ${title}`));
+
+console.log('before emit');
+todos.emit('added', 'Buy milk');
+console.log('after emit');
+```
+
+**What prints?**
+
+```text
+before emit
+listener: Buy milk
+after emit
+```
+
+`emit()` sounds like an event for later, but it isn't. It calls every listener **right away, in the order they were added**, like a normal function call. Nothing goes into a queue. A common wrong answer puts `after emit` before the listener.
+
+### 9. emit in a constructor
+
+```js
+const EventEmitter = require('node:events');
+
+class TodoStore extends EventEmitter {
+  constructor() {
+    super();
+    this.emit('ready');
+    process.nextTick(() => this.emit('loaded'));
+  }
+}
+
+const store = new TodoStore();
+store.on('ready', () => console.log('ready'));
+store.on('loaded', () => console.log('loaded'));
+console.log('store created');
+```
+
+**What prints?**
+
+```text
+store created
+loaded
+```
+
+- `new TodoStore()` runs the constructor. `this.emit('ready')` runs right away, as in puzzle 8, but nobody is listening yet. The event is **lost**, so `ready` never prints.
+- `process.nextTick` waits until the sync code is done.
+- **Sync:** both listeners are added, then `store created` prints.
+- **nextTick queue:** `emit('loaded')` runs, and now there's a listener: `loaded`.
+
+This is the fix the Node docs give: to emit from a constructor, wrap it in `process.nextTick`, so the caller has time to add listeners.
+
+## In the interview
+
+Sort the lines into groups out loud, then give the order, and keep track of what's waiting in each queue.
+
+> "I sort the lines into groups. Sync code runs first, top to bottom, and that includes an async function up to its first await, and emit. Then Node empties the process.nextTick queue, then the promise queue, which includes the code after an await. Then the event loop: the timers phase runs setTimeout, the poll phase runs I/O callbacks, then the check phase runs setImmediate. After every callback, the nextTick and promise queues are emptied again. One trap: setTimeout with zero against setImmediate in the main script can go either way. Inside an I/O callback, setImmediate always runs first."
+
+**Likely follow-up:** "process.nextTick or setImmediate: which one runs first, and why are the names confusing?"
+
+**Answer:** "process.nextTick runs first. It doesn't wait for the next turn of the loop at all: it runs as soon as the current code finishes, even before promises. setImmediate is the one that waits, for the check phase of the loop. The Node docs themselves say the names should really be swapped. In practice I'd use setImmediate to let I/O run, and nextTick only when something must happen right after the current code."
+
+<Callout title="Remember this" type="success">
+  - The order: **sync code → all nextTick → all promises → the loop** (timers → poll → check).
+  - A nextTick added by a nextTick still runs **before any promise**.
+  - Once the **promise queue** starts, it runs **until empty**: a nextTick added there waits.
+  - **setTimeout(0) vs setImmediate** in the main script: **either order**.
+  - Inside an **I/O callback** or a **timer**: **setImmediate first**, always.
+  - **emit()** is **synchronous**: the listeners run before the next line.
+  - In an **ES module**, the main script's **promises run before nextTick**.
+</Callout>

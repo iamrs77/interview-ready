@@ -1,0 +1,270 @@
+---
+title: "Streams and Buffers"
+description: "Handling big data a piece at a time: the four kinds of stream, pipe, pipeline and backpressure."
+icon: Waves
+---
+
+## The idea
+
+A **Buffer** is a box of raw **bytes**: the data of a file or a network message before it's turned into text. A **stream** is data that arrives **a piece at a time**. Each piece is called a **chunk**, and each chunk is a Buffer.
+
+Think of moving water. `fs.readFile` is a **bucket**: you wait until it's full, and you need a bucket as big as all the water. A stream is a **garden hose**: the water flows through as it comes, and the hose never holds much at once. If the far end can't take the water fast enough, you turn the tap down. That's called **backpressure**.
+
+Interviews ask this as a coding task, "read a 5 GB file without running out of memory", and as concept questions: what a Buffer is, the four kinds of stream, `pipe` vs `pipeline`, and backpressure.
+
+## How it works
+
+### Buffers: raw bytes
+
+```js
+const buf = Buffer.from('Buy café', 'utf8'); // text -> bytes
+
+console.log(buf);                    // the bytes, shown in hex
+console.log(buf.length);             // how many bytes
+console.log('Buy café'.length);      // how many characters
+console.log(buf.toString('utf8'));   // bytes -> text again
+console.log(buf.toString('base64')); // the same bytes as base64 text
+```
+
+```text
+<Buffer 42 75 79 20 63 61 66 c3 a9>
+9
+8
+Buy café
+QnV5IGNhZsOp
+```
+
+The first line shows each byte in **hex** (base 16: digits 0–9, then a–f), so `42` is the letter `B`. `buf.length` counts **bytes**, not characters: `é` takes 2 bytes, so 8 characters became 9 bytes. An **encoding** is the rule for turning bytes into text and back. `utf8` is the default. `base64` and `hex` write any bytes as plain text, which is handy for putting binary data (an image, a hash) into JSON. Files and network data reach you as Buffers. Call `.toString()` to get text.
+
+### Why streams: memory
+
+The test file is a **253 MB** CSV (a text file with one row per line, and commas between the values) with 10 million to-dos, like `1,Buy milk,false`. The task: count the done ones.
+
+With `readFile`, the whole file goes into memory first:
+
+```js
+const fs = require('node:fs');
+
+async function main() {
+  // Read the whole 253 MB file into memory at once.
+  const text = await fs.promises.readFile('todos-big.csv', 'utf8');
+
+  let done = 0;
+  for (const line of text.split('\n')) {
+    if (line.endsWith(',true')) done++;
+  }
+
+  const memory = Math.round(process.memoryUsage().rss / 1024 / 1024);
+  console.log(`${done} to-dos are done, memory used: ${memory} MB`);
+}
+
+main();
+```
+
+```text
+3333333 to-dos are done, memory used: 1079 MB
+```
+
+With a stream, `fs.createReadStream` reads the file a chunk at a time, and `readline` (built into Node) cuts the chunks into lines. Only the start of `main` changes:
+
+```js
+const readline = require('node:readline');
+
+async function main() {
+  // Read the file a piece at a time, and split the pieces into lines.
+  const lines = readline.createInterface({ input: fs.createReadStream('todos-big.csv') });
+
+  let done = 0;
+  for await (const line of lines) {
+    if (line.endsWith(',true')) done++;
+  }
+  // ...the same two lines that print the result
+}
+```
+
+```text
+3333333 to-dos are done, memory used: 107 MB
+```
+
+The same answer, but `readFile` used **about 1 GB** of memory and the stream **about 110 MB**. The numbers depend on the machine, and Node alone uses about 50 MB. `readFile` held the bytes, the same data as one huge string, and 10 million small strings from `split`. The stream holds only a chunk or two at a time, so its memory doesn't grow with the file.
+
+`readFile` also has hard limits. Read as text (`'utf8'`, as above), it fails at about **512 MB**, the longest string Node can make: a 600 MB file failed. Read as raw bytes (no encoding), it fails over **2 GiB**: a 3 GB file failed. Node printed:
+
+```text
+RangeError: Invalid string length
+RangeError [ERR_FS_FILE_TOO_LARGE]: File size (3221225472) is greater than 2 GiB
+```
+
+### The four kinds of stream
+
+| Kind | What it does | Examples |
+| --- | --- | --- |
+| **Readable** | You read data from it | `fs.createReadStream`, `req` in a server, `process.stdin` |
+| **Writable** | You write data to it | `fs.createWriteStream`, `res` in a server, `process.stdout` |
+| **Duplex** | Both, in two separate directions | A network connection (a socket): you send and receive |
+| **Transform** | A duplex that changes the data passing through | `zlib.createGzip()`, which compresses |
+
+In an HTTP server, the request `req` is a readable stream and the response `res` is a writable one. Streams tell you what's happening with events: `'data'` and `'end'` on a readable, `'finish'` and `'drain'` on a writable, and `'error'` on both.
+
+A common coding ask: write your own transform. This one turns text to upper case as it flows through (run as `echo "buy milk" | node upper.js`):
+
+```js
+const { Transform } = require('node:stream');
+const { pipeline } = require('node:stream/promises');
+
+const upper = new Transform({
+  transform(chunk, encoding, callback) {
+    callback(null, chunk.toString().toUpperCase()); // null means "no error"
+  },
+});
+
+pipeline(process.stdin, upper, process.stdout).catch(console.error);
+```
+
+```text
+BUY MILK
+```
+
+Node calls `transform` once for each chunk, and `callback` passes the changed chunk on. `pipeline` connects the streams: more on it next.
+
+### pipe vs pipeline
+
+Both connect streams: data flows from a readable, through any transforms, into a writable. The difference is **errors**. Here's `.pipe()` with a file that doesn't exist:
+
+```js
+const fs = require('node:fs');
+const zlib = require('node:zlib');
+
+fs.createReadStream('missing.csv') // this file doesn't exist
+  .pipe(zlib.createGzip())
+  .pipe(fs.createWriteStream('todos.csv.gz'));
+```
+
+```text
+      throw er; // Unhandled 'error' event
+      ^
+
+Error: ENOENT: no such file or directory, open '…\missing.csv'
+```
+
+The **whole process crashed**. `.pipe()` doesn't pass errors along, so every stream needs its own `'error'` listener. Even with listeners, when one stream fails, `.pipe()` doesn't close the others. In a test, after the read failed, the gzip and file streams were still open: on a server, that slowly leaks open files.
+
+`pipeline` fixes both. You catch every error in one place, and when one stream fails, it **closes all of them**:
+
+```js
+const fs = require('node:fs');
+const zlib = require('node:zlib');
+const { pipeline } = require('node:stream/promises');
+
+async function gzipFile(from, to) {
+  try {
+    await pipeline(fs.createReadStream(from), zlib.createGzip(), fs.createWriteStream(to));
+    console.log(`[done] ${from} -> ${to}`);
+  } catch (err) {
+    console.log(`[failed] ${err.code}`);
+  }
+}
+
+gzipFile('todos-big.csv', 'todos-big.csv.gz').then(() => gzipFile('missing.csv', 'missing.csv.gz'));
+```
+
+```text
+[done] todos-big.csv -> todos-big.csv.gz
+[failed] ENOENT
+```
+
+The 253 MB file became 26 MB. `ENOENT` is Node's code for "no such file". Always use `pipeline`: from `node:stream/promises` with `await`, as here, or from `node:stream` with a callback.
+
+### Backpressure
+
+The reader is often faster than the writer: a disk reads quickly, while a user on a slow phone downloads slowly. Each writable stream keeps a small buffer in memory. `write()` adds your data to it and returns **`true`** ("fine, keep going") or **`false`** ("my buffer is full, stop"). The limit is called the **highWaterMark**: 64 KB by default (16 KB on Windows).
+
+When the buffer has been written out, the stream emits **`'drain'`**: "go on". Here's what happens if you ignore `false`:
+
+```js
+const out = fs.createWriteStream('copy.csv');
+
+for (let i = 1; i <= 3_000_000; i++) {
+  out.write(`${i},Buy milk,false\n`); // ignores what write() returns
+}
+
+const waiting = Math.round(out.writableLength / 1024 / 1024);
+const memory = Math.round(process.memoryUsage().rss / 1024 / 1024);
+console.log(`waiting in memory: ${waiting} MB, process memory: ${memory} MB`);
+out.end();
+```
+
+```text
+waiting in memory: 65 MB, process memory: 752 MB
+```
+
+All 3 million lines piled up in memory, waiting for the disk: 65 MB of text made the process use about 750 MB. With more data or a slower writer, the server runs out of memory. The fix: inside an `async` function, wait for `'drain'` whenever `write()` says `false`. The same script with this loop:
+
+```js
+const { once } = require('node:events');
+
+for (let i = 1; i <= 3_000_000; i++) {
+  const ok = out.write(`${i},Buy milk,false\n`);
+  if (!ok) await once(out, 'drain'); // the buffer is full: wait until it empties
+}
+```
+
+```text
+waiting in memory: 0 MB, process memory: 105 MB
+```
+
+About 105 MB. You only write this loop when **you** call `write()`. `pipe` and `pipeline` do it for you: they pause the reader when `write()` returns `false` and resume it on `'drain'`.
+
+### Streaming a file as an Express response
+
+`res` is a writable stream, so a big file can go straight to the user (Express is section 3; the error handler is on [Middleware](../express/middleware.mdx)). [The example app](../index.mdx#the-example-app), plus:
+
+```js
+const fs = require('node:fs');
+const { pipeline } = require('node:stream/promises');
+
+app.get('/export', async (req, res) => {
+  res.type('text/csv');
+  await pipeline(fs.createReadStream('todos-big.csv'), res);
+});
+```
+
+```text
+[memory] /export: server peak 104 MB
+GET /export → 200 (all 253 MB, Transfer-Encoding: chunked)
+```
+
+A small measuring middleware (not shown) printed the `[memory]` line: the server peaked at about 100 MB (it started at 56 MB). The same route with `res.send(await fs.promises.readFile(…))` peaked at about 310 MB, and that grows with every user downloading at the same time. **Chunked** means the response is sent in pieces, without saying the total size first.
+
+One trap: if a stream fails, `pipeline` closes `res` as well. With the file missing, the user got no status at all, not a 500 (curl said `Empty reply from server`). And if a read fails halfway, the 200 has already been sent and can't be changed.
+
+For a plain file, use `res.sendFile(path.join(__dirname, 'todos-big.csv'))` (`path` is `require('node:path')`). It needs a full path: with just `'todos-big.csv'` it answered 500. It streams the file, sets the size, and sends a missing file to your error handler as a 404.
+
+## Common mistakes
+
+- **"`readFile` is fine for any file."** A 253 MB file took about 1 GB of memory. Read as text, a file over about 512 MB fails; as raw bytes, over 2 GiB. Use a stream.
+- **"`.pipe()` handles errors."** It doesn't pass them on or close the other streams. One unhandled stream error **crashed the process**. Use `pipeline`.
+- **"I can ignore what `write()` returns."** The data piles up in memory: 65 MB of waiting lines made the process use 750 MB. Wait for `'drain'`.
+- **"Each chunk is one line."** A chunk is a block of bytes (64 KB at a time from a file) and can end in the middle of a line, or even of a character. Use `readline` to get lines.
+- **"If the stream fails, I'll send a 500."** Once streaming starts, the 200 is already sent. Catch a missing file before you start, or use `res.sendFile`.
+
+## In the interview
+
+> "A Buffer is raw bytes, like the contents of a file or a network message before you turn it into text. A stream handles data in chunks, so memory stays small and flat however big the data is, while readFile loads the whole thing at once. There are four kinds: readable, writable, duplex, which is both, and transform, which changes data as it passes through, like gzip. I connect them with pipeline, not pipe, because pipeline sends every error to one place and closes all the streams when one fails. Streams also handle backpressure: when a writable's buffer is full, write returns false, and the reader pauses until the drain event."
+
+**Likely follow-up:** "How would you count the lines in a 5 GB file?"
+
+**Answer:** "I'd use fs.createReadStream with readline, and a for await loop over the lines. Memory stays about the same whatever the file size. readFile can't even read it: it fails at about 512 MB as text and over 2 GiB as raw bytes, and well before that it uses several times the file's size in memory."
+
+**Likely follow-up:** "What happens if you ignore backpressure?"
+
+**Answer:** "Everything the writer can't keep up with waits in memory. If the reader is faster, for example a disk feeding a slow network client, memory keeps growing until the server runs out. So when write returns false, I stop and wait for the drain event, or I let pipeline do it for me."
+
+<Callout title="Remember this" type="success">
+  - A **Buffer** is raw **bytes**: `length` counts bytes, not characters. Encodings: **utf8**, base64, hex.
+  - A **stream** handles data in **chunks**, so memory stays flat. `readFile` loads it all, and fails on big files (about **512 MB** as text, **2 GiB** as bytes).
+  - Four kinds: **readable, writable, duplex, transform**. In a server, `req` is readable and `res` is writable.
+  - Use **`pipeline`**, not `pipe`: one place for errors, and it **closes every stream** when one fails.
+  - **Backpressure:** `write()` returns **false** when the buffer is full; wait for **`'drain'`**. `pipe` and `pipeline` do it for you.
+  - A big file in Express: **`pipeline(fs.createReadStream(file), res)`**, or **`res.sendFile`** with a full path.
+</Callout>

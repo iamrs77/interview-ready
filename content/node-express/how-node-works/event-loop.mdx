@@ -1,0 +1,216 @@
+---
+title: "The Node Event Loop"
+description: "The phases of the loop, nextTick vs promises vs setTimeout vs setImmediate, and the thread pool."
+icon: RefreshCw
+---
+
+## The idea
+
+Node runs your JavaScript on **one thread**. When your code reads a file or sets a timer, Node hands the waiting to the operating system (or a helper thread) and moves on. When the work is done, its **callback** (the function you passed in) waits for its turn. The **event loop** decides whose turn it is.
+
+Think of a **bus on a round route** with the same stops, always in the same order. At the "timers" stop it picks up timers whose time is up. At the "poll" stop it picks up finished file reads and network data. At the "check" stop it picks up `setImmediate` callbacks. Then it goes round again. And between any two passengers, two **VIP lines** board first: `process.nextTick` callbacks, then promise callbacks.
+
+The general idea (one thread, promise callbacks before timers) is the same as in the browser: see [the JavaScript event loop](../../javascript/async/event-loop.mdx). This page is what's special about Node, and what Node interviews ask: the **phases**, **`process.nextTick` vs `setImmediate`**, **`setTimeout` vs `setImmediate`**, and the **thread pool**.
+
+## How it works
+
+### The phases, in plain words
+
+Each lap of the loop goes through these phases, in this order (this is the list in the Node docs). **I/O** means input and output: reading files, talking over the network.
+
+| Phase | What runs there |
+| --- | --- |
+| **timers** | `setTimeout` and `setInterval` callbacks whose time is up |
+| pending callbacks | A few system callbacks held over from the last lap, like some network errors |
+| idle, prepare | Node's own housekeeping, none of your code |
+| **poll** | Callbacks for finished I/O: a file was read, a request or data arrived. With nothing to do, the loop **waits here** |
+| **check** | `setImmediate` callbacks (`setImmediate(fn)` means "run `fn` in this phase") |
+| **close** | `'close'` events, like `socket.on('close', …)` |
+
+For interviews, remember the four in bold: the **timers phase → poll phase (I/O) → check phase (`setImmediate`) → close phase**, then round again. When nothing is left to wait for (no timers, no open server, no I/O), the loop stops and the process exits.
+
+```mermaid
+flowchart LR
+  T["timers<br/>setTimeout, setInterval"]:::service --> P["poll<br/>finished I/O<br/>(waits here)"]:::service
+  P --> C["check<br/>setImmediate"]:::service
+  C --> X["close<br/>'close' events"]:::service
+  X --> T
+```
+
+### process.nextTick and promises jump the line
+
+Two queues are **not** phases. Node empties them after your main script, and again **after every single callback**, before the loop moves on:
+
+1. The **nextTick queue**: `process.nextTick(fn)` callbacks. It means "run `fn` as soon as the current code is done".
+2. The **promise queue** (microtasks): `.then` callbacks and the code after `await`.
+
+```js
+console.log('1. script start');
+
+setImmediate(() => console.log('5. setImmediate'));
+
+Promise.resolve().then(() => console.log('4. promise'));
+
+process.nextTick(() => console.log('3. nextTick'));
+
+console.log('2. script end');
+```
+
+```text
+1. script start
+2. script end
+3. nextTick
+4. promise
+5. setImmediate
+```
+
+The plain code runs first, then the nextTick queue, then the promise queue. `setImmediate` waits for the **check** phase of the loop.
+
+Two exceptions, both shown on [Node Output Puzzles](../practice/output-puzzles.mdx): a nextTick added inside a promise callback waits until the promise queue is empty (puzzle 3), and in an **ES module** (a `.mjs` file, or `"type": "module"` in package.json) the promise ran before the nextTick (puzzle 1).
+
+### setTimeout vs setImmediate
+
+The classic question: `setTimeout(fn, 0)` or `setImmediate(fn)`, which runs first? It depends on **where** you call them.
+
+**In the main script, the order is not fixed:**
+
+```js
+setTimeout(() => console.log('timeout'), 0);
+setImmediate(() => console.log('immediate'));
+```
+
+The order changed between runs: sometimes `immediate` printed first, sometimes `timeout`.
+
+Why: a 0 ms timer really waits 1 ms. When the loop starts its first lap, it checks the timers. If 1 ms has already passed, the timer runs first. If not, the loop moves on, and `setImmediate` runs in the check phase before the timer gets another chance. How fast the process starts decides it, so the order can change between runs.
+
+A timer's delay is a **minimum**, not an exact time: the callback runs at the first timers phase after the delay has passed, and a busy thread makes it later.
+
+**Inside an I/O callback, `setImmediate` always wins:**
+
+```js
+const fs = require('node:fs');
+
+fs.readFile(__filename, () => {
+  // We are inside an I/O callback now (the poll phase).
+  setTimeout(() => console.log('timeout'), 0);
+  setImmediate(() => console.log('immediate'));
+});
+```
+
+```text
+immediate
+timeout
+```
+
+The file callback runs in the **poll** phase. The next phase is **check**, so `setImmediate` runs right away. The timer has to wait for the **timers** phase of the next lap.
+
+### process.nextTick vs setImmediate
+
+| | `process.nextTick(fn)` | `setImmediate(fn)` |
+| --- | --- | --- |
+| Runs | Right after the current callback, usually before promises, and before the loop moves on | In the check phase, after this lap's I/O |
+| Can it block I/O? | Yes, if it keeps queueing more nextTicks | No: the loop goes round between them |
+
+The names are backwards, and Node's docs say so: "In essence, the names should be swapped." `nextTick` runs sooner than `setImmediate`. The docs recommend `setImmediate` in all cases, because it's easier to reason about.
+
+### Don't starve the loop
+
+**Starving** the loop means keeping it so busy that timers and I/O never get their turn. A nextTick that always queues another one does exactly that:
+
+```js
+const start = Date.now();
+
+setTimeout(() => console.log(`timer ran after ${Date.now() - start} ms`), 0);
+
+let count = 0;
+function again() {
+  count++;
+  if (count < 10_000_000) process.nextTick(again); // queue one more, every time
+}
+process.nextTick(again);
+```
+
+```text
+timer ran after 408 ms
+```
+
+The 0 ms timer waited about 0.4 seconds (it depends on the machine). The loop can't reach the timers phase while the nextTick queue keeps refilling. With `setImmediate` in both places instead, the timer ran almost at once: each `setImmediate` waits for the next lap, so the timer gets its turn.
+
+The same is true of any long work on the main thread: a big loop, `JSON.parse` on huge data, `fs.readFileSync` in a request handler. While it runs, every other request waits. The fix is on [Scaling Node](./scaling-node.mdx).
+
+### The thread pool
+
+Your JavaScript runs on one thread, but Node is not one thread in total. **libuv**, the C library that runs the event loop, keeps a **thread pool**: **4 threads** by default, for slow work that the operating system can't do in the background.
+
+| Uses the thread pool | Doesn't use it |
+| --- | --- |
+| `fs`: reading and writing files | Network: HTTP requests, database connections |
+| `dns.lookup`: turning a host name into an IP address | Timers |
+| Some `crypto`: `pbkdf2`, `scrypt`, `randomBytes` | Your own JavaScript (it runs on the main thread) |
+| `zlib`: compressing data | |
+
+The network doesn't need the pool: the operating system itself tells Node "data arrived", and Node picks it up in the poll phase. That is why one Node thread can serve thousands of connections.
+
+Here, 8 password hashes start at the same moment. `crypto.pbkdf2` is a password-hashing function that is slow on purpose:
+
+```js
+const crypto = require('node:crypto');
+
+const start = Date.now();
+
+// Hash 8 passwords at once. pbkdf2 is slow on purpose, and it runs in the thread pool.
+for (let i = 1; i <= 8; i++) {
+  crypto.pbkdf2('secret123', 'salt', 1_000_000, 64, 'sha512', () => {
+    console.log(`hash ${i} done after ${Date.now() - start} ms`);
+  });
+}
+```
+
+```text
+hash 2 done after 585 ms
+hash 3 done after 619 ms
+hash 4 done after 671 ms
+hash 1 done after 696 ms
+hash 5 done after 1231 ms
+hash 6 done after 1249 ms
+hash 7 done after 1296 ms
+hash 8 done after 1311 ms
+```
+
+Two waves. The 4 threads took four hashes, which finished after about 0.6 seconds. The other four waited for a free thread and finished after about 1.3 seconds (the times depend on the machine). The order inside each wave changed between runs.
+
+You can change the pool size with `UV_THREADPOOL_SIZE`. It's an **environment variable**: a named setting the operating system hands to a program when it starts. So set it **before** Node starts (in a macOS or Linux terminal, or Git Bash):
+
+```bash
+UV_THREADPOOL_SIZE=8 node hash.js
+```
+
+With `UV_THREADPOOL_SIZE=8`, all 8 finished in one wave, after about 1 second. This machine has 20 logical CPUs (it can run 20 threads at the same time), so 8 threads really ran together. More threads than CPUs doesn't make CPU work any faster.
+
+## Common mistakes
+
+- **"`process.nextTick` runs on the next lap of the loop."** It runs right after the current callback, usually before promises, and before the loop moves on. `setImmediate` is the one that waits for the next lap.
+- **"`setTimeout(fn, 0)` always runs before `setImmediate`."** In the main script the order changed between runs. Only inside an I/O callback is it fixed, and there `setImmediate` comes **first**.
+- **"All async work uses the thread pool."** Only `fs`, `dns.lookup`, some `crypto` and `zlib`. Network I/O doesn't use it at all.
+- **"The thread pool only matters for crypto."** It's shared. While four long hashes fill the 4 threads, even a tiny `fs.readFile` waits for a free thread. Timers and the network don't wait: they don't use the pool.
+- **"A nextTick loop is a good way to split up long work."** It starves the loop: timers and I/O wait until the queue is empty. Use `setImmediate`.
+
+## In the interview
+
+> "Node's event loop goes round in phases, in the same order every lap. The timers phase runs setTimeout and setInterval callbacks whose time is up. The poll phase runs callbacks for finished I/O, like a file read or an incoming request, and waits there when there's nothing to do. The check phase runs setImmediate callbacks, and the close phase runs close events. After every callback, Node empties the process.nextTick queue first, then the promise queue. Work the operating system can't do in the background, like file system calls, some crypto and zlib, runs on libuv's thread pool, which has four threads by default. Network I/O doesn't need the pool."
+
+**Likely follow-up:** "setTimeout with 0 or setImmediate: which runs first?"
+
+**Answer:** "It depends where you call them. In the main script it isn't fixed: it depends on whether a millisecond has passed when the loop starts, so the order can change between runs. Inside an I/O callback, setImmediate always runs first, because the loop is in the poll phase and the check phase comes right after it. The timer waits for the next lap."
+
+**Likely follow-up:** "What's the difference between process.nextTick and setImmediate?"
+
+**Answer:** "process.nextTick runs right after the current operation, usually before promises, and before the loop continues. setImmediate runs in the check phase, after I/O. A nextTick that keeps queueing more nextTicks starves the loop, so timers and I/O never run. The Node docs even say the names should be swapped, and they recommend setImmediate."
+
+<Callout title="Remember this" type="success">
+  - The main phases: **timers → poll → check → close**, then round again.
+  - After every callback: the **nextTick queue first, then promises**.
+  - **setTimeout(0) vs setImmediate:** not fixed in the main script; **setImmediate first** inside an I/O callback.
+  - **nextTick** runs before the loop moves on. Endless nextTicks **starve** timers and I/O. Prefer **setImmediate**.
+  - The **thread pool** has **4 threads** by default (`UV_THREADPOOL_SIZE`): **fs, dns.lookup, crypto, zlib**. The **network doesn't use it**.
+</Callout>

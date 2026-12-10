@@ -1,0 +1,262 @@
+---
+title: "Building a REST API"
+description: "A CRUD API with routes, controllers and services, validation, errors, pagination and tests."
+icon: Server
+---
+
+## The idea
+
+A **REST API** gives each kind of thing (a **resource**, like to-dos) its own URL, and the HTTP method says what to do with it: GET reads, POST creates, PUT and PATCH change, DELETE removes. Those four jobs are called **CRUD**: Create, Read, Update, Delete. (The theory is in [REST APIs](../../system-design/foundations/rest-apis.mdx).)
+
+Think of a restaurant. The **host** sends you to the right table, the **waiter** takes your order and brings the plate, and the **kitchen** cooks. The kitchen never talks to customers, so it can change its stove without the waiter noticing. A good Express API has the same three layers: **routes**, **controllers** and **services**.
+
+"Build a small REST API" is the most common Node coding round. Interviewers watch for the right methods and status codes, input checks, the error cases, a clean structure and a test or two. This page builds all of that on the [to-do list API](../index.mdx#the-example-app).
+
+## How it works
+
+### The folders
+
+```text
+todo-api/
+├── app.js                  makes the app: middleware, routes, error handlers
+├── server.js               starts it: app.listen(3000)
+├── routes/todos.js         which URL goes to which controller function
+├── controllers/todos.js    reads req, checks the input, sends res
+├── services/todos.js       the data work: no req, no res
+└── test/todos.test.js      the tests
+```
+
+Each file has one job. The **controller** speaks HTTP: it reads `req` and picks the status code. The **service** only works with data, so it's the one file that changes when the array in memory becomes a real database. (A database call is async, so the controllers then just `await` the service.) `app.js` builds the app but doesn't start it, so the tests can load it (more on that below).
+
+### The routes: the whole API at a glance
+
+```js
+// routes/todos.js
+const router = require('express').Router();
+const todos = require('../controllers/todos');
+
+router.get('/', todos.list);
+router.get('/:id', todos.get);
+router.post('/', todos.create);
+router.put('/:id', todos.replace);
+router.patch('/:id', todos.update);
+router.delete('/:id', todos.remove);
+
+module.exports = router;
+```
+
+`app.js` mounts it with `app.use('/todos', todosRouter)` (see [Express Basics](./express-basics.mdx)).
+
+| Request | What it does | Success | Errors |
+| --- | --- | --- | --- |
+| `GET /todos?page=1&limit=10` | One page of the list | 200 | 400 bad page or limit |
+| `GET /todos/:id` | One to-do | 200 | 404 |
+| `POST /todos` | Create a to-do | 201 | 400 |
+| `PUT /todos/:id` | Replace the whole to-do | 200 | 400, 404 |
+| `PATCH /todos/:id` | Change some fields | 200 | 400, 404 |
+| `DELETE /todos/:id` | Delete it | 204 | 404 |
+
+### The controller and the service
+
+The controller turns a request into a call to the service, then picks the status code. The service is plain functions over the array (`create`, `remove`, …) that return data and know nothing about HTTP.
+
+```js
+// controllers/todos.js
+const service = require('../services/todos');
+
+function create(req, res) {
+  const error = validateTodo(req.body, { partial: false }); // shown below
+  if (error) return res.status(400).json({ error });
+  const todo = service.create({ title: req.body.title, done: req.body.done ?? false });
+  res.status(201).json(todo);
+}
+
+function remove(req, res) {
+  const removed = service.remove(Number(req.params.id)); // params are strings
+  if (!removed) return res.status(404).json({ error: 'To-do not found' });
+  res.sendStatus(204); // done, and nothing to send back
+}
+```
+
+A full round of CRUD. The POST sent `{"title":"Walk the dog"}` and the PATCH sent `{"done":true}`:
+
+```text
+GET /todos/1 → 200 {"id":1,"title":"Buy milk","done":false}
+POST /todos → 201 {"id":4,"title":"Walk the dog","done":false}
+PATCH /todos/4 → 200 {"id":4,"title":"Walk the dog","done":true}
+DELETE /todos/3 → 204
+DELETE /todos/3 → 404 {"error":"To-do not found"}
+GET /todos/3 → 404 {"error":"To-do not found"}
+```
+
+The DELETE answered **204 No Content**: it worked, and there's no body. The second DELETE found nothing, so it got a 404.
+
+### PUT vs PATCH
+
+**PUT replaces** the whole to-do with what you send. **PATCH changes** only the fields you send. Both controllers check the body first, and send a 404 if the to-do doesn't exist. The line that differs:
+
+```js
+// PUT (replace): a field you leave out goes back to its default
+service.replace(id, { title: req.body.title, done: req.body.done ?? false });
+
+// PATCH (update): the service skips fields that are undefined
+service.update(id, { title: req.body.title, done: req.body.done });
+```
+
+To-do 2 is done. The PATCH and both PUTs sent the **same** body, `{"title":"Book a dentist visit for Friday"}`:
+
+```text
+GET /todos/2 → 200 {"id":2,"title":"Book a dentist visit","done":true}
+PATCH /todos/2 → 200 {"id":2,"title":"Book a dentist visit for Friday","done":true}
+PUT /todos/2 → 200 {"id":2,"title":"Book a dentist visit for Friday","done":false}
+PUT /todos/2 → 200 {"id":2,"title":"Book a dentist visit for Friday","done":false}
+```
+
+The PATCH kept `done: true`. The PUT didn't send `done`, so the to-do was replaced with the default, `false`. Sending the PUT a second time changed nothing: PUT is **idempotent**, meaning sending it twice has the same effect as once, so a client can safely retry it.
+
+GET and DELETE are idempotent too (the second DELETE above got a 404, but the effect is the same: to-do 3 is gone). **POST is not**: two identical POSTs made two to-dos, ids 4 and 5.
+
+### Validating input by hand
+
+**Never trust the client.** The body can be missing, empty, or the wrong type. Check it before you save anything:
+
+```js
+// Returns an error message, or null if the to-do is fine.
+// partial: true for PATCH, where every field is optional.
+function validateTodo(body, { partial }) {
+  if (!body || typeof body !== 'object') return 'Send a JSON body';
+  const { title, done } = body;
+  if (partial && title === undefined && done === undefined) return 'Send title, done or both';
+  if (!partial || title !== undefined) { // title is required for POST and PUT, optional for PATCH
+    if (typeof title !== 'string' || title.trim() === '') return 'title must be a non-empty string';
+    if (title.length > 200) return 'title must be 200 characters or fewer';
+  }
+  if (done !== undefined && typeof done !== 'boolean') return 'done must be true or false';
+  return null;
+}
+```
+
+The first POST sent no body. The next ones sent `{"title":""}`, then `{"title":"Walk the dog","done":"yes"}`, and the PATCH sent `{}`:
+
+```text
+POST /todos → 400 {"error":"Send a JSON body"}
+POST /todos → 400 {"error":"title must be a non-empty string"}
+POST /todos → 400 {"error":"done must be true or false"}
+PATCH /todos/1 → 400 {"error":"Send title, done or both"}
+```
+
+Each 400 says **what to fix**. Check the **type**, not just that a value is there: `"yes"` is not `true`. And copy only the fields you allow into the to-do, never the whole `req.body` (see the mistakes below).
+
+In real projects, a library like **zod**, **joi** or **express-validator** writes these checks for you from a description of the data. In an interview, writing them by hand shows you know what to check.
+
+Some errors never reach a controller. The handlers for them come from [Middleware](./middleware.mdx) and sit at the end of `app.js`:
+
+- **Broken JSON → 400.** The first request below sent `{"title": "Walk the dog"` with no closing `}`, so `express.json()` passed a 400 error to the error handler.
+- **An unknown path → 404.** The second asked for `/todo`, which has no route, so the 404 handler answered.
+- **Anything else → 500.** The error handler turns any other error into a 500 that says only "Something went wrong".
+
+```text
+POST /todos → 400 {"error":"Expected ',' or '}' after property value in JSON at position 24 (line 1 column 25)"}
+GET /todo → 404 {"error":"Nothing at GET /todo"}
+```
+
+### Pagination: one page at a time
+
+A list can grow to millions of rows, so never send it all at once. The client asks for a page with `?page=2&limit=2`:
+
+```js
+// controller: read and check page and limit (query values are strings)
+function list(req, res) {
+  const page = Number(req.query.page ?? 1);
+  const limit = Number(req.query.limit ?? 10);
+  if (!Number.isInteger(page) || page < 1) {
+    return res.status(400).json({ error: 'page must be a whole number, 1 or more' });
+  }
+  if (!Number.isInteger(limit) || limit < 1 || limit > 100) {
+    return res.status(400).json({ error: 'limit must be a whole number from 1 to 100' });
+  }
+  res.json(service.list({ page, limit }));
+}
+
+// service: with a database, this is LIMIT and OFFSET in the query
+function list({ page, limit }) {
+  const start = (page - 1) * limit;
+  return { data: todos.slice(start, start + limit), page, limit, total: todos.length };
+}
+```
+
+```text
+GET /todos?page=1&limit=2 → 200 {"data":[{"id":1,"title":"Buy milk","done":false},{"id":2,"title":"Book a dentist visit","done":true}],"page":1,"limit":2,"total":3}
+GET /todos?page=2&limit=2 → 200 {"data":[{"id":3,"title":"Pay rent","done":false}],"page":2,"limit":2,"total":3}
+GET /todos?page=3&limit=2 → 200 {"data":[],"page":3,"limit":2,"total":3}
+GET /todos?limit=500 → 400 {"error":"limit must be a whole number from 1 to 100"}
+GET /todos?page=abc → 400 {"error":"page must be a whole number, 1 or more"}
+```
+
+So `GET /todos` now returns an object, `{ data, page, limit, total }`, not the plain array from [Start Here](../index.mdx#the-example-app). That leaves room for `page` and `total`: the client uses `total` to know how many pages there are. The **maximum limit** stops one request from asking for everything. For very big or fast-changing lists, APIs use a **cursor** (a marker for where the last page ended) instead of a page number: see [API Pagination and Versioning](../../system-design/advanced-components/api-pagination-versioning.mdx).
+
+### Testing with Supertest
+
+**Supertest** sends real HTTP requests to your app, without you starting a server. **`node:test`** is Node's built-in test runner. Two tests, one for an error case and one where everything works:
+
+```js
+// test/todos.test.js
+const { test } = require('node:test');
+const assert = require('node:assert/strict');
+const request = require('supertest');
+const app = require('../app');
+
+test('POST /todos with no title returns 400', async () => {
+  const res = await request(app).post('/todos').send({ done: true });
+  assert.equal(res.status, 400);
+  assert.equal(res.body.error, 'title must be a non-empty string');
+});
+
+test('POST /todos creates a to-do you can then GET', async () => {
+  const created = await request(app).post('/todos').send({ title: 'Walk the dog' });
+  assert.equal(created.status, 201);
+  const res = await request(app).get(`/todos/${created.body.id}`);
+  assert.equal(res.body.title, 'Walk the dog');
+});
+```
+
+```text
+✔ POST /todos with no title returns 400 (45.4567ms)
+✔ POST /todos creates a to-do you can then GET (6.767ms)
+…
+ℹ pass 2
+ℹ fail 0
+…
+```
+
+That's the output of `node --test` (some summary lines cut, marked …), which finds the files in a `test` folder by itself. (The times change on every run and every machine.) `request(app)` is why `app.js` doesn't call `listen()`: Supertest starts the app on a free port for each request, and closes it after. The tests in one file share the same array, so the POST test changes the data later tests see. With a database, you'd reset it before each test.
+
+## Common mistakes
+
+- **"PUT and PATCH do the same thing."** PUT **replaces** the whole item: a field you leave out goes back to its default (`done` became `false`). PATCH changes only the fields you send.
+- **"`Object.assign(todo, req.body)` is a quick PATCH."** This trap is called **mass assignment**: it copies **every** field the client sends. Sending `{"done":true,"id":99}` turned to-do 1 into `{"id":99,"title":"Buy milk","done":true}`. Copy only the fields you allow.
+- **"Checking that a field is there is enough."** Check the **type** too. `"yes"` isn't a boolean, `""` isn't a title, and a missing body is `undefined`.
+- **"Bad input is a 500."** Bad input is the client's mistake: **400** with a message that says what to fix. A 500 means your server broke.
+- **"A 204 can carry a message."** It can't. `res.status(204).json({ message: 'Deleted' })` reached the client as a 204 with an **empty** body: Express dropped it.
+- **"The list is small, send all of it."** Lists grow. Page them from the start, with a **maximum limit**.
+
+## In the interview
+
+> "I'd split it into three layers. Routes say which URL goes to which function, controllers read the request, check the input and pick the status code, and services do the data work, so the database code lives in one place. For to-dos that's GET for the list and for one item, POST to create with a 201, PUT to replace a whole to-do, PATCH to change some fields, and DELETE with a 204. I check every input and return a 400 that says what's wrong, a 404 when the item doesn't exist, and one error handler turns anything unexpected into a 500 without leaking details. The list is paginated with page and limit, with a maximum limit. I test it with Supertest, which sends real requests to the app without me starting a server."
+
+**Likely follow-up:** "What's the difference between PUT and PATCH?"
+
+**Answer:** "PUT replaces the whole resource with what you send, so a field you leave out is reset. PATCH changes only the fields you send. PUT is idempotent: sending it twice gives the same result as sending it once, so it's safe to retry. GET and DELETE are idempotent too, but POST isn't: two POSTs make two to-dos. In my to-do API, a PUT with only a title set done back to false, while a PATCH with the same body kept it."
+
+**Likely follow-up:** "Why separate controllers and services?"
+
+**Answer:** "So each part has one job. The service doesn't know about HTTP, so I can test it alone, call it from a background job, or swap the in-memory array for a database without touching the routes. The controller stays thin: read the input, call the service, send the status code."
+
+<Callout title="Remember this" type="success">
+  - Three layers: **routes** (URL → function), **controllers** (req and res, status codes), **services** (the data).
+  - **POST → 201**, **GET / PUT / PATCH → 200**, **DELETE → 204**. Missing item → **404**.
+  - **PUT replaces** the whole item. **PATCH changes** only the fields sent. PUT is **idempotent**.
+  - **Validate by hand**: check presence **and type**, return **400** with a clear message, copy only allowed fields.
+  - Paginate with **`?page` and `?limit`**, return **`total`**, and cap the limit.
+  - Export the app from **`app.js`** and call `listen()` in `server.js`, so **Supertest** can test it with **`node --test`**.
+</Callout>

@@ -26,6 +26,7 @@ import {
   FlaskConical,
   Gauge,
   GitBranch,
+  Hexagon,
   Globe,
   Hammer,
   Layers,
@@ -46,6 +47,8 @@ import {
   Ruler,
   Search,
   Send,
+  Rocket,
+  Route,
   Server,
   Shapes,
   Share2,
@@ -211,6 +214,16 @@ export const sqlDbmsSections = {
   'beyond-basics': { label: 'Beyond the Basics', icon: Sparkles, className: 'bg-rose-500/10 text-rose-700' },
 } satisfies Record<string, Section>;
 
+/** The same for Node.js and Express (folders in content/node-express). */
+export const nodeExpressSections = {
+  guide: { label: 'Guide', icon: Compass, className: 'bg-violet-500/10 text-violet-700' },
+  'node-basics': { label: 'Node.js Basics', icon: Hexagon, className: 'bg-emerald-500/10 text-emerald-700' },
+  'how-node-works': { label: 'How Node Works', icon: RefreshCw, className: 'bg-teal-500/10 text-teal-700' },
+  express: { label: 'Express', icon: Route, className: 'bg-sky-500/10 text-sky-700' },
+  production: { label: 'Production', icon: Rocket, className: 'bg-rose-500/10 text-rose-700' },
+  practice: { label: 'Practice', icon: Puzzle, className: 'bg-amber-500/10 text-amber-700' },
+} satisfies Record<string, Section>;
+
 /** Each track's sections, by track folder name. System Design is the default. */
 const sectionsByTrack: Record<string, Record<string, Section>> = {
   'low-level-design': lldSections,
@@ -220,6 +233,7 @@ const sectionsByTrack: Record<string, Record<string, Section>> = {
   'frontend-system-design': frontendSystemDesignSections,
   'web-fundamentals': webFundamentalsSections,
   'sql-dbms': sqlDbmsSections,
+  'node-express': nodeExpressSections,
   git: gitSections,
   'ai-engineering': aiEngineeringSections,
   'ai-interviews': aiInterviewSections,
